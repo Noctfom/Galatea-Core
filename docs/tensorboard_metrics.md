@@ -313,6 +313,23 @@ Worker会分别累计完整终局与可信截断。实时面板在合并前显�
 
 3.17.3的WindBot优化同样沿用现有指标。单局日志新增的“WindBot启动”显示资源准备、进程启动与握手秒数，独立于交互总耗时；它已经包含在`Collection/windbot/Worker_Seconds`中，不应再相加。比较优化收益时同时查看`Collection/windbot/Steps_Per_Worker_Second`、`Performance/Collection_Seconds`及实际来源样本/欠额；`WindBot_Training/Bot_Response_Seconds`累计成功响应的刷新与等待秒数，不含逐局启动，应结合`Bot_Responses`比较平均每次耗时。没有新增TensorBoard图表。
 
+### 局内对手风格预测
+
+`Opponent_Style_Current/` 的横轴为采集轮。每轮用 PPO 更新后的模型对真实开局牌表重新编码，并用同一模型从各席可见的状态估计这副牌的表示。误差按向量维度取均方，越小表示预测越接近当期完整牌表的编码。旧版 `Opponent_Style/` 使用冻结目标，两套曲线应分开读。
+
+| 指标后缀 | 如何阅读 |
+|---|---|
+| `Registered_Rows`、`Labeled_Rows`、`Unique_Decks`、`Labeled_Decks` | 已接纳且有对手牌表引用的决策数、其中可编码的决策数，以及去重前述两组牌表得到的构筑数 |
+| `Distinct_Deck_Dispersion` | 本轮各独特构筑到均值的逐维均方差，各构筑等权，至少两副才有值。接近零表示这批牌表的目标聚集；对比各轮时还要核对抽到的卡组 |
+| `Planned_States`、`Observed_States`、`Fit_Games` | 计划抽取的状态数、已重算的状态数和分入拟合的对局数。每轮最多 256 局，每局最多三个时点 |
+| `<范围>_Rows`、`<范围>_MSE` | 拟合前的状态数和误差。范围包括全部、非镜像及两者各自的早中晚阶段。汇总多个时点时每局等权 |
+| `Reference_Games`、`<范围>_Reference_MSE`、`<范围>_MSE_Gain` | 用以前各轮最多 64 局拟合牌表，在本轮重新编码并取均值，得到完全不看局面的预测。增益等于基线误差减去预测误差，正值表示胜过这个常量。没有历史牌表时不绘制基线和增益 |
+| `Heldout_Games`、`Heldout_<范围>_*` | 每 10 轮有至少两局时，分出约五分之一整局，用本轮更新后的风格头测试。留出只针对本轮风格头，其对局仍可供 PPO 使用，相同构筑也可能在其他对局出现 |
+| `Update_Steps`、`Skipped_Nonfinite`、`Skipped_No_PPO_Update` | 预测器累计成功更新次数、非有限数值跳过标记、本轮无有效 PPO 更新而跳过的标记 |
+| `Performance/Opponent_Style_Current_Target_Seconds`、`Performance/Opponent_Style_Current_Fit_Seconds` | 前者为当前及参考牌表的编码秒数，后者包括抽样、重算状态、误差计算和拟合。两项均发生在采集结束后 |
+
+`Early` 为该席第一次已提交决策，`Middle` 在第 2～64 次中取一点，`Late` 在第 65 次及以后取一点。后两个位置逐轮轮换。优先结合 `Heldout_Nonmirror_MSE_Gain` 和同组 `Rows` 判断对新对局状态的预测，并分别比较各阶段。牌表编码的尺度、对手分布、可见信息和存活到后段的对局都会变化。正增益可以来自己方构筑与匹配分布的关系；对手风格预测有助于出招与否，仍需要独立棋力评估。
+
 ## 10. 独立模仿学习指标
 
 记录位置：[独立训练器](../integrations/imitation/workflow.py)，文件为

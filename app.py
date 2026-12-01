@@ -294,7 +294,7 @@ def render_arena_deck_source(prefix, catalog, allow_follow=False):
 # ==========================================
 # 🚀 全局版本控制与智能探测器
 # ==========================================
-LOCAL_VERSION = "3.17.9"  # 当前本地版本号
+LOCAL_VERSION = "3.18.0"  # 当前本地版本号
 REMOTE_VERSION_URL = "https://raw.githubusercontent.com/Noctfom/Galatea-Core/main/version.txt"
 
 @st.cache_data(ttl=10800, show_spinner=False) # 缓存 3 小时，绝不拖慢用户启动速度
@@ -1980,8 +1980,8 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
             d_record_evaluations = st.checkbox(
                 _("记录 AI 预测曲线（仅录像局）", "Record AI prediction curves (logged games only)"),
                 value=False,
-                help=_("逐事件/决策快照记录模型侧胜负预测，RuleBot侧不伪造曲线；不影响动作选择或训练。会增加录像局的状态推理和文件体积，长度单位为转移事件。",
-                       "Record model-side predictions on event/decision snapshots, with no fabricated RuleBot curve. Does not change actions or training; adds state inference and file size for logged games. Length counts transitions."),
+                help=_("逐事件和决策记录各模型席的胜平负与预计剩余转移事件数。模型带有已训练的当期构筑预测头时，同时记录对手构筑风格误差。启用后会增加录像局的推理时间和文件体积。",
+                       "Records each model seat’s outcome and remaining-transition predictions on events and decisions. A model with a trained current-encoder style head also records opponent deck style error. Recording adds inference time and increases replay size."),
             )
             d_protocol_audit = st.checkbox(
                 _("V3 观测审计 (--protocol-audit)", "V3 Observation Audit (--protocol-audit)"),
@@ -2141,7 +2141,7 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
                 wb_evaluations = False
                 if wb_record and wb_other == 'model':
                     wb_evaluations = st.checkbox(_("记录原生模型侧状态预测曲线", "Record Native Model State-Prediction Curves"),
-                        value=False, key='wb_evaluations', help=_("逐已记录状态追加 CPU 预测，增加对局耗时；不会为 WindBot 伪造曲线。", "Adds CPU evaluation per recorded state, with extra runtime. No WindBot curve is fabricated."))
+                        value=False, key='wb_evaluations', help=_("逐帧记录模型席的胜平负和预计剩余事件数。有已训练的当期构筑预测头时也记录对手构筑风格误差。额外的 CPU 推理会增加对局耗时。", "Records outcome and remaining-event predictions for the model seat on each replay frame. A trained current-encoder style head also records opponent deck style error. Additional CPU inference increases game duration."))
                 st.caption(_("原始 Core 捕获始终开启；全息录像和终局重放校验是两个独立选项。", "Raw Core capture is always enabled; Holographic Replay and terminal replay verification are separate options."))
                 wb_verify = st.checkbox(_("终局后独立转换与重放", "Convert and Independently Replay After Terminal"), value=True,
                     key='wb_verify',
@@ -2557,8 +2557,8 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
             im_eval_predictions = False
             if im_eval_replay:
                 im_eval_predictions = st.checkbox(_("记录模型侧AI预测曲线", "Record Model AI Prediction Curves"), value=True,
-                    key='imitation_eval_predictions', help=_("逐已记录状态保存胜/平/负与预计剩余事件，只为模型侧记录；增加CPU推理耗时。BC只监督动作，冻结预测头的输出仍会随共享表示变化，曲线是AI判断而非实测胜率。",
-                        "Records model-side outcome/remaining-event predictions on recorded states, adding CPU inference. BC supervises actions; shared features can shift frozen prediction outputs. Curves are AI judgments, not measured win rates."))
+                    key='imitation_eval_predictions', help=_("逐帧记录模型席的胜平负和预计剩余事件数，已训练的当期构筑预测头还可记录对手构筑风格误差。BC 监督动作，共享表示的变化也会影响预测。启用后增加 CPU 推理耗时。",
+                        "Records model-side outcome and remaining-event predictions on each frame. A trained current-encoder style head also records opponent deck style error. BC supervises actions, and changes to shared features can shift predictions. Recording adds CPU inference time."))
             if st.button(_("启动对局评测（不学习）", "Run Playing Evaluation (No Learning)"), key='imitation_eval_start',
                 disabled=not im_eval_dataset or not im_eval_model or im_eval_model == 'None' or (im_eval_role == 'regression' and not im_eval_executors),
                 help=_("候选和基线分别运行同一计划，输出胜负、异常与描述性区间。不会修改权重或回流示范训练。", "Runs the shared schedule for candidate/baseline, reporting outcomes, aborts and descriptive intervals. No weight updates or demonstration ingestion.")):

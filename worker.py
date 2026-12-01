@@ -44,6 +44,7 @@ from rollout_cursor import (
 from ppo_control import DEFAULT_GAE_LAMBDA
 from deck_trajectory import (
     DeckProfileRegistry,
+    OpponentDeckRegistry,
     is_deck_static_observation,
 )
 from protocol_v3_audit import (
@@ -412,7 +413,7 @@ def log_fatal_crash(worker_id, source, msg_type, resp, exc, valid_actions=None):
         pass
 
 def save_worker_rollout(path, columns, steps, *, worker_id, profiles, sources,
-                        stats, rewards, lengths, deck_records, windbot_records):
+                        stats, rewards, lengths, deck_records, windbot_records, opponent_decks=None):
     """按已提交行原子保存轨迹块，释放大数组后再领取后续任务"""
     batch = {'action': torch.empty(0, dtype=torch.long), 'windbot_records': windbot_records}
     if steps:
@@ -422,6 +423,8 @@ def save_worker_rollout(path, columns, steps, *, worker_id, profiles, sources,
         for group in ('obs', 'aux'):
             for key in list(columns[group]):
                 batch[group][key] = columns[group].pop(key)[:steps].clone()
+        if opponent_decks is not None:
+            batch['opponent_decks'] = opponent_decks
         batch.update(deck_profiles=profiles, collection_sources=sources, worker_id=worker_id,
                      deck_records=deck_records,
                      avg_rew=torch.tensor([float(np.mean(rewards)) if rewards else 0.0]),
@@ -694,6 +697,7 @@ def worker_process(
         windbot_records = []
         reset_failures = 0
         deck_profile_registry = DeckProfileRegistry()
+        opponent_decks = OpponentDeckRegistry()
         forced_rule_games_remaining = max(
             0,
             int(opp_config.get("forced_rule_games", 0)),
@@ -730,7 +734,7 @@ def worker_process(
 
         def flush_chunk():
             """只保存完整提交区，已写出的块不受后续任务失败影响"""
-            nonlocal columns, rollout_cursor, deck_profile_registry, chunk_index
+            nonlocal columns, rollout_cursor, deck_profile_registry, opponent_decks, chunk_index
             nonlocal stats, episode_rewards, episode_lens, deck_records, windbot_records
             steps = rollout_cursor.committed_pos
             if telemetry.ledger is not None:
@@ -749,12 +753,14 @@ def worker_process(
             save_worker_rollout(path, columns, steps, worker_id=worker_id,
                 profiles=deck_profile_registry.export() if steps else {}, sources=sources, stats=stats,
                 rewards=episode_rewards, lengths=episode_lens,
-                deck_records=deck_records, windbot_records=windbot_records)
+                deck_records=deck_records, windbot_records=windbot_records,
+                opponent_decks=opponent_decks.export() if steps else None)
             if task_client is not None:
                 task_client.mark_saved()
             chunk_index += 1
             rollout_cursor = RolloutCursor()
             deck_profile_registry = DeckProfileRegistry()
+            opponent_decks = OpponentDeckRegistry()
             stats = dict.fromkeys(stats, 0)
             episode_rewards, episode_lens, deck_records, windbot_records = [], [], [], []
 
@@ -879,13 +885,9 @@ def worker_process(
                 p1_e,
                 retain_completed_transitions=True,
             )
-            training_profile = (
-                brain.p0_deck_profile
-                if train_p_id == 0
-                else brain.p1_deck_profile
-            )
+            opening_profiles = (brain.p0_deck_profile, brain.p1_deck_profile)
             episode_deck_profile_index = deck_profile_registry.register_profile(
-                training_profile,
+                opening_profiles[train_p_id],
                 agent.encoder.card_vocabulary,
             )
             try:
@@ -1804,6 +1806,11 @@ def worker_process(
 
                 game_buffer[0].clear()
                 game_buffer[1].clear()
+                if trajectory_length:
+                    # 行号与提交游标共用，回滚和空局不登记对手牌表
+                    opponent_decks.commit_episode(
+                        episode_start, episode_end, train_p_id, opening_profiles[opp_p_id]
+                    )
                 rollout_cursor.commit_episode(trajectory_length)
                 telemetry.end_episode(trajectory_length, truncated=episode_truncated)
                 if windbot_entry is not None and windbot_records:

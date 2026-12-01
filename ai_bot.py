@@ -32,7 +32,7 @@ class AiBot:
         if self.net is not None:
             self.net.eval() # 默认推理模式
 
-    def load_model(self, path, expected_model_id=None):
+    def load_model(self, path, expected_model_id=None, *, record_evaluations=False):
         """严格加载当前检查点，并可核验联盟训练要求的模型 UUID"""
         if not os.path.exists(path):
             print(f"⚠️ 模型文件不存在: {path}")
@@ -62,6 +62,20 @@ class AiBot:
             self.net = GalateaNet(saved_config).to(self.device)
             self.net.load_state_dict(checkpoint['model_state_dict'], strict=True)
             self.net.eval()
+            self.opponent_style_predictor = None
+            self.opponent_style_load_error = False
+            if record_evaluations:
+                from checkpoint_utils import current_opponent_style_predictor
+                from deck_encoder import OpponentStylePredictor
+                try:
+                    saved = current_opponent_style_predictor(checkpoint)
+                    if saved is not None and saved['update_steps'] > 0:
+                        head = OpponentStylePredictor(self.net.d_model)
+                        head.load_state_dict(saved['model_state_dict'], strict=True)
+                        self.opponent_style_predictor = head.to(self.device).eval()
+                except (TypeError, ValueError, RuntimeError) as error:
+                    self.opponent_style_load_error = True
+                    print(f'⚠️ [Arena] 无法读取录像用构筑预测头：{error}')
             # 仅保留轻量身份，不额外保留检查点权重或优化器
             self.model_metadata = {
                 key: checkpoint.get(key)

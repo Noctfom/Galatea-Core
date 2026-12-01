@@ -4,6 +4,12 @@
 
 ---
 
+## [v3.18.0] - 2026-11-24
+
+- PPO and imitation learning can learn how the other legal choices in a prompt affect the score of an individual action. A width-512 policy adds 512 zero-initialized parameters
+- Resuming an older PTH preserves its learned weights and existing optimizer moments. Arena and historical opponents follow the architecture stored in the checkpoint. New checkpoints and ONNX graphs record their candidate-set scoring version. See the [policy architecture](architecture_en.md)
+- After PPO updates the policy, the trainer uses the current model to encode opponent opening decks and fit an independent predictor from seat-visible states. The PTH carries the predictor's resume data. Arena prediction recording can show per-frame deck style error for supported model seats. See the [opponent style metrics](tensorboard_metrics_en.md#predicting-opponent-deck-style)
+
 ## [v3.17.9] - 2026-11-23
 
 - New Arena plans save two independently shuffled deck orders per deal and swap seats. Legacy plans retain their original file order. Controlled WindBot sessions shuffle by seed and record the injected orders for exact replay

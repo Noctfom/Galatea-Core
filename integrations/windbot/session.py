@@ -122,7 +122,7 @@ def run_controlled_duel(*, executor, runtime=None, mono=None, opponent_executor=
         native_actor = 1 - windbot_seat
         if model:
             bot = AiBot(device='cpu', initialize_network=False)
-            if not bot.load_model(model):
+            if not bot.load_model(model, record_evaluations=record_evaluations):
                 raise ValueError('native model checkpoint could not be loaded; no RuleBot substitution')
             participants[str(native_actor)] = {'kind': 'model', 'identity': f"model:{bot.model_metadata['model_id']}"}
         else:
@@ -201,7 +201,9 @@ def run_controlled_duel(*, executor, runtime=None, mono=None, opponent_executor=
                     from arena_evaluation import ArenaStateEvaluator
                     model_bots = [None, None]
                     model_bots[native_actor] = bot
-                    evaluator = ArenaStateEvaluator(model_bots, policy)
+                    evaluator = ArenaStateEvaluator(model_bots, policy, (
+                        interpreter.brain.p0_deck_profile, interpreter.brain.p1_deck_profile))
+                    logger.recording_metadata['opponent_style_status'] = evaluator.style_status
             for peer in peers.values():
                 peer.start(decks)
             for _ in range(100000):
@@ -228,7 +230,7 @@ def run_controlled_duel(*, executor, runtime=None, mono=None, opponent_executor=
                         actor = prompt_actor(message)
                         decision_snapshot = None
                         expert_snapshot = None
-                        selected = probabilities = None
+                        selected = probabilities = evaluation = None
                         request = gate.request(actor, kind)
                         for peer in peers.values():
                             peer.check_idle()
@@ -244,7 +246,22 @@ def run_controlled_duel(*, executor, runtime=None, mono=None, opponent_executor=
                             decision_snapshot = snapshot
                             observation = bot.encoder.encode(snapshot, player_id=actor)
                             with torch.no_grad():
-                                logits, _, _ = bot.net(observation)
+                                if evaluator is None:
+                                    logits, _, _ = bot.net(observation)
+                                else:
+                                    try:
+                                        logits, value, state_repr, predictions = bot.net(
+                                            observation, return_evaluation=True)
+                                    except Exception as error:
+                                        print(f'⚠️ [Arena] 行动席预测不可用，使用常规动作推理：{error}')
+                                        logits, _, _ = bot.net(observation)
+                                    else:
+                                        try:
+                                            evaluation = evaluator.serialize_prediction(actor,
+                                                interpreter.brain.transition_recorder.next_sequence_id,
+                                                value, state_repr, predictions)
+                                        except Exception as error:
+                                            print(f'⚠️ [Arena] 本帧行动席状态预测记录跳过：{error}')
                             state_key = build_action_state_key(snapshot, kind)
                             visible_prompt = project_selection_payload(kind, message[1:], interpreter.brain.selection_candidate_code)
                             report_arena_branch_retry(retry_policy.enter(state_key, payload=visible_prompt))
@@ -290,7 +307,8 @@ def run_controlled_duel(*, executor, runtime=None, mono=None, opponent_executor=
                                         source='windbot' if actor in peers else 'rule', response_payload=message[1:])
                                 record_frame_evaluations(logger, evaluator, replay_snapshot,
                                     interpreter.brain.transition_recorder.next_sequence_id,
-                                    previous_frame_count=previous_frames, snapshot_source='decision_query')
+                                    previous_frame_count=previous_frames, snapshot_source='decision_query',
+                                    existing={actor: evaluation} if evaluation is not None else None)
                             interpreter.brain.begin_transition_event(actor, kind, raw_response)
                             result['decisions'] += 1
                     else:

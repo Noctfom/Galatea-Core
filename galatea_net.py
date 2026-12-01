@@ -29,8 +29,9 @@ from data_types import (
 from protocol_schema import (
     MODEL_PROTOCOL_VERSION,
     apply_current_protocol_metadata,
+    candidate_context_version,
 )
-from deck_encoder import DeckEncoder
+from deck_encoder import DeckCardFeatures, DeckEncoder
 from event_encoder import EventHistoryEncoder
 from public_context_encoder import PublicContextEncoder
 from auxiliary_heads import StructuredAuxiliaryHeads
@@ -329,7 +330,24 @@ class RNDModule(nn.Module): # 内在奖励模块：随机网络蒸馏 (RND),暂�
         pred_feat = self.predictor(x_norm)
         return ((target_feat - pred_feat) ** 2).mean(dim=-1)
 
-class GalateaNet(nn.Module):
+class CandidateSetScorer(nn.Module):
+    """学习合法候选集合对每项相对评分的有界修正"""
+
+    def __init__(self, width):
+        super().__init__()
+        self.weight = nn.Parameter(torch.zeros(width))
+        self.scale = width ** -0.5
+
+    def forward(self, options, mask):
+        count = mask.sum(dim=1, keepdim=True)
+        weights = mask.to(options.dtype) / count.clamp_min(1).to(options.dtype)
+        summary = torch.bmm(weights.unsqueeze(1), options)
+        direction = summary * self.weight.tanh().to(options.dtype)
+        scores = torch.bmm(options, direction.transpose(1, 2)).squeeze(-1)
+        return (scores * self.scale).tanh().masked_fill(~(mask & (count > 1)), 0)
+
+
+class GalateaNet(DeckCardFeatures, nn.Module):
     def __init__(self, config):
         super().__init__()
         config = apply_current_protocol_metadata(config)
@@ -607,6 +625,10 @@ class GalateaNet(nn.Module):
         )
         self.plan_policy_gate = nn.Parameter(torch.zeros(1, self.d_model))
         self.plan_value_gate = nn.Parameter(torch.zeros(1, self.d_model))
+        # 追加模块使已有参数在 Adam 中的顺序稳定，零初始化保留接续时的策略
+        self.candidate_set_scorer = (
+            CandidateSetScorer(self.d_model) if candidate_context_version(config) else None
+        )
 
     def process_semantics(
         self,
@@ -756,48 +778,13 @@ class GalateaNet(nn.Module):
         ).ne(0)
         return expanded.flatten(start_dim=-2).to(torch.float32)
 
-    def summarize_deck_code_semantics(self, card_ids):
-        """汇聚卡片全部有效 Lua 代码向量，避免无物理查询时的重型槽注意力"""
-        safe_card_ids = card_ids.long().clamp(
-            0,
-            self.semantic_code_index_table.shape[0] - 1,
-        )
-        code_indices = self.semantic_code_index_table[safe_card_ids].long()
-        effect_mask = self.semantic_effect_mask_table[safe_card_ids]
-        flat_indices = code_indices.reshape(-1, code_indices.shape[-1])
-        flat_weights = effect_mask.reshape(
-            -1,
-            effect_mask.shape[-1],
-        ).to(self.code_dict.dtype)
-        code_summary = F.embedding_bag(
-            flat_indices,
-            self.code_dict,
-            mode='sum',
-            per_sample_weights=flat_weights,
-        )
-        code_summary = code_summary / flat_weights.sum(
-            dim=-1,
-            keepdim=True,
-        ).clamp(min=1.0)
-        semantic_summary = self.sem_fusion_proj(
-            self.code_vec_proj(code_summary)
-        ).reshape(*card_ids.shape, self.d_model)
-        return semantic_summary.masked_fill(
-            ~effect_mask.any(dim=-1).unsqueeze(-1),
-            0.0,
-        )
-
     def encode_deck_profile(self, batch_dict, *, return_per_card=True):
         """独立编码稳定卡组画像，供单局策略与未来组卡上层复用"""
-        card_idx = batch_dict['deck_profile_card_idx'].long()
-        card_features = (
-            self.card_embed(card_idx)
-            + self.race_embed(batch_dict['deck_profile_race'].long())
-            + self.attr_embed(batch_dict['deck_profile_attr'].long())
-            + self.setcode_embed(
-                batch_dict['deck_profile_setcodes'].long()
-            ).sum(dim=-2)
-            + self.summarize_deck_code_semantics(card_idx)
+        card_features = self.deck_card_features(
+            batch_dict['deck_profile_card_idx'].long(),
+            batch_dict['deck_profile_race'].long(),
+            batch_dict['deck_profile_attr'].long(),
+            batch_dict['deck_profile_setcodes'].long(),
         )
         return self.deck_encoder(
             card_features,
@@ -1320,7 +1307,9 @@ class GalateaNet(nn.Module):
 
         combined_vecs = self.fusion_norm(combined_vecs) # 双塔融合后的 LayerNorm
 
-        logits = self.policy_head(combined_vecs).squeeze(-1) 
+        logits = self.policy_head(combined_vecs).squeeze(-1)
+        if self.candidate_set_scorer is not None:
+            logits = logits + self.candidate_set_scorer(combined_vecs[..., D:], act_mask)
         logits = logits.masked_fill(~act_mask, -65000.0)
 
         if auxiliary_actions is None:

@@ -2,9 +2,9 @@
 
 > In-depth introduction to Galatea-Core's technical architecture and core algorithms. Suitable for users who want to understand internals or contribute to development.
 
-> Applies to **Galatea-Core v3.17.3**, Protocol4/Checkpoint3/schema revision15. Independent imitation and optional WindBot training opponents start separately: the former supervises demonstrations, while the latter trains only the model's own actions with PPO. Human games never train automatically. Partial player views remain diagnostic, not complete native observations.
+> Applies to **Galatea-Core v3.18.0**, model protocol V4, checkpoint format 3 and observation revision 17. Independent imitation and optional WindBot training opponents start separately: the former supervises demonstrations, while the latter trains only the model's own actions with PPO. Human games never train automatically. Partial player views remain diagnostic, not complete native observations.
 
-Eight independent inputs complete current prompts and chain states. Existing notification parameters feed per-chain/global representations, then policy, value and planning. Backbone configuration, parameter shapes and learning targets remain unchanged; known revision14 PTH files can continue, while ONNX requires re-export. See[observation contracts and lifetimes](public_observations_en.md#3169-current-prompt-and-chain-context).
+Eight independent inputs complete current prompts and chain states. Existing notification parameters feed per-chain/global representations, then policy, value and planning. This observation extension reuses the original parameters. Compatible revision 14–16 checkpoints can resume training. ONNX graphs with an older observation contract require re-export. See [observation contracts and lifetimes](public_observations_en.md#3169-current-prompt-and-chain-context).
 
 > 💡 **Framework's unique handling logic** (Semantic Module, 142 Announce Pool, Multi-Select Chunk Wrapper, Hand Tracker, Deck Weights, Disguise Pools) — see [Special Handling Logic Document](special_handling_en.md).
 
@@ -154,6 +154,10 @@ Intent Tower                        Option Tower
                     ↓
           Action probability distribution
 ```
+
+**Comparing legal actions within a prompt.** Starting with 3.18.0, training pools the normalized option features over legal choices. A learned per-feature weight compares each option with that mean. The resulting correction lies between −1 and +1 and is added to the original action score before masking and softmax. A single legal choice receives zero correction. For example, offering a second activation B can change the odds of activating A relative to passing. PPO learns the weights from sampled actions and estimated advantages. BC learns them from demonstration choices.
+
+The scorer adds one parameter per model dimension. When training resumes from an older PTH, the new weights start at zero, preserving the initial policy output and the existing Adam moments. Inference follows the architecture stored in the file. Deploy newly trained weights with an ONNX graph exported from that checkpoint.
 
 ### Curiosity-Driven Exploration
 
@@ -456,6 +460,20 @@ retains the planner and both bounded inference paths while still exposing only l
 pruning the target decoder plus structured auxiliary heads. `Planning/*` and
 `Planning_Histograms/*` diagnose losses, gate opening, pair coverage, and latent collapse only; no
 latent dimension has a predefined “attack/defense/deck line” meaning.
+
+#### Opponent opening-deck targets
+
+Accepted trajectories record the acting seat, decision interval, and the opponent’s opening Main and Extra Deck, including sections and copy counts. Completed games and trusted truncations are eligible. The complete opposing deck is available for training targets and for scoring arena replays with known decks.
+
+After PPO updates the policy for the iteration, the trainer encodes each distinct opening deck with the current card features and `DeckEncoder`. Remaining counts equal starting counts. The next iteration re-encodes the decks with its own weights. A deck outside current vocabulary or card database coverage has no target. A new run can train the head after the first effective PPO update with eligible samples.
+
+#### Predicting opponent deck style during play
+
+The predictor takes the acting player’s state representation, including their own deck, visible cards, prompt, and chain. The trainer recomputes selected states with the same post-update backbone that generated the targets. It selects up to 256 games per iteration and samples the seat’s first committed decision, one available decision from 2–64, and one from 65 onward. The latter two positions rotate. Games carry equal total weight in the loss. Both the state and target are detached. Only the independent predictor takes an optimizer step, at most once per iteration.
+
+The PTH stores the predictor, its optimizer and up to 64 recent training decklists. Normal resumes restore them. BC carries the current predictor forward. A weights-only PPO branch starts fresh optimizers. On migration from a frozen target, the style head learns in the new coordinate system and the policy follows its existing checkpoint resume rules. The PTH and the usual runtime resources suffice.
+
+Arena prediction recording can score a PTH with a trained style head from each model seat’s perspective when the opponent’s initial deck is known. Lower coordinate-wise mean squared error means a closer estimate of that checkpoint’s encoding of the full list. See the [TensorBoard metric guide](tensorboard_metrics_en.md#predicting-opponent-deck-style) for baselines and slices.
 
 ### V4 Player and Categorical Global State
 

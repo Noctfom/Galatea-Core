@@ -15,12 +15,14 @@ import numpy as np
 import random
 import gc
 import threading
+import tempfile
 import glob
 import pandas as pd
 import zmq
 import psutil
 import sys
 from contextlib import nullcontext
+from pathlib import Path
 from torch.utils.tensorboard import SummaryWriter
 import torch.multiprocessing as mp
 
@@ -88,19 +90,25 @@ from checkpoint_utils import (
     generate_model_id,
     load_training_checkpoint,
     restore_model_state_strict,
+    restore_training_optimizer,
+    training_network_config,
+    OPPONENT_STYLE_TARGET_MODE,
+    current_opponent_style_predictor,
     validate_training_checkpoint,
 )
-from protocol_schema import apply_current_protocol_metadata, get_current_protocol_metadata
+from protocol_schema import get_current_protocol_metadata
 from public_observation import PUBLIC_INPUT_SPECS
 from deck_trajectory import (
     DECK_PROFILE_STATIC_OBSERVATION_KEYS,
     LEGACY_DECK_STATIC_OBSERVATION_KEYS,
     DeckProfileCatalog,
+    OpponentDeckCatalog,
     is_deck_static_observation,
     reconstruct_deck_profile_observations,
     reconstruct_deck_static_observations,
 )
-from deck_protocol import MAX_DECK_PROFILE_ENTRIES
+from deck_encoder import OpponentStylePredictor, encode_current_opening_styles
+from deck_protocol import DECK_PROTOCOL_FORMAT_VERSION, DeckProfile, MAX_DECK_PROFILE_ENTRIES
 from inference_protocol import (
     InferenceProtocolError,
     CentralInferenceDiagnostics,
@@ -159,6 +167,101 @@ VALUE_LOSS_COEF = 0.5   # 价值网络权中
 MAX_EPISODE_STEPS = 1500 # 单局最大步数，防止死循环
 WORKER_PROCESS_COMMIT_RESERVE_BYTES = 2 * 1024**3
 TRAINER_COMMIT_SAFETY_BYTES = 2 * 1024**3
+
+
+class OpponentStyleLearner:
+    """用当期玩家可见状态回归同一模型的开局构筑向量"""
+
+    REFERENCE_GAMES = 64
+    SCOPES = ('All', 'Early', 'Middle', 'Late', 'Nonmirror',
+              'Nonmirror_Early', 'Nonmirror_Middle', 'Nonmirror_Late')
+
+    def __init__(self, width, device, saved=None):
+        self.head = OpponentStylePredictor(width).to(device)
+        self.optimizer = optim.Adam(self.head.parameters(), lr=1e-3)
+        self.update_steps = 0
+        self.reference_decks = []
+        if saved is not None:
+            self.head.load_state_dict(saved['model_state_dict'], strict=True)
+            if 'optimizer_state_dict' in saved:
+                self.optimizer.load_state_dict(saved['optimizer_state_dict'])
+            self.update_steps = saved['update_steps']
+            records = saved['reference_decks']
+            if len(records) > self.REFERENCE_GAMES:
+                raise ValueError('对手风格预测器的参考牌表超出保存上限')
+            for record in records:
+                if (not isinstance(record, dict) or record.get('format_version') != DECK_PROTOCOL_FORMAT_VERSION
+                        or not all(isinstance(record.get(key), list) for key in ('main', 'extra'))):
+                    raise ValueError('对手风格预测器的参考牌表格式无效')
+                profile = DeckProfile(record['main'], record['extra'])
+                if profile.profile_id != record.get('profile_id'):
+                    raise ValueError('对手风格预测器的参考牌表身份不匹配')
+                self.reference_decks.append(profile)
+
+    def checkpoint(self):
+        return {
+            'target_mode': OPPONENT_STYLE_TARGET_MODE, 'model_state_dict': self.head.state_dict(),
+            'optimizer_state_dict': self.optimizer.state_dict(), 'update_steps': self.update_steps,
+            'reference_decks': [profile.to_payload() for profile in self.reference_decks],
+        }
+
+    def _loss_metrics(self, states, samples, positions, reference):
+        """按局等权计算误差与无观察基线，分时段各局至多一项"""
+        targets = samples['targets'][samples['target_indices'][positions]]
+        _, groups, counts = samples['episode'][positions].unique(return_inverse=True, return_counts=True)
+        weights = counts[groups].float().reciprocal()
+        device = next(self.head.parameters()).device
+        errors = (self.head(states[positions].to(device)) - targets.to(device)).square().mean(dim=-1)
+        measured = errors.detach().cpu()
+        loss = (errors * weights.to(device)).sum() / len(counts)
+        if not torch.isfinite(measured).all():
+            return loss, {'Skipped_Nonfinite': 1}
+
+        reference_error = (targets - reference).square().mean(dim=-1) if reference is not None else None
+        phase = samples['phase'][positions]
+        nonmirror = samples['mirror'][positions] == 0
+        scopes = {'All': torch.ones_like(nonmirror), 'Nonmirror': nonmirror}
+        for index, name in enumerate(('Early', 'Middle', 'Late')):
+            scopes[name] = phase == index
+            scopes[f'Nonmirror_{name}'] = nonmirror & (phase == index)
+        metrics = {}
+        for name, mask in scopes.items():
+            metrics[f'{name}_Rows'] = rows = int(mask.sum())
+            if rows:
+                w = weights[mask] if name in ('All', 'Nonmirror') else torch.ones(rows)
+                w = w / w.sum()
+                metrics[f'{name}_MSE'] = mse = torch.dot(w, measured[mask]).item()
+                if reference_error is not None:
+                    baseline = torch.dot(w, reference_error[mask]).item()
+                    metrics[f'{name}_Reference_MSE'] = baseline
+                    metrics[f'{name}_MSE_Gain'] = baseline - mse
+        return loss, metrics
+
+    def fit(self, states, samples, fit_positions, heldout_positions, reference, catalog):
+        """训练局先评分再更新一次，留出局使用已更新的头评分"""
+        loss, metrics = self._loss_metrics(states, samples, fit_positions, reference)
+        self.optimizer.zero_grad(set_to_none=True)
+        if not metrics.get('Skipped_Nonfinite'):
+            loss.backward()
+            grad_norm = nn.utils.clip_grad_norm_(self.head.parameters(), 1.0)
+            if torch.isfinite(grad_norm):
+                self.optimizer.step()
+                self.update_steps += 1
+                games = samples['episode'][fit_positions].unique().tolist()
+                # 本轮局数超过窗口时等距取局，避免基线全来自最后合并的 Worker
+                if len(games) > self.REFERENCE_GAMES:
+                    games = [games[(2 * i + 1) * len(games) // (2 * self.REFERENCE_GAMES)]
+                             for i in range(self.REFERENCE_GAMES)]
+                self.reference_decks.extend(catalog.profiles[catalog.episodes[i][3]] for i in games)
+                self.reference_decks = self.reference_decks[-self.REFERENCE_GAMES:]
+            else:
+                metrics['Skipped_Nonfinite'] = 1
+        self.optimizer.zero_grad(set_to_none=True)
+        if heldout_positions.numel():
+            with torch.no_grad():
+                _, heldout = self._loss_metrics(states, samples, heldout_positions, reference)
+            metrics.update({f'Heldout_{key}': value for key, value in heldout.items()})
+        return metrics
 
 
 def get_auxiliary_backbone_scale(train_step):
@@ -612,7 +715,7 @@ class PPOTrainer:
         if net_config is None:
             net_config = {'d_model': 256, 'n_heads': 4, 'n_layers': 2, 'vocab_size': 20000}
         net_config = dict(net_config)
-        net_config = apply_current_protocol_metadata(net_config)
+        net_config = training_network_config(net_config)
 
         self.net_config = net_config
         self.worker_timeout = worker_timeout
@@ -660,7 +763,7 @@ class PPOTrainer:
             if self.semantic_asset_updates:
                 print(f"♻️ [语义兼容] {self.semantic_asset_updates[-1]['message']}")
             # 词表合法追加后，恢复训练立即升级运行时身份；下一检查点应覆盖新卡映射
-            self.net_config = apply_current_protocol_metadata(
+            self.net_config = training_network_config(
                 resume_checkpoint['net_config']
             )
             self.model_id = resume_checkpoint['model_id']
@@ -810,8 +913,10 @@ class PPOTrainer:
         self.train_step = 0
 
         if resume_checkpoint is not None:
-            self._restore_training_state(resume_checkpoint)
-            del resume_checkpoint
+            self._restore_training_state(resume_checkpoint, self.agent.net)
+
+        self._initialize_opponent_style(resume_checkpoint)
+        del resume_checkpoint
 
         # 编译必须发生在严格恢复之后；OptimizedModule 与基础模型共享参数对象。
         if self.enable_compile and self.device.type == 'cuda':
@@ -1122,10 +1227,139 @@ class PPOTrainer:
             ])
         print(f"🧮 [内存快照/{stage}] " + " | ".join(details))
 
+    def _initialize_opponent_style(self, checkpoint):
+        """按当前构筑监督格式恢复预测头，旧策略可直接从头学习此项"""
+        self.opponent_deck_catalog = OpponentDeckCatalog()
+        saved = current_opponent_style_predictor(checkpoint or {})
+        self.opponent_style_learner = None
+        if saved is not None:
+            model = getattr(self.agent.net, '_orig_mod', self.agent.net)
+            self.opponent_style_learner = OpponentStyleLearner(model.d_model, self.device, saved)
+
+    def _save_policy_checkpoint(self, checkpoint, path):
+        """把当期策略、对手风格预测器和参考牌表一起原子写入 PTH"""
+        learner = getattr(self, 'opponent_style_learner', None)
+        if learner is not None and learner.update_steps:
+            checkpoint['opponent_style_predictor'] = learner.checkpoint()
+        path = Path(path)
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f'.{path.name}.',
+                                         suffix='.tmp', delete=False) as stream:
+            temporary = Path(stream.name)
+        try:
+            torch.save(checkpoint, temporary)
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    @torch.no_grad()
+    def _current_style_states(self, model, rows):
+        """从合并池按原位置还原玩家侧观测，只在小批评估期间占用设备显存"""
+        observations = self.merged_memory['obs']
+        metadata = profile_lookup = None
+        if 'deck_idx' in observations and 'deck_race' not in observations:
+            metadata = self.deck_profile_catalog.build_metadata_lookup(self.net_config['vocab_size'])
+        if 'deck_profile_remaining_count' in observations and 'deck_profile_card_idx' not in observations:
+            profile_lookup = self.deck_profile_catalog.build_profile_lookup()
+
+        def encode_rows(indices):
+            # evaluate_state 在动作塔之前返回，候选动作无需复制到设备
+            batch = {key: value[indices] for key, value in observations.items() if not key.startswith('act_')}
+            if metadata is not None:
+                batch.update(reconstruct_deck_static_observations(batch['deck_idx'], metadata))
+            if profile_lookup is not None:
+                own_indices = self.merged_memory['deck_profile_index'][indices]
+                batch.update(reconstruct_deck_profile_observations(own_indices, profile_lookup))
+            if 'deck_film_mask' in batch:
+                # 推断与竞技场使用相同的完整己方画像，原采集行的训练掩码不变
+                batch['deck_film_mask'].fill_(1)
+            for key, value in batch.items():
+                dtype = torch.float32 if value.is_floating_point() else (
+                    torch.bool if value.dtype == torch.bool else torch.long)
+                batch[key] = value.to(self.device, dtype=dtype)
+            with training_autocast(self.device, self.amp_dtype):
+                _, state, _ = model.evaluate_state(batch)
+            return state.float().cpu()
+
+        batches = []
+        size = min(self.mini_batch_size, 16)
+        offset = 0
+        while offset < rows.numel():
+            try:
+                states = encode_rows(rows[offset:offset + size])
+            except torch.cuda.OutOfMemoryError:
+                if self.device.type != 'cuda' or size <= 1:
+                    raise
+            else:
+                batches.append(states)
+                offset += len(states)
+                continue
+            # 离开异常作用域后再让缓存分配器回收刚才失败的小批
+            size = max(1, size // 2)
+            torch.cuda.empty_cache()
+        return torch.cat(batches)
+
+    def _fit_opponent_style_round(self, total_steps):
+        """在 PPO 临时张量释放后固定当期参数，同时重算目标、基线和稀疏可见状态"""
+        catalog = self.opponent_deck_catalog
+        learner = self.opponent_style_learner
+        model = getattr(self.agent.net, '_orig_mod', self.agent.net)
+        reference_decks = learner.reference_decks if learner is not None else []
+        started = time.perf_counter()
+        targets = encode_current_opening_styles(model, [*catalog.profiles, *reference_decks])
+        target_time = time.perf_counter() - started
+        previous = [targets[p.profile_id] for p in reference_decks if p.profile_id in targets]
+        reference = torch.stack(previous).mean(0) if previous else None
+        labeled = {i for i, profile in enumerate(catalog.profiles) if profile.profile_id in targets}
+        metrics = {
+            'Registered_Rows': sum(end - start for start, end, _, _ in catalog.episodes),
+            'Labeled_Rows': sum(end - start for start, end, _, i in catalog.episodes if i in labeled),
+            'Unique_Decks': len(catalog.profiles), 'Labeled_Decks': len(labeled),
+            'Reference_Games': len(previous), 'Skipped_Nonfinite': 0, 'Skipped_No_PPO_Update': 0,
+        }
+        if len(labeled) > 1:
+            # 每种本轮构筑等权，度量目标向量相对本轮中心的逐维均方距离
+            current = torch.stack([targets[catalog.profiles[i].profile_id] for i in sorted(labeled)])
+            metrics['Distinct_Deck_Dispersion'] = current.var(dim=0, unbiased=False).mean().item()
+        samples = catalog.style_samples(targets, self.deck_profile_catalog,
+                                       self.merged_memory.get('deck_profile_index'), iteration=self.iteration)
+        rows = samples['rows']
+        metrics.update(Planned_States=len(rows), Observed_States=0, Fit_Games=0)
+        for name in OpponentStyleLearner.SCOPES:
+            metrics[f'{name}_Rows'] = 0
+        save_round = self.iteration % 10 == 0
+        if save_round:
+            metrics['Heldout_Games'] = 0
+            metrics.update({f'Heldout_{name}_Rows': 0 for name in OpponentStyleLearner.SCOPES})
+        if rows.numel():
+            if int(rows.min()) < 0 or int(rows.max()) >= total_steps:
+                raise ValueError('对手风格样本索引超出本轮实际接纳区间')
+            states = self._current_style_states(model, rows)
+            games = samples['episode'].unique()
+            heldout = torch.zeros_like(rows, dtype=torch.bool)
+            if save_round and len(games) > 1:
+                count = max(1, len(games) // 5)
+                # 在合并序列上均匀留出整局，各时点一起进出，至少留一局用于拟合
+                indices = ((torch.arange(count) * len(games) // count + self.iteration // 10)
+                           % len(games))
+                heldout = torch.isin(samples['episode'], games[indices])
+                metrics['Heldout_Games'] = count
+            if learner is None:
+                self.opponent_style_learner = learner = OpponentStyleLearner(model.d_model, self.device)
+            metrics.update(Observed_States=len(states), Fit_Games=len(games) - metrics.get('Heldout_Games', 0))
+            metrics.update(learner.fit(states, samples, (~heldout).nonzero().flatten(),
+                                       heldout.nonzero().flatten(), reference, catalog))
+        metrics['Update_Steps'] = learner.update_steps if learner is not None else 0
+        elapsed = time.perf_counter() - started
+        for key, value in metrics.items():
+            self.writer.add_scalar(f'Opponent_Style_Current/{key}', value, self.iteration)
+        self.writer.add_scalar('Performance/Opponent_Style_Current_Target_Seconds', target_time, self.iteration)
+        self.writer.add_scalar('Performance/Opponent_Style_Current_Fit_Seconds', elapsed - target_time, self.iteration)
+
     def _release_merged_memory_pool(self):
         """在最终关闭或采集内存告急时释放可重建的 CPU 轨迹合并池"""
         self.merged_memory = None
         self.deck_profile_catalog = None
+        self.opponent_deck_catalog = OpponentDeckCatalog()
         self.buffer_allocated = False
         gc.collect()
 
@@ -1171,9 +1405,9 @@ class PPOTrainer:
                 "请关闭高内存程序、扩大页面文件，或降低 Worker/批量规模。"
             )
 
-    def _restore_training_state(self, checkpoint):
+    def _restore_training_state(self, checkpoint, model=None):
         """严格恢复优化器、混合精度和训练进度状态"""
-        self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+        restore_training_optimizer(self.optimizer, model, checkpoint)
         scaler_state = checkpoint['scaler_state_dict']
         if self.scaler.is_enabled():
             if scaler_state:
@@ -1387,6 +1621,7 @@ class PPOTrainer:
             pending.discard(worker_id)
 
     def collect_rollouts(self):
+        self.opponent_deck_catalog = OpponentDeckCatalog()
         graph_runner = getattr(self, 'inference_graph', None)
         if graph_runner is not None:
             self.agent.net.eval()
@@ -1732,6 +1967,13 @@ class PPOTrainer:
                 for k in self.merged_memory['aux'].keys():
                     self.merged_memory['aux'][k][cursor:cursor+s] = data['aux'][k][:s]
                     
+                # 监督按实际接纳的行映射到全局，缺损的附加标签不丢弃有效 PPO 样本
+                try:
+                    self.opponent_deck_catalog.merge_bundle(
+                        data.get('opponent_decks'), row_offset=cursor, accepted_steps=s,
+                        source_steps=data['action'].shape[0])
+                except (ValueError, TypeError) as error:
+                    print(f'⚠️ {os.path.basename(f)} 的对手构筑标签无效，已跳过该块监督：{error}')
                 cursor += s
                 for key in episode_sums:
                     episode_sums[key] += data.get(key, 0)
@@ -2067,10 +2309,17 @@ class PPOTrainer:
                 torch.cuda.empty_cache()
                 print(f'♻️ [CUDA图] PPO前已释放 {released} 个采集图缓存，下一轮自动重建')
             self.agent.net.train()
+            previous_step = self.train_step
             try:
                 self._update_policy_training(total_steps)
             finally:
                 self.agent.net.eval()
+            if getattr(self, 'opponent_deck_catalog', None) is not None:
+                self.optimizer.zero_grad(set_to_none=True)
+                if self.train_step > previous_step:
+                    self._fit_opponent_style_round(total_steps)
+                else:
+                    self.writer.add_scalar('Opponent_Style_Current/Skipped_No_PPO_Update', 1, self.iteration)
 
     def _update_policy_training(self, total_steps):
         """
@@ -2707,7 +2956,7 @@ class PPOTrainer:
                     checkpoint['training_lineage'] = dict(self.training_lineage, ppo_iteration=self.iteration)
                 if self.initialization_source is not None:
                     checkpoint['initialization'] = self.initialization_source
-                torch.save(checkpoint, path)
+                self._save_policy_checkpoint(checkpoint, path)
 
                 onnx_record = None
                 onnx_error = None
@@ -2829,6 +3078,7 @@ class PPOTrainer:
                 model_id=self.model_id,
                 model_prefix=self.model_prefix,
                 iteration=current_iter,
+                network_config=self.net_config,
                 **({'training_lineage': dict(lineage, ppo_iteration=current_iter)} if lineage else {}),
             )
             artifact_record = describe_onnx_artifact(

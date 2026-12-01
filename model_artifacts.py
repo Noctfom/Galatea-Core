@@ -24,7 +24,7 @@ from checkpoint_utils import (
     validate_training_checkpoint_file,
     validate_model_id,
 )
-from protocol_schema import (get_current_protocol_metadata, validate_protocol_metadata,
+from protocol_schema import (candidate_context_version, get_current_protocol_metadata, validate_protocol_metadata,
                              SemanticLookupMismatchError, ObservationProtocolMismatchError)
 from training_validation import validate_model_prefix
 from semantic_assets import (
@@ -51,6 +51,7 @@ ARTIFACT_MANIFEST_FORMAT_VERSION = 3
 # 计算图修订独立于网络参数、观测输入和检查点格式
 ONNX_SEMANTIC_REQUIREMENT_REVISION = 1
 ONNX_SEMANTIC_REQUIREMENT_KEY = "galatea.semantic_requirement_revision"
+ONNX_CANDIDATE_CONTEXT_KEY = "galatea.candidate_context_version"
 
 
 class OnnxGraphImplementationMismatchError(ValueError):
@@ -643,6 +644,7 @@ def _export_updated_onnx(checkpoint, graph_path):
             input_names=keys, output_names=['action_logits', 'values'], dynamo=False)
     tag_onnx_model_identity(graph_path, model_id=checkpoint['model_id'],
         model_prefix=checkpoint['model_prefix'], iteration=checkpoint['iteration'],
+        network_config=checkpoint['net_config'],
         **({'training_lineage': checkpoint['training_lineage']} if checkpoint.get('training_lineage') else {}))
     onnx.checker.check_model(str(graph_path))
     options = ort.SessionOptions()
@@ -765,6 +767,8 @@ def inspect_onnx_updates(model_directory='./models', *, checkpoint_paths=None):
                 expected_model_id=metadata['model_id'] if metadata else None)
             if record['model_id'] is None:
                 raise ValueError('ONNX缺少Core模型身份')
+            if metadata and candidate_context_version(metadata['net_config']) != candidate_context_version(record):
+                raise OnnxGraphImplementationMismatchError('ONNX候选集合评分版本与同名PTH不一致，需要重新导出')
             appended = record['card_vocab_card_count'] < protocol['card_vocab_card_count']
             row.update(status='append_only' if appended else 'current', needs_update=appended,
                 reason='旧卡语义前缀一致，仍可加载；尚未包含新增卡片语义' if appended else '当前协议、语义及依赖文件一致')
@@ -1059,6 +1063,7 @@ def tag_onnx_model_identity(
     iteration,
     model_protocol_version=MODEL_PROTOCOL_VERSION,
     training_lineage=None,
+    network_config=None,
 ):
     """把模型身份与模型协议版本写入 ONNX 主图并原子替换"""
     import onnx
@@ -1078,6 +1083,7 @@ def tag_onnx_model_identity(
     properties = {item.key: item.value for item in model.metadata_props}
     properties.update(
         {
+            ONNX_CANDIDATE_CONTEXT_KEY: str(candidate_context_version(network_config or {})),
             ONNX_SEMANTIC_REQUIREMENT_KEY: str(ONNX_SEMANTIC_REQUIREMENT_REVISION),
             ONNX_IDENTITY_KEYS["model_id"]: model_id,
             ONNX_IDENTITY_KEYS["model_prefix"]: model_prefix,
@@ -1237,6 +1243,8 @@ def _validate_onnx_artifact_manifest(
         )
     if onnx_record.get("files") != record["files"]:
         raise ValueError(f"ONNX artifact file list mismatch: {marker_path.name}")
+    if candidate_context_version(onnx_record) != candidate_context_version(record):
+        raise OnnxGraphImplementationMismatchError(f'ONNX候选集合评分版本与清单不一致: {marker_path.name}')
     if payload.get('training_lineage') != record.get('training_lineage'):
         raise ValueError(f'ONNX lineage differs from manifest: {marker_path.name}')
     from checkpoint_utils import get_training_lineage
@@ -1583,6 +1591,11 @@ def describe_onnx_artifact(
         "external_data": files[1:],
         "status": "complete",
     }
+    context_tag = properties.get(ONNX_CANDIDATE_CONTEXT_KEY, "0")
+    if context_tag not in ("0", "1"):
+        raise ValueError(f"unsupported ONNX candidate_context_version: {context_tag!r}")
+    if context_tag != "0":
+        record['candidate_context_version'] = int(context_tag)
     if validate_manifest:
         _validate_onnx_artifact_manifest(
             graph_path,
@@ -1956,28 +1969,37 @@ def build_package_model_records(
                 }
             )
             compatibility = checkpoint.get('semantic_compatibility') or checkpoint['net_config'].get('semantic_compatibility')
+            context_version = candidate_context_version(checkpoint['net_config'])
+            if context_version:
+                records[-1]['candidate_context_version'] = context_version
             if compatibility is not None:
                 records[-1]['semantic_compatibility'] = compatibility
     return records
 
 
+def _deployment_manifest_records(records):
+    """GKG 4/5 的外层清单沿用原字段，策略版本从实际模型读取并配对"""
+    return [{key: value for key, value in record.items() if key != 'candidate_context_version'}
+            for record in records]
+
+
+def _model_training_counts(record):
+    lineage = record.get('training_lineage') or {}
+    return lineage.get('ppo_iteration', record['iteration']), lineage.get('bc_epochs', 0)
+
+
 def get_model_iteration_mismatch(records):
     """比较同一选择中的 PTH 与 ONNX 轮次集合，并返回可展示的提示"""
-    checkpoint_iterations = {
-        (record.get('training_lineage') or {}).get('ppo_iteration', record["iteration"])
-        for record in records
-        if record.get("format") == "pytorch_checkpoint"
-    }
-    onnx_iterations = {
-        record["iteration"]
-        for record in records
-        if record.get("format") == "onnx"
-    }
-    if checkpoint_iterations and onnx_iterations and checkpoint_iterations != onnx_iterations:
-        return (
-            "PTH 与 ONNX 的内置轮次不一致: "
-            f"PTH={sorted(checkpoint_iterations)}, ONNX={sorted(onnx_iterations)}"
-        )
+    checkpoints = {_model_training_counts(record): candidate_context_version(record)
+                   for record in records if record.get("format") == "pytorch_checkpoint"}
+    graphs = {_model_training_counts(record): candidate_context_version(record)
+              for record in records if record.get("format") == "onnx"}
+    if checkpoints and graphs:
+        if checkpoints.keys() != graphs.keys():
+            return (f"PTH 与 ONNX 的内置轮次不一致（PPO, BC）: "
+                    f"PTH={sorted(checkpoints)}, ONNX={sorted(graphs)}")
+        if checkpoints != graphs:
+            return "同一轮 PTH 与 ONNX 的候选集合评分版本不同"
     return None
 
 
@@ -2011,6 +2033,7 @@ def validate_package_model_records(
     if model_protocol_versions != {MODEL_PROTOCOL_VERSION}:
         raise ValueError("deployment package model protocol version is incompatible")
     for record in records:
+        candidate_context_version(record)
         validate_protocol_metadata(
             record,
             label="deployment model record",
@@ -2022,7 +2045,7 @@ def validate_package_model_records(
     if expected_model_id is not None and model_ids and model_ids != {expected_model_id}:
         raise PermissionError("selected models do not belong to the requested model_id pool")
     artifact_keys = [
-        (record.get("format"), (record.get('training_lineage') or {}).get('ppo_iteration', record.get("iteration"))) for record in records
+        (record.get("format"), _model_training_counts(record)) for record in records
     ]
     if len(artifact_keys) != len(set(artifact_keys)):
         raise ValueError("one deployment package cannot contain duplicate format/iteration artifacts")
@@ -2166,6 +2189,9 @@ def discover_model_repository(model_dir):
                 from checkpoint_utils import checkpoint_stem, get_training_lineage
                 record.update(training_stage=checkpoint.get('training_stage', 'ppo'),
                     training_lineage=get_training_lineage(checkpoint), display_name=checkpoint_stem(checkpoint))
+                context_version = candidate_context_version(checkpoint['net_config'])
+                if context_version:
+                    record['candidate_context_version'] = context_version
                 if (checkpoint.get('training_lineage') is not None and marker_path.is_file()
                         and payload.get('training_lineage') != checkpoint['training_lineage']):
                     raise ValueError('checkpoint lineage differs from manifest')
@@ -2555,7 +2581,7 @@ def create_deployment_package(
         "package_name": package_name,
         "build_time": time.strftime("%Y-%m-%d %H:%M:%S"),
         "models_included": selected_models,
-        "model_artifacts": records,
+        "model_artifacts": _deployment_manifest_records(records),
         "model_files_included": model_files,
         "includes_kb": includes_knowledge_base,
         "includes_staples": "meta_staples.json" in extras,
@@ -2699,7 +2725,7 @@ def validate_deployment_package(stage_dir):
         semantic_root=staged_semantic_root,
     )
     declared_records = manifest.get("model_artifacts")
-    if not isinstance(declared_records, list) or declared_records != actual_records:
+    if not isinstance(declared_records, list) or declared_records != _deployment_manifest_records(actual_records):
         raise ValueError("manifest model identity records do not match embedded metadata")
     actual_model_files = collect_model_artifact_files(
         stage_root,

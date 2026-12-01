@@ -34,7 +34,6 @@ from core_trajectory import (
     CoreTrajectoryInterpreter, CoreTrajectoryWriter,
     DEFAULT_TRAJECTORY_ROOT, runtime_asset_identity, file_sha256, framework_version,
 )
-from decision_evaluation import serialize_state_evaluation
 from protocol_v3_audit import (
     configure_protocol_v3_audit,
     flush_protocol_v3_audit,
@@ -409,7 +408,7 @@ class ModelArena:
         
         # P0
         self.p0_bot = AiBot(device=self.device, initialize_network=False)
-        self._require_model_loaded(self.p0_bot, model_p0_path, "P0")
+        self._require_model_loaded(self.p0_bot, model_p0_path, "P0", self.record_evaluations)
         self.p0_bot.net.eval()
         self.net_config = {
             'd_model': self.p0_bot.net.d_model,
@@ -437,7 +436,7 @@ class ModelArena:
         self.p1_bot = None
         if model_p1_path:
             self.p1_bot = AiBot(device=self.device, initialize_network=False)
-            self._require_model_loaded(self.p1_bot, model_p1_path, "P1")
+            self._require_model_loaded(self.p1_bot, model_p1_path, "P1", self.record_evaluations)
             self.p1_bot.net.eval()
             print(f"🤖 [Opponent] 成功加载模型权重: {model_p1_path}")
         else:
@@ -481,11 +480,11 @@ class ModelArena:
         return "贪心决策 (Argmax)"
 
     @staticmethod
-    def _require_model_loaded(bot, path, player_label):
+    def _require_model_loaded(bot, path, player_label, record_evaluations=False):
         """确保指定玩家模型成功加载，失败时立即终止初始化"""
         if not path:
             raise ValueError(f"{player_label} model path is required")
-        if not bot.load_model(path):
+        if not bot.load_model(path, record_evaluations=record_evaluations):
             raise RuntimeError(f"{player_label} model failed to load: {path}")
 
     @staticmethod
@@ -688,8 +687,10 @@ class ModelArena:
         state_evaluator = None
         if self.logger.is_active and getattr(self, 'record_evaluations', False):
             from arena_evaluation import ArenaStateEvaluator
-            state_evaluator = ArenaStateEvaluator(physical_bots, self._inference_metadata())
+            state_evaluator = ArenaStateEvaluator(physical_bots, self._inference_metadata(),
+                                                 (brain.p0_deck_profile, brain.p1_deck_profile))
             self.logger.recording_metadata['evaluation_sampling'] = 'recorded_frames'
+            self.logger.recording_metadata['opponent_style_status'] = state_evaluator.style_status
         if self.logger.is_active:
             self.logger.recording_metadata.update({
                 'policy_seed': self.last_duel_metadata.get('policy_seed'),
@@ -949,12 +950,9 @@ class ModelArena:
                         if self.logger.is_active:
                             if evaluate:
                                 try:
-                                    evaluation = serialize_state_evaluation(
-                                        output[3], output[1], player=player_to_act,
-                                        sequence_id=brain.transition_recorder.next_sequence_id,
-                                        model_metadata=getattr(active_bot, 'model_metadata', {}),
-                                        policy_metadata=self._inference_metadata(),
-                                    )
+                                    evaluation = state_evaluator.serialize_prediction(
+                                        player_to_act, brain.transition_recorder.next_sequence_id,
+                                        output[1], output[2], output[3])
                                 except Exception as error:
                                     print(f'⚠️ 状态预测记录跳过：{error}')
                             probs = F.softmax(logits.squeeze(0), dim=-1)
@@ -1063,10 +1061,15 @@ class ModelArena:
                                 interpreter.writer.flag(f'rule_observation_failed: {error}')
 
                 if interpreter.writer and response_snapshot is not None:
+                    # 对手真实开局只用于录像评分，规范轨迹保留行动方当时可计算的预测
+                    trajectory_evaluation = evaluation
+                    if evaluation is not None and 'opponent_style_mse' in evaluation:
+                        trajectory_evaluation = evaluation.copy()
+                        del trajectory_evaluation['opponent_style_mse']
                     interpreter.record_response(
                         response_snapshot, resp, msg_type, msg[1:], player_to_act,
                         chosen_index=response_index, observation=response_observation,
-                        evaluation=evaluation, source='model' if model_should_act else 'rule',
+                        evaluation=trajectory_evaluation, source='model' if model_should_act else 'rule',
                     )
                     if msg_queue:
                         interpreter.writer.flag('messages_discarded_after_response')

@@ -80,6 +80,15 @@ class ObservationProtocolMismatchError(ValueError):
 
 MODEL_PROTOCOL_VERSION = 4
 PROTOCOL_SCHEMA_REVISION = 17
+CANDIDATE_CONTEXT_VERSION = 1
+
+
+def candidate_context_version(config):
+    """读取策略头架构，未标记的 V4 检查点使用原独立候选评分"""
+    version = config.get("candidate_context_version", 0)
+    if type(version) is not int or version not in (0, CANDIDATE_CONTEXT_VERSION):
+        raise ValueError(f"unsupported candidate_context_version: {version!r}")
+    return version
 
 
 def _schema_descriptor(card_vocabulary):
@@ -550,6 +559,7 @@ def apply_current_protocol_metadata(
         semantic_root=semantic_root,
     )
     normalized = dict(config)
+    candidate_context_version(normalized)
     present_keys = [key for key in metadata if key in normalized]
     if present_keys and len(present_keys) != len(metadata):
         raise ValueError("network config contains incomplete protocol metadata")

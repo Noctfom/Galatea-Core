@@ -321,6 +321,23 @@ process startup and handshake separately from interaction totals. It is already 
 accumulates successful refresh/response seconds, excluding per-game startup; divide by `Bot_Responses` when comparing
 average response time. No TensorBoard charts are added.
 
+### Predicting opponent deck style
+
+`Opponent_Style_Current/` uses the rollout iteration as its horizontal axis. Both the complete opening deck and the seat-visible states are encoded with the post-PPO model for the iteration. Mean squared error is averaged across vector coordinates. A smaller value means the estimate is closer to this checkpoint’s encoding of the opening list. The older `Opponent_Style/` series uses a frozen target and has a different interpretation.
+
+| Metric suffix | Interpretation |
+|---|---|
+| `Registered_Rows`, `Labeled_Rows`, `Unique_Decks`, `Labeled_Decks` | Accepted decision rows with an opponent deck reference, rows with encodable targets, and distinct deck counts for each group |
+| `Distinct_Deck_Dispersion` | Population variance across distinct deck targets, averaged across coordinates. Each list has equal weight. This needs at least two decks. Values close to zero mean those particular targets cluster together; deck mix affects comparisons across iterations |
+| `Planned_States`, `Observed_States`, `Fit_Games` | Number of selected states, states actually evaluated, and games allocated to fitting. The cap is 256 games with up to three states per game |
+| `<scope>_Rows`, `<scope>_MSE` | State count and pre-fit error for all games, nonmirror games, and each group’s early, middle and late states. Aggregates across stages weight games equally |
+| `Reference_Games`, `<scope>_Reference_MSE`, `<scope>_MSE_Gain` | The observation-free baseline averages this iteration’s re-encodings of up to 64 prior fitting decklists. Gain is baseline MSE minus predictor MSE. Positive values beat that constant. The baseline and gain require prior lists |
+| `Heldout_Games`, `Heldout_<scope>_*` | Every tenth iteration with at least two games, about one fifth of whole games are reserved for evaluation with the updated head. These games can participate in PPO. The same decklists may occur in other games |
+| `Update_Steps`, `Skipped_Nonfinite`, `Skipped_No_PPO_Update` | Successful predictor updates, nonfinite-value skip indicator, and the skip indicator for a round without an effective PPO update |
+| `Performance/Opponent_Style_Current_Target_Seconds`, `Performance/Opponent_Style_Current_Fit_Seconds` | Time to encode current and reference decks, then time spent sampling, rebuilding states, scoring and fitting. Both are recorded after collection |
+
+`Early` is the seat’s first committed decision. `Middle` and `Late` each sample one available decision from 2–64 and 65 onward respectively, with rotating offsets. Read `Heldout_Nonmirror_MSE_Gain` alongside its row count and compare phases separately. Encoding scale, opponent mix, visibility and which games reach later phases all affect the scores. Matching correlations with the player’s own deck can help the predictor. Any benefit to playing strength requires a separate policy evaluation.
+
 ## 10. Independent imitation metrics
 
 Source: [independent trainer](../integrations/imitation/workflow.py), writing

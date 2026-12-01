@@ -205,3 +205,115 @@ class DeckEncoder(nn.Module):
             0.0,
         )
         return deck_style, latent_outputs, per_card_features
+
+
+class DeckCardFeatures:
+    """策略及其开局构筑标签共用的静态卡片特征"""
+
+    def summarize_deck_code_semantics(self, card_ids):
+        """汇聚卡片全部有效 Lua 代码向量，避免无物理查询时的重型槽注意力"""
+        safe_card_ids = card_ids.long().clamp(
+            0,
+            self.semantic_code_index_table.shape[0] - 1,
+        )
+        code_indices = self.semantic_code_index_table[safe_card_ids].long()
+        effect_mask = self.semantic_effect_mask_table[safe_card_ids]
+        flat_indices = code_indices.reshape(-1, code_indices.shape[-1])
+        flat_weights = effect_mask.reshape(
+            -1,
+            effect_mask.shape[-1],
+        ).to(self.code_dict.dtype)
+        code_summary = F.embedding_bag(
+            flat_indices,
+            self.code_dict,
+            mode='sum',
+            per_sample_weights=flat_weights,
+        )
+        code_summary = code_summary / flat_weights.sum(
+            dim=-1,
+            keepdim=True,
+        ).clamp(min=1.0)
+        semantic_summary = self.sem_fusion_proj(
+            self.code_vec_proj(code_summary)
+        ).reshape(*card_ids.shape, self.d_model)
+        return semantic_summary.masked_fill(
+            ~effect_mask.any(dim=-1).unsqueeze(-1),
+            0.0,
+        )
+
+    def deck_card_features(self, card_idx, race, attribute, setcodes):
+        """合成开局构筑及局内画像共用的逐卡静态特征"""
+        return (
+            self.card_embed(card_idx)
+            + self.race_embed(race)
+            + self.attr_embed(attribute)
+            + self.setcode_embed(setcodes).sum(dim=-2)
+            + self.summarize_deck_code_semantics(card_idx)
+        )
+
+
+class OpponentStylePredictor(nn.Module):
+    """从决策席已有的场面表示预测对手开局风格向量"""
+
+    def __init__(self, width: int) -> None:
+        super().__init__()
+        hidden = min(width, 128)
+        # 固定独立的 CPU 初始化，接续旧检查点时不改变策略和采样器的随机序列
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(0)
+            self.layers = nn.Sequential(
+                nn.Linear(width, hidden, device='cpu', dtype=torch.float32),
+                nn.SiLU(),
+                nn.Linear(hidden, width, device='cpu', dtype=torch.float32),
+            )
+
+    @torch.autocast('cpu', enabled=False)
+    @torch.autocast('cuda', enabled=False)
+    def forward(self, state_repr: torch.Tensor) -> torch.Tensor:
+        """从行动方已编码的可见状态预测当前模型的 FP32 开局风格"""
+        return self.layers(state_repr.detach().float())
+
+
+@torch.no_grad()
+@torch.autocast('cpu', enabled=False)
+@torch.autocast('cuda', enabled=False)
+def encode_current_opening_styles(model, profiles, *, batch_size=16):
+    """用当前模型按开局完整牌表生成监督目标，仅在这次调用内去重"""
+    from card_reader import card_db
+    from card_vocab import get_default_card_vocabulary
+    from deck_protocol import MAX_DECK_PROFILE_ENTRIES
+    from deck_trajectory import DECK_PROFILE_STATIC_OBSERVATION_KEYS, DeckProfileRegistry
+
+    if batch_size < 1:
+        raise ValueError('开局构筑编码的批次大小必须为正数')
+    model = getattr(model, '_orig_mod', model)
+    vocabulary = get_default_card_vocabulary()
+    if model.card_vocab_hash != vocabulary.vocabulary_hash:
+        raise ValueError('当前模型与开局牌表的精确词表不匹配')
+    unique = {profile.profile_id: profile for profile in profiles}
+    valid = []
+    for key, profile in unique.items():
+        entries = profile.entries()
+        if (0 < len(entries) <= MAX_DECK_PROFILE_ENTRIES and
+                all(vocabulary.contains(entry.code) and card_db.get_full_stats(entry.code)[0]
+                    for entry in entries)):
+            valid.append((key, profile))
+
+    targets = {}
+    device = model.card_embed.weight.device
+    for offset in range(0, len(valid), batch_size):
+        group = valid[offset:offset + batch_size]
+        registry = DeckProfileRegistry()
+        for _, profile in group:
+            registry.register_profile(profile, vocabulary)
+        static = registry.export()
+        batch = {key: static[key.removeprefix('deck_')].to(device)
+                 for key in DECK_PROFILE_STATIC_OBSERVATION_KEYS}
+        # 标签始终使用开局牌表，不带起手、抽牌顺序或已经消耗的数量
+        batch['deck_profile_remaining_count'] = batch['deck_profile_initial_count']
+        styles, _, _ = model.encode_deck_profile(batch, return_per_card=False)
+        styles = styles.to(device='cpu', dtype=torch.float32)
+        if not torch.isfinite(styles).all():
+            raise ValueError('当前模型的开局构筑风格含非有限值')
+        targets.update((key, row) for (key, _), row in zip(group, styles.unbind()))
+    return targets

@@ -5,7 +5,7 @@ from typing import Dict, Mapping
 
 import torch
 
-from deck_protocol import MAX_DECK_PROFILE_ENTRIES, DeckProfile
+from deck_protocol import DECK_PROTOCOL_FORMAT_VERSION, MAX_DECK_PROFILE_ENTRIES, DeckProfile
 
 
 DECK_TRAJECTORY_FORMAT_VERSION = 2
@@ -234,6 +234,147 @@ class DeckProfileRegistry:
         return payload
 
 
+class OpponentDeckRegistry:
+    """按已提交的对局登记观察席及对手开局牌表，只供训练端监督使用"""
+
+    def __init__(self):
+        self.profiles: list[DeckProfile] = []
+        self.episodes: list[tuple[int, int, int, int]] = []
+        self._indices: dict[DeckProfile, int] = {}
+
+    def _register(self, profile: DeckProfile) -> int:
+        index = self._indices.get(profile)
+        if index is None:
+            index = len(self.profiles)
+            self._indices[profile] = index
+            self.profiles.append(profile)
+        return index
+
+    def commit_episode(self, start: int, end: int, player: int, opponent_profile: DeckProfile):
+        """半开区间使用本块游标，空局不登记，不保留开局洗牌顺序"""
+        previous_end = self.episodes[-1][1] if self.episodes else 0
+        if start != previous_end or end < start or player not in (0, 1):
+            raise ValueError("对手构筑标签与本块提交区间或物理席不符")
+        if start == end:
+            return
+        profile = DeckProfile(tuple(sorted(opponent_profile.main)), tuple(sorted(opponent_profile.extra)))
+        self.episodes.append((start, end, player, self._register(profile)))
+
+    def export(self) -> dict:
+        """按构筑传递真实卡密，供 Trainer 在本轮权重下编码开局目标"""
+        return {
+            "format_version": 1,
+            "profiles": [profile.to_payload() for profile in self.profiles],
+            "episodes": list(self.episodes),
+        }
+
+
+class OpponentDeckCatalog(OpponentDeckRegistry):
+    """合并各块的构筑和决策行范围，索引独立于策略的己方画像目录"""
+
+    def merge_bundle(self, bundle, *, row_offset: int, accepted_steps: int, source_steps: int) -> None:
+        """先核对整块标签，再将有效前缀中的局部区间平移到 PPO 合并池"""
+        if bundle is None:
+            return
+        if not isinstance(bundle, Mapping) or bundle.get("format_version") != 1:
+            raise ValueError("无法识别对手构筑标签格式")
+        rows = bundle.get("episodes")
+        payloads = bundle.get("profiles")
+        if not isinstance(rows, list) or not isinstance(payloads, list):
+            raise ValueError("对手构筑标签缺少对局区间或牌表目录")
+        previous_end = self.episodes[-1][1] if self.episodes else 0
+        if row_offset < previous_end or not 0 <= accepted_steps <= source_steps:
+            raise ValueError("对手构筑标签与实际合并范围不符")
+
+        local_end = 0
+        accepted = []
+        for row in rows:
+            if not isinstance(row, (tuple, list)) or len(row) != 4 or any(type(n) is not int for n in row):
+                raise ValueError("对手构筑标签的对局区间格式错误")
+            start, end, player, index = row
+            if start != local_end or not start < end <= source_steps:
+                raise ValueError("对手构筑标签未连续覆盖已提交轨迹")
+            if player not in (0, 1) or not 0 <= index < len(payloads):
+                raise ValueError("对手构筑标签的物理席或牌表引用无效")
+            if start < accepted_steps:
+                accepted.append((row_offset + start, row_offset + min(end, accepted_steps), player, index))
+            local_end = end
+        if local_end != source_steps:
+            raise ValueError("对手构筑标签与源轨迹行数不符")
+
+        # 仅解码实际接纳的牌表；所有校验成功后再修改全局目录
+        profiles = {}
+        for _, _, _, index in accepted:
+            if index in profiles:
+                continue
+            payload = payloads[index]
+            if not isinstance(payload, Mapping) or payload.get("format_version") != DECK_PROTOCOL_FORMAT_VERSION:
+                raise ValueError("无法识别对手开局牌表格式")
+            main, extra = payload.get("main"), payload.get("extra")
+            if any(not isinstance(zone, list) or any(type(code) is not int or code <= 0 for code in zone)
+                   for zone in (main, extra)):
+                raise ValueError("对手开局牌表卡密无效")
+            profile = DeckProfile(tuple(sorted(main)), tuple(sorted(extra)))
+            if profile.profile_id != payload.get("profile_id"):
+                raise ValueError("对手构筑身份与开局牌表不符")
+            profiles[index] = profile
+
+        remap = {index: self._register(profile) for index, profile in profiles.items()}
+        self.episodes.extend((start, end, player, remap[index]) for start, end, player, index in accepted)
+
+    def style_samples(self, targets_by_profile, own_catalog=None, own_references=None,
+                      *, iteration=0, max_episodes=256):
+        """取首个决策，并在第 2～64 次和第 65 次以后的实际决策中各轮换取样一次"""
+        if max_episodes < 1:
+            raise ValueError("对手风格抽样的局数上限必须大于零")
+        profile_ids = [profile.profile_id for profile in self.profiles]
+        labeled = {index for index, key in enumerate(profile_ids) if key in targets_by_profile}
+        eligible = [i for i, episode in enumerate(self.episodes) if episode[3] in labeled]
+        if len(eligible) > max_episodes:
+            # 在 Worker 合并的整段序列上等距抽局，逐轮移动起点，不消耗策略的随机数
+            count = len(eligible)
+            positions = sorted((iteration + i * count // max_episodes) % count
+                               for i in range(max_episodes))
+            eligible = [eligible[i] for i in positions]
+
+        own_ids = own_catalog.profile_ids if own_catalog is not None else ()
+        if own_references is not None:
+            own_references = own_references.detach().cpu().reshape(-1)
+        columns = {key: [] for key in ("rows", "episode", "phase", "mirror", "target_indices")}
+        target_table = []
+        table_indices = {}
+        for episode_index in eligible:
+            start, end, _, profile_index = self.episodes[episode_index]
+            profile_id = profile_ids[profile_index]
+            if profile_index not in table_indices:
+                table_indices[profile_index] = len(target_table)
+                target_table.append(targets_by_profile[profile_id])
+            mirror = -1
+            if own_ids and own_references is not None and start < own_references.numel():
+                own_index = int(own_references[start])
+                if 0 <= own_index < len(own_ids):
+                    mirror = int(own_ids[own_index] == profile_id)
+
+            # 使用已走到的决策数，短局和可信截断都不会被误记为较深时点
+            length = end - start
+            rotation = iteration + episode_index * 2654435761
+            rows = [start]
+            if length >= 2:
+                rows.append(start + 1 + rotation % min(length - 1, 63))
+            if length >= 65:
+                rows.append(start + 64 + rotation % (length - 64))
+            for phase, row in enumerate(rows):
+                columns["rows"].append(row)
+                columns["episode"].append(episode_index)
+                columns["phase"].append(phase)
+                columns["mirror"].append(mirror)
+                columns["target_indices"].append(table_indices[profile_index])
+
+        result = {key: torch.tensor(values, dtype=torch.long) for key, values in columns.items()}
+        result["targets"] = torch.stack(target_table) if target_table else torch.empty((0, 0), dtype=torch.float32)
+        return result
+
+
 def validate_deck_profile_bundle(bundle: Mapping[str, torch.Tensor]) -> None:
     """严格校验 Worker 卡组目录，拒绝损坏索引进入 PPO 合并池"""
     if not isinstance(bundle, Mapping):
@@ -283,6 +424,11 @@ class DeckProfileCatalog:
     def profile_count(self) -> int:
         """返回当前轮次已登记的全局画像数量"""
         return len(self._profiles)
+
+    @property
+    def profile_ids(self) -> tuple[str, ...]:
+        """按全局画像索引返回开局主卡组和额外卡组的内容身份"""
+        return tuple(key.hex() for key in self._profile_indices)
 
     def merge_bundle(self, bundle: Mapping[str, torch.Tensor]) -> torch.Tensor:
         """合并一个 Worker 目录并返回局部索引到全局索引的映射"""

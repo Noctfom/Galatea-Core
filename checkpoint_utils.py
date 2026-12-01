@@ -11,8 +11,10 @@ from pathlib import Path
 import torch
 
 from protocol_schema import (
+    CANDIDATE_CONTEXT_VERSION,
     MODEL_PROTOCOL_VERSION,
     apply_current_protocol_metadata,
+    candidate_context_version,
     get_current_protocol_metadata,
     observation_protocol_update,
     validate_protocol_metadata,
@@ -22,6 +24,7 @@ from training_validation import validate_model_prefix
 
 # 仅表示训练检查点数据协议，必须独立于 app.py 中的框架版本维护
 CHECKPOINT_FORMAT_VERSION = 3
+OPPONENT_STYLE_TARGET_MODE = 'current_opening_v1'
 DEFAULT_MODEL_PREFIX = "galatea"
 MAX_CHECKPOINT_FILE_BYTES = 32 * 1024 * 1024 * 1024
 
@@ -247,6 +250,17 @@ def checkpoint_observation_history(checkpoint, *, card_vocabulary=None):
     return history
 
 
+def _validate_candidate_context_weights(checkpoint):
+    config = checkpoint['net_config']
+    weights = checkpoint['model_state_dict']
+    name = 'candidate_set_scorer.weight'
+    if bool(candidate_context_version(config)) != (name in weights):
+        raise ValueError("检查点的候选集合评分版本与实际权重不符")
+    if name in weights and (not torch.is_tensor(weights[name]) or
+                            tuple(weights[name].shape) != (config.get('d_model', 512),)):
+        raise ValueError("检查点的候选集合评分权重与网络宽度不符")
+
+
 def inspect_training_checkpoint(path, map_location="cpu"):
     """安全读取 WebUI 所需的检查点身份和架构元数据，不修改文件"""
     checkpoint = safe_load_torch_checkpoint(
@@ -265,6 +279,7 @@ def inspect_training_checkpoint(path, map_location="cpu"):
         validate_model_prefix(checkpoint.get("model_prefix"))
         net_config = checkpoint.get("net_config")
         apply_current_protocol_metadata(net_config)
+        _validate_candidate_context_weights(checkpoint)
         for key in get_current_protocol_metadata():
             if checkpoint.get(key) != net_config.get(key):
                 raise ValueError(f"checkpoint top-level {key} does not match checkpoint net_config")
@@ -352,6 +367,7 @@ def validate_training_checkpoint(
     validate_model_id(checkpoint["model_id"])
     validate_model_prefix(checkpoint["model_prefix"])
     net_config = checkpoint["net_config"]
+    _validate_candidate_context_weights(checkpoint)
     validate_protocol_metadata(
         net_config,
         label="checkpoint net_config",
@@ -424,7 +440,37 @@ def validate_training_checkpoint_file(
 
 def restore_model_state_strict(model, checkpoint):
     """在 torch.compile 包装前严格恢复模型参数"""
-    model.load_state_dict(checkpoint["model_state_dict"], strict=True)
+    weights = checkpoint["model_state_dict"]
+    scorer = getattr(model, "candidate_set_scorer", None)
+    if scorer is not None and candidate_context_version(checkpoint.get("net_config", {})) == 0:
+        if "candidate_set_scorer.weight" in weights:
+            raise ValueError("旧策略头标记与检查点中的候选集合权重不符")
+        weights = {**weights, "candidate_set_scorer.weight": torch.zeros_like(scorer.weight)}
+    model.load_state_dict(weights, strict=True)
+
+
+def training_network_config(config):
+    """为新训练或接续训练选择当前策略头，推理仍按文件中记录的架构"""
+    normalized = apply_current_protocol_metadata(config)
+    normalized["candidate_context_version"] = CANDIDATE_CONTEXT_VERSION
+    return normalized
+
+
+def restore_training_optimizer(optimizer, model, checkpoint):
+    """按原顺序恢复 Adam 动量，只给旧架构末尾新增的评分权重留出空槽"""
+    state = checkpoint["optimizer_state_dict"]
+    scorer = getattr(model, "candidate_set_scorer", None)
+    if scorer is not None and candidate_context_version(checkpoint["net_config"]) == 0:
+        groups = state["param_groups"]
+        if len(groups) != 1 or len(optimizer.param_groups) != 1:
+            raise ValueError("旧检查点的 Adam 参数分组与候选集合迁移不符")
+        current = optimizer.param_groups[0]["params"]
+        old_ids = groups[0]["params"]
+        if (current[-1] is not scorer.weight or old_ids != list(range(len(current) - 1))
+                or not set(state["state"]).issubset(old_ids)):
+            raise ValueError("旧检查点的 Adam 参数顺序与候选集合迁移不符")
+        state = {**state, "param_groups": [{**groups[0], "params": [*old_ids, len(old_ids)]}]}
+    optimizer.load_state_dict(state)
 
 
 def canonical_model_state_dict(model, *, to_cpu=False):
@@ -438,6 +484,34 @@ def canonical_model_state_dict(model, *, to_cpu=False):
     return canonical
 
 
+def current_opponent_style_predictor(checkpoint):
+    """只读取按当期完整开局牌表监督的风格头，旧坐标的权重与动量不参与迁移"""
+    saved = checkpoint.get('opponent_style_predictor')
+    if saved is None:
+        return None
+    if not isinstance(saved, dict):
+        raise ValueError('检查点中的对手风格预测器记录不是字典')
+    if saved.get('target_mode') != OPPONENT_STYLE_TARGET_MODE:
+        return None
+    if (not isinstance(saved.get('model_state_dict'), dict)
+            or not saved['model_state_dict']
+            or type(saved.get('update_steps')) is not int or saved['update_steps'] < 0
+            or not isinstance(saved.get('reference_decks'), list)):
+        raise ValueError('当期对手风格预测器缺少有效的权重、更新次数或参考牌表')
+    return saved
+
+
+def inherit_opponent_style_predictor(checkpoint, payload, *, reset_optimizer=False):
+    """派生分支时携带当期风格头与参考牌表，权重初始化分支重置动量"""
+    saved = current_opponent_style_predictor(checkpoint)
+    if saved is None:
+        return
+    inherited = dict(saved)
+    if reset_optimizer:
+        inherited.pop('optimizer_state_dict', None)
+    payload['opponent_style_predictor'] = inherited
+
+
 def initialize_ppo_from_weights(source_path, output_root='./models', *, learning_rate=1e-4,
                                 model_prefix=None, checkpoint=None):
     """Create a separate PPO branch; never restore a BC optimizer or counters."""
@@ -449,7 +523,7 @@ def initialize_ppo_from_weights(source_path, output_root='./models', *, learning
     lineage = get_training_lineage(checkpoint)
     prefix = validate_model_prefix(model_prefix or lineage['base_prefix'])
     lineage = dict(lineage, base_prefix=prefix)
-    config = apply_current_protocol_metadata(checkpoint['net_config'])
+    config = training_network_config(checkpoint['net_config'])
     network = GalateaNet(config).cpu()
     restore_model_state_strict(network, checkpoint)
     optimizer = torch.optim.Adam(network.parameters(), lr=learning_rate)
@@ -468,6 +542,7 @@ def initialize_ppo_from_weights(source_path, output_root='./models', *, learning
         'initialization': {'checkpoint': str(Path(source_path).resolve()), 'sha256': file_sha256(source_path),
             'model_id': checkpoint['model_id'], 'training_stage': checkpoint.get('training_stage', 'ppo'),
             'optimizer_reset': True, 'ppo_update_counters_reset': True}}
+    inherit_opponent_style_predictor(checkpoint, payload, reset_optimizer=True)
     path = root / (checkpoint_stem(payload) + '.pth')
     temporary = path.with_suffix('.pth.tmp')
     torch.save(payload, temporary)

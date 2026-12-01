@@ -298,10 +298,12 @@ def train_imitation(dataset_path, *, init_from=None, resume=None, output='./mode
     """BC has its own optimizer, identity, budgets and checkpoints; never invokes PPO."""
     from checkpoint_utils import (CHECKPOINT_FORMAT_VERSION, canonical_model_state_dict,
                                   generate_model_id, load_training_checkpoint, get_training_lineage, checkpoint_stem,
-                                  checkpoint_semantic_history, checkpoint_observation_history)
+                                  checkpoint_semantic_history, checkpoint_observation_history,
+                                  restore_model_state_strict, restore_training_optimizer, training_network_config,
+                                  inherit_opponent_style_predictor)
     from galatea_net import GalateaNet
     from model_artifacts import write_checkpoint_artifact_manifest
-    from protocol_schema import apply_current_protocol_metadata, get_current_protocol_metadata
+    from protocol_schema import get_current_protocol_metadata
     from training_lock import TrainerProcessLock
     from training_validation import validate_model_prefix
     from torch.utils.tensorboard import SummaryWriter
@@ -341,9 +343,9 @@ def train_imitation(dataset_path, *, init_from=None, resume=None, output='./mode
             current = {'batch_size': batch_size, 'learning_rate': learning_rate, 'seed': seed}
             if previous != current:
                 raise ValueError('resume must keep batch size, learning rate and seed; use init-from to branch')
-        config = apply_current_protocol_metadata(checkpoint['net_config'])
+        config = training_network_config(checkpoint['net_config'])
         network = GalateaNet(config)
-        network.load_state_dict(checkpoint['model_state_dict'], strict=True)
+        restore_model_state_strict(network, checkpoint)
         parameters = configure_policy_learning(network)
         network.to(device)
         optimizer = torch.optim.Adam(parameters, lr=learning_rate)
@@ -353,7 +355,7 @@ def train_imitation(dataset_path, *, init_from=None, resume=None, output='./mode
             run_id, model_id, model_prefix = checkpoint['run_id'], checkpoint['model_id'], checkpoint['model_prefix']
             root = Path(resume).resolve().parent
             start_epoch, updates, examples = checkpoint['iteration'], checkpoint['train_step'], checkpoint['global_step']
-            optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+            restore_training_optimizer(optimizer, network, checkpoint)
             scaler.load_state_dict(checkpoint['scaler_state_dict'])
             if 'rng_state' in checkpoint['imitation']:
                 torch.set_rng_state(checkpoint['imitation']['rng_state'])
@@ -379,6 +381,8 @@ def train_imitation(dataset_path, *, init_from=None, resume=None, output='./mode
         previous_selection = checkpoint.get('imitation', {}).get('selection') if resume else None
         semantic_history = checkpoint_semantic_history(checkpoint)
         observation_history = checkpoint_observation_history(checkpoint)
+        style_fields = {}
+        inherit_opponent_style_predictor(checkpoint, style_fields)
         del checkpoint
         lock.set_run_id(run_id)
         writer = SummaryWriter(log_dir=str(Path('runs') / f'imitation_{run_id}'),
@@ -429,7 +433,7 @@ def train_imitation(dataset_path, *, init_from=None, resume=None, output='./mode
                         'training_stage': 'imitation', 'training_lineage': lineage}) + '.pth')
                     if record['new_best_validation']:
                         best_checkpoint = str(path)
-                    payload = {'checkpoint_format_version': CHECKPOINT_FORMAT_VERSION,
+                    payload = {**style_fields, 'checkpoint_format_version': CHECKPOINT_FORMAT_VERSION,
                         **get_current_protocol_metadata(), 'net_config': config,
                         'semantic_compatibility': config.get('semantic_compatibility'),
                         'semantic_asset_updates': semantic_history,

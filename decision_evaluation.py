@@ -105,12 +105,16 @@ def replay_evaluation_summary(replay):
                     coverage[side]['invalid'] += 1
                 continue
             loss, draw, win, remaining = values
-            points.append({
+            point = {
                 'frame': frame_index, 'perspective': side,
                 'win_probability': win, 'draw_probability': draw, 'loss_probability': loss,
                 'expected_score': win + 0.5 * draw, 'remaining_events': remaining,
                 'snapshot_source': evaluation.get('snapshot_source', 'legacy_decision'),
-            })
+            }
+            style_mse = evaluation.get('opponent_style_mse')
+            if type(style_mse) in (float, int) and 0 <= style_mse < math.inf:
+                point['opponent_style_mse'] = style_mse
+            points.append(point)
             stats = coverage[side]
             stats['valid'] += 1
             if stats['first_frame'] is None:
