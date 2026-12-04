@@ -1,6 +1,6 @@
 # 🗺️ Development Roadmap
 
-> Applies to v3.18.0. Checked items have landed; unchecked items are TODOs. Full V4 deployment does not mean deck-building/BO3 or long-run acceptance is complete.
+> Applies to v3.18.1. Checked items have landed; unchecked items are TODOs. Full V4 deployment does not mean deck-building/BO3 or long-run acceptance is complete.
 
 ## Collection scheduling and runtime visibility
 
@@ -22,9 +22,12 @@ See the [V4 Protocol Implementation Specification](protocol_v4_implementation_en
 - [x] 3.17.8 tracks PPO repetitions and Arena backtracking from each acting seat's visible state. Each seat retains its own counts across alternating decisions
 - [x] 3.17.9 freezes both deck orders, swaps seats across checkpoints, normalizes retry interventions and changed choices by model decisions, and reports results by executor and seat
 - [x] 3.18.0 conditions action scores on a pooled representation of the legal options for the current prompt
+- [x] 3.18.0 uses the post-PPO model to encode complete opponent opening decks, trains an independent style predictor from seat-visible states and records per-frame error for model seats in arena replays. See [opponent deck style](architecture_en.md#predicting-opponent-deck-style-during-play)
+- [x] 3.18.1 adds bounded opponent FiLM before the action intent projection, with gradual activation based on nonmirror holdouts and a predictor-only training control
 
 - [ ] Expand the roster with documented training-family holdouts and more independent deals to measure small strength changes and cross-family generalization
-- [ ] Define candidate sets, observable labels, censoring and leakage tests for hidden cards, opponent responses and deck style. Evaluate before conditioning the policy or opponent FiLM on a learned representation
+- [ ] Measure generalization to unfamiliar builds during resumed training and compare policy strength with opponent FiLM on and off using equal collection budgets and paired deals with swapped seats
+- [ ] Define verifiable candidates and missing labels for hidden cards and opponent reactions. Distinguish a legal response opportunity from an actual activation and verify input visibility from the acting seat
 
 - [x] Bind complete runtime `desc` values to code-semantic slots through Lua Effect object identity; never infer slots from description low bits, and safely fall back for dynamic or ambiguous scripts
 - [x] Complete structured auxiliary heads and a continuous goal-planning latent from verifiable immediate, multi-horizon future, and terminal posteriors; do not use hand-authored tactics or present attention/latent dimensions as explanations

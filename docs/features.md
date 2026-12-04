@@ -2,7 +2,7 @@
 
 > 本文档详细介绍 Galatea-Core 的各个功能模块，包括 WebUI 界面和命令行工具。
 
-> 文档适用于 **Galatea-Core v3.18.0**，使用模型协议 V4、检查点格式 3 和观测修订 17。已知修订 14～16 的兼容 PTH 可接续训练。见[公开观测](public_observations.md)。
+> 文档适用于 **Galatea-Core v3.18.1**，使用模型协议 V4、检查点格式 3 和观测修订 17。已知修订 14～16 的兼容 PTH 可接续训练。见[公开观测](public_observations.md)。
 
 ---
 

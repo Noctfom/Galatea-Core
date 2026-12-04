@@ -226,7 +226,7 @@ def prepare_demonstrations(source, output, *, mode='episode', seed=73, expert_se
 
 
 FROZEN_PREFIXES = ('value_head.', 'auxiliary_heads.', 'goal_planner.target_decoder.',
-                   'plan_value_proj.', 'plan_value_gate')
+                   'plan_value_proj.', 'plan_value_gate', 'opponent_policy_film.predictor.')
 
 
 def configure_policy_learning(network):
@@ -249,6 +249,8 @@ def behavior_clone_loss(logits, labels, weights):
 def _epoch(network, dataset, *, split, batch_size, epoch, seed, device, optimizer=None, scaler=None):
     training = optimizer is not None
     network.train(training)
+    film = getattr(network, 'opponent_policy_film', None)
+    inactive_projection = film.inactive_projection_parameters() if training and film is not None else ()
     count = correct = 0
     loss_sum = 0.0
     balanced_loss_sum = 0.0
@@ -267,6 +269,8 @@ def _epoch(network, dataset, *, split, batch_size, epoch, seed, device, optimize
             raise ValueError('non-finite imitation loss; no optimizer update applied')
         if training:
             scaler.scale(loss).backward()
+            for parameter in inactive_projection:
+                parameter.grad = None
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_([p for p in network.parameters() if p.requires_grad], 0.5,
                                           error_if_nonfinite=True)

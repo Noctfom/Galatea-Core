@@ -12,9 +12,11 @@ import torch
 
 from protocol_schema import (
     CANDIDATE_CONTEXT_VERSION,
+    OPPONENT_FILM_VERSION,
     MODEL_PROTOCOL_VERSION,
     apply_current_protocol_metadata,
     candidate_context_version,
+    opponent_film_version,
     get_current_protocol_metadata,
     observation_protocol_update,
     validate_protocol_metadata,
@@ -250,15 +252,40 @@ def checkpoint_observation_history(checkpoint, *, card_vocabulary=None):
     return history
 
 
-def _validate_candidate_context_weights(checkpoint):
+def _validate_policy_weights(checkpoint):
     config = checkpoint['net_config']
     weights = checkpoint['model_state_dict']
+    if 'opponent_style_film' in checkpoint and type(checkpoint['opponent_style_film']) is not bool:
+        raise ValueError("检查点的对手风格调制开关必须为布尔值")
     name = 'candidate_set_scorer.weight'
     if bool(candidate_context_version(config)) != (name in weights):
         raise ValueError("检查点的候选集合评分版本与实际权重不符")
     if name in weights and (not torch.is_tensor(weights[name]) or
                             tuple(weights[name].shape) != (config.get('d_model', 512),)):
         raise ValueError("检查点的候选集合评分权重与网络宽度不符")
+    prefix = 'opponent_policy_film.'
+    film_keys = {key[len(prefix):] for key in weights if key.startswith(prefix)}
+    if not opponent_film_version(config):
+        if film_keys:
+            raise ValueError("检查点包含未标记的对手风格调制权重")
+        return
+    width = config.get('d_model', 512)
+    hidden, rank = min(128, width), min(64, width)
+    shapes = {'strength': (), 'predictor.layers.0.weight': (hidden, width),
+              'predictor.layers.0.bias': (hidden,), 'predictor.layers.2.weight': (width, hidden),
+              'predictor.layers.2.bias': (width,), 'condition.weight': (rank, width),
+              'output.weight': (2 * width, rank)}
+    if film_keys != shapes.keys() or any(
+        not torch.is_tensor(weights[prefix + key]) or tuple(weights[prefix + key].shape) != shape
+        for key, shape in shapes.items()
+    ):
+        raise ValueError("检查点的对手风格调制权重不完整或维度不符")
+    strength = weights[prefix + 'strength']
+    if strength.dtype != torch.float32:
+        raise ValueError("检查点的对手风格调制强度须为 FP32")
+    if not strength.is_meta and getattr(strength, 'fake_mode', None) is None:
+        if not 0.0 <= strength.item() <= 1.0:
+            raise ValueError("检查点的对手风格调制强度须在 0 到 1 之间")
 
 
 def inspect_training_checkpoint(path, map_location="cpu"):
@@ -279,7 +306,7 @@ def inspect_training_checkpoint(path, map_location="cpu"):
         validate_model_prefix(checkpoint.get("model_prefix"))
         net_config = checkpoint.get("net_config")
         apply_current_protocol_metadata(net_config)
-        _validate_candidate_context_weights(checkpoint)
+        _validate_policy_weights(checkpoint)
         for key in get_current_protocol_metadata():
             if checkpoint.get(key) != net_config.get(key):
                 raise ValueError(f"checkpoint top-level {key} does not match checkpoint net_config")
@@ -367,7 +394,7 @@ def validate_training_checkpoint(
     validate_model_id(checkpoint["model_id"])
     validate_model_prefix(checkpoint["model_prefix"])
     net_config = checkpoint["net_config"]
-    _validate_candidate_context_weights(checkpoint)
+    _validate_policy_weights(checkpoint)
     validate_protocol_metadata(
         net_config,
         label="checkpoint net_config",
@@ -446,6 +473,15 @@ def restore_model_state_strict(model, checkpoint):
         if "candidate_set_scorer.weight" in weights:
             raise ValueError("旧策略头标记与检查点中的候选集合权重不符")
         weights = {**weights, "candidate_set_scorer.weight": torch.zeros_like(scorer.weight)}
+    film = getattr(model, 'opponent_policy_film', None)
+    if film is not None and not opponent_film_version(checkpoint.get('net_config', {})):
+        if any(key.startswith('opponent_policy_film.') for key in weights):
+            raise ValueError("旧策略标记与检查点中的对手风格调制权重不符")
+        # 接续时只补齐新增分支，零强度和零输出保证首个动作沿用旧策略
+        defaults = film.state_dict()
+        defaults['strength'] = torch.zeros_like(defaults['strength'])
+        defaults['output.weight'] = torch.zeros_like(defaults['output.weight'])
+        weights = {**weights, **{f'opponent_policy_film.{key}': value for key, value in defaults.items()}}
     model.load_state_dict(weights, strict=True)
 
 
@@ -453,23 +489,33 @@ def training_network_config(config):
     """为新训练或接续训练选择当前策略头，推理仍按文件中记录的架构"""
     normalized = apply_current_protocol_metadata(config)
     normalized["candidate_context_version"] = CANDIDATE_CONTEXT_VERSION
+    normalized["opponent_film_version"] = OPPONENT_FILM_VERSION
     return normalized
 
 
 def restore_training_optimizer(optimizer, model, checkpoint):
-    """按原顺序恢复 Adam 动量，只给旧架构末尾新增的评分权重留出空槽"""
+    """保留原 Adam 动量，只为当前优化器实际包含的新增尾部参数补空槽"""
     state = checkpoint["optimizer_state_dict"]
     scorer = getattr(model, "candidate_set_scorer", None)
-    if scorer is not None and candidate_context_version(checkpoint["net_config"]) == 0:
+    new_params = []
+    if scorer is not None and not candidate_context_version(checkpoint['net_config']):
+        new_params.append(scorer.weight)
+    film = getattr(model, 'opponent_policy_film', None)
+    if film is not None and not opponent_film_version(checkpoint['net_config']):
+        new_params.extend(film.parameters())
+    if new_params:
         groups = state["param_groups"]
         if len(groups) != 1 or len(optimizer.param_groups) != 1:
-            raise ValueError("旧检查点的 Adam 参数分组与候选集合迁移不符")
+            raise ValueError("旧检查点的 Adam 参数分组与策略迁移不符")
         current = optimizer.param_groups[0]["params"]
         old_ids = groups[0]["params"]
-        if (current[-1] is not scorer.weight or old_ids != list(range(len(current) - 1))
+        current_ids = {id(p) for p in current}
+        appended = [id(p) for p in new_params if id(p) in current_ids]
+        if (old_ids != list(range(len(current) - len(appended)))
+                or [id(p) for p in current[len(old_ids):]] != appended
                 or not set(state["state"]).issubset(old_ids)):
-            raise ValueError("旧检查点的 Adam 参数顺序与候选集合迁移不符")
-        state = {**state, "param_groups": [{**groups[0], "params": [*old_ids, len(old_ids)]}]}
+            raise ValueError("旧检查点的 Adam 参数顺序与策略迁移不符")
+        state = {**state, "param_groups": [{**groups[0], "params": list(range(len(current)))}]}
     optimizer.load_state_dict(state)
 
 
@@ -503,6 +549,8 @@ def current_opponent_style_predictor(checkpoint):
 
 def inherit_opponent_style_predictor(checkpoint, payload, *, reset_optimizer=False):
     """派生分支时携带当期风格头与参考牌表，权重初始化分支重置动量"""
+    if 'opponent_style_film' in checkpoint:
+        payload['opponent_style_film'] = checkpoint['opponent_style_film']
     saved = current_opponent_style_predictor(checkpoint)
     if saved is None:
         return

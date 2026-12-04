@@ -2,7 +2,7 @@
 
 > Complete guide to all Galatea-Core modules, including WebUI and CLI tools.
 
-> This guide covers **Galatea-Core v3.18.0**, Model Protocol V4, checkpoint format 3 and observation revision 17. Compatible PTH checkpoints from known revisions 14–16 can resume training. See [public observations](public_observations_en.md).
+> This guide covers **Galatea-Core v3.18.1**, Model Protocol V4, checkpoint format 3 and observation revision 17. Compatible PTH checkpoints from known revisions 14–16 can resume training. See [public observations](public_observations_en.md).
 
 ---
 

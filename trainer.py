@@ -173,6 +173,8 @@ class OpponentStyleLearner:
     """用当期玩家可见状态回归同一模型的开局构筑向量"""
 
     REFERENCE_GAMES = 64
+    POLICY_MIN_NONMIRROR_GAMES = 4
+    POLICY_STRENGTH_STEP = 1 / 8
     SCOPES = ('All', 'Early', 'Middle', 'Late', 'Nonmirror',
               'Nonmirror_Early', 'Nonmirror_Middle', 'Nonmirror_Late')
 
@@ -205,13 +207,14 @@ class OpponentStyleLearner:
             'reference_decks': [profile.to_payload() for profile in self.reference_decks],
         }
 
-    def _loss_metrics(self, states, samples, positions, reference):
+    def _loss_metrics(self, states, samples, positions, reference, *, predictor=None):
         """按局等权计算误差与无观察基线，分时段各局至多一项"""
         targets = samples['targets'][samples['target_indices'][positions]]
         _, groups, counts = samples['episode'][positions].unique(return_inverse=True, return_counts=True)
         weights = counts[groups].float().reciprocal()
         device = next(self.head.parameters()).device
-        errors = (self.head(states[positions].to(device)) - targets.to(device)).square().mean(dim=-1)
+        predictor = self.head if predictor is None else predictor
+        errors = (predictor(states[positions].to(device)) - targets.to(device)).square().mean(dim=-1)
         measured = errors.detach().cpu()
         loss = (errors * weights.to(device)).sum() / len(counts)
         if not torch.isfinite(measured).all():
@@ -236,6 +239,41 @@ class OpponentStyleLearner:
                     metrics[f'{name}_Reference_MSE'] = baseline
                     metrics[f'{name}_MSE_Gain'] = baseline - mse
         return loss, metrics
+
+    @torch.no_grad()
+    def assess_policy_film(self, film, enabled, states, samples, heldout_positions, reference, metrics):
+        """用同一留出集比较新旧预测头，在两轮交界为下一轮设置调制强度"""
+        positions = heldout_positions[samples['mirror'][heldout_positions] == 0]
+        games = samples['episode'][positions].unique().numel()
+        indices = samples['target_indices'][positions].unique()
+        targets = samples['targets'][indices]
+        dispersion = targets.var(dim=0, unbiased=False).mean().item() if len(targets) > 1 else 0.0
+        metrics.update(Heldout_Nonmirror_Games=games, Heldout_Nonmirror_Deck_Dispersion=dispersion)
+        reference_mse = metrics.get('Heldout_Nonmirror_Reference_MSE', 0.0)
+        candidate_mse = metrics.get('Heldout_Nonmirror_MSE', math.inf)
+        if (not enabled or games < self.POLICY_MIN_NONMIRROR_GAMES or metrics['Skipped_Nonfinite']
+                or not 0 < dispersion < math.inf or not 0 < reference_mse < math.inf
+                or not math.isfinite(candidate_mse)):
+            return
+
+        strength = film.strength.item()
+        deployed_mse = math.inf
+        if strength > 0:
+            # 用候选头相同的非镜像样本和每局权重重评已部署快照
+            _, previous = self._loss_metrics(states, samples, positions, reference, predictor=film.predictor)
+            deployed_mse = previous.get('Nonmirror_MSE', math.inf)
+            if math.isfinite(deployed_mse):
+                metrics['Policy_FiLM_Deployed_MSE'] = deployed_mse
+        relative_gain = 1.0 - min(deployed_mse, candidate_mse) / reference_mse
+        target = min(1.0, max(0.0, relative_gain))
+        next_strength = min(strength + self.POLICY_STRENGTH_STEP,
+                            max(strength - self.POLICY_STRENGTH_STEP, target))
+        if candidate_mse < deployed_mse and candidate_mse < reference_mse:
+            film.publish(self.head, next_strength)
+            metrics['Policy_FiLM_Published'] = 1
+        else:
+            film.strength.fill_(next_strength)
+        metrics.update(Policy_FiLM_Evaluated=1, Policy_FiLM_Relative_Gain=relative_gain)
 
     def fit(self, states, samples, fit_positions, heldout_positions, reference, catalog):
         """训练局先评分再更新一次，留出局使用已更新的头评分"""
@@ -686,7 +724,7 @@ def ensure_rule_opponent_coverage(worker_opp_configs, iteration):
 
 class PPOTrainer:
     def __init__(self, save_dir="./models", deck_dir="./decks", net_config=None, resume_path=None,
-                 update_timesteps=4096, mini_batch_size=512, num_workers=4, training_device='auto', compile_model=True, worker_timeout=300, gamma=0.998, lr=1e-4, entropy=0.03, gae_lambda=DEFAULT_GAE_LAMBDA, clip_eps=0.2, use_onnx=False, model_prefix=None, preloaded_resume_checkpoint=None, protocol_audit=False, ppo_epochs=DEFAULT_PPO_EPOCHS, target_kl=DEFAULT_TARGET_KL, windbot_training=None, league_weights=None, inference_profile_batches=0, inference_transport='packed', inference_cuda_graph=False, collection_allocation='worker_probability'):
+                 update_timesteps=4096, mini_batch_size=512, num_workers=4, training_device='auto', compile_model=True, worker_timeout=300, gamma=0.998, lr=1e-4, entropy=0.03, gae_lambda=DEFAULT_GAE_LAMBDA, clip_eps=0.2, use_onnx=False, model_prefix=None, preloaded_resume_checkpoint=None, protocol_audit=False, ppo_epochs=DEFAULT_PPO_EPOCHS, target_kl=DEFAULT_TARGET_KL, windbot_training=None, league_weights=None, inference_profile_batches=0, inference_transport='packed', inference_cuda_graph=False, collection_allocation='worker_probability', opponent_style_film=None):
         self.save_dir = save_dir
         self.deck_dir = deck_dir
         self.update_timesteps = update_timesteps
@@ -793,6 +831,12 @@ class PPOTrainer:
             self.model_prefix = requested_model_prefix or DEFAULT_MODEL_PREFIX
             self.resume_source_record = None
 
+        if opponent_style_film is None:
+            opponent_style_film = (resume_checkpoint or {}).get('opponent_style_film', True)
+        if type(opponent_style_film) is not bool:
+            raise ValueError('opponent_style_film must be bool')
+        self.opponent_style_film = opponent_style_film
+
         # 在模型、共享内存和日志资源分配前统一拒绝非法配置
         validate_training_config(
             self.net_config,
@@ -895,6 +939,8 @@ class PPOTrainer:
         self.agent.net.train()
         if resume_checkpoint is not None:
             restore_model_state_strict(self.agent.net, resume_checkpoint)
+        if not self.opponent_style_film and self.agent.net.opponent_policy_film is not None:
+            self.agent.net.opponent_policy_film.strength.zero_()
 
         (
             self.base_parameters,
@@ -1327,8 +1373,12 @@ class PPOTrainer:
         for name in OpponentStyleLearner.SCOPES:
             metrics[f'{name}_Rows'] = 0
         save_round = self.iteration % 10 == 0
+        film = getattr(model, 'opponent_policy_film', None)
+        if film is not None:
+            metrics.update(Policy_FiLM_Evaluated=0, Policy_FiLM_Published=0)
         if save_round:
             metrics['Heldout_Games'] = 0
+            metrics['Heldout_Nonmirror_Games'] = 0
             metrics.update({f'Heldout_{name}_Rows': 0 for name in OpponentStyleLearner.SCOPES})
         if rows.numel():
             if int(rows.min()) < 0 or int(rows.max()) >= total_steps:
@@ -1346,8 +1396,14 @@ class PPOTrainer:
             if learner is None:
                 self.opponent_style_learner = learner = OpponentStyleLearner(model.d_model, self.device)
             metrics.update(Observed_States=len(states), Fit_Games=len(games) - metrics.get('Heldout_Games', 0))
+            heldout_positions = heldout.nonzero().flatten()
             metrics.update(learner.fit(states, samples, (~heldout).nonzero().flatten(),
-                                       heldout.nonzero().flatten(), reference, catalog))
+                                       heldout_positions, reference, catalog))
+            if film is not None and save_round:
+                learner.assess_policy_film(film, self.opponent_style_film, states, samples,
+                                           heldout_positions, reference, metrics)
+        if film is not None:
+            metrics['Policy_FiLM_Strength'] = film.strength.item()
         metrics['Update_Steps'] = learner.update_steps if learner is not None else 0
         elapsed = time.perf_counter() - started
         for key, value in metrics.items():
@@ -1501,6 +1557,7 @@ class PPOTrainer:
             'requested_learning_rate': self.lr,
             'optimizer_learning_rates': [float(group['lr']) for group in self.optimizer.param_groups],
             'onnx': self.use_onnx, 'compile': self.enable_compile,
+            'opponent_style_film': self.opponent_style_film,
             'inference_cuda_graph': self.inference_cuda_graph, 'inference_transport': self.inference_transport,
             'allocation_mode': self.collection_allocation, 'league_weights': dict(self.league_weights),
             'sample_quota_supported': True,
@@ -2335,6 +2392,8 @@ class PPOTrainer:
         cpu_returns = self.merged_memory['return'][:total_steps]
         cpu_advantages = self.merged_memory['advantage'][:total_steps]
         base_network = getattr(self.agent.net, '_orig_mod', self.agent.net)
+        film = getattr(base_network, 'opponent_policy_film', None)
+        inactive_film_parameters = film.inactive_projection_parameters() if film is not None else ()
         use_auxiliary_heads = hasattr(base_network, 'auxiliary_heads')
         if use_auxiliary_heads and 'aux' not in self.merged_memory:
             raise RuntimeError("structured auxiliary network has no rollout targets")
@@ -2684,6 +2743,9 @@ class PPOTrainer:
                             explained_variance = torch.zeros_like(return_variance)
                 self.optimizer.zero_grad(set_to_none=True)
                 self.scaler.scale(loss).backward()
+                # 本轮调制关闭时保留投影权重、Adam 步数和历史动量
+                for parameter in inactive_film_parameters:
+                    parameter.grad = None
                 self.scaler.unscale_(self.optimizer)
                 gradient_norm = nn.utils.clip_grad_norm_(base_parameters, 0.5)
                 planning_gradient_norm = (
@@ -2947,6 +3009,7 @@ class PPOTrainer:
                     'ppo_epochs': self.ppo_epochs,
                     'target_kl': self.target_kl,
                     'training_stage': 'ppo',
+                    'opponent_style_film': getattr(self, 'opponent_style_film', True),
                     'windbot_training': getattr(self, 'windbot_training', None),
                     'league_weights': getattr(self, 'league_weights', resolve_league_weights()),
                     'collection_allocation': getattr(self, 'collection_allocation', 'worker_probability'),

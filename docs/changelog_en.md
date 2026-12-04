@@ -4,6 +4,11 @@
 
 ---
 
+## [v3.18.1] - 2026-12-03
+
+- The acting seat’s estimate of opponent deck style can condition action intent. Held-out nonmirror error governs which predictor the next rollout uses and how much it can change the policy. Advanced training settings include a predictor-only control. See the [network architecture](architecture_en.md#predicting-opponent-deck-style-during-play)
+- Older PTH checkpoints resume with zero-output modulation and their existing policy weights and Adam moments. New checkpoints and exported ONNX graphs carry the opponent modulation version for arena play and historical opponents
+
 ## [v3.18.0] - 2026-11-24
 
 - PPO and imitation learning can learn how the other legal choices in a prompt affect the score of an individual action. A width-512 policy adds 512 zero-initialized parameters

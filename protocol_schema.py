@@ -81,6 +81,7 @@ class ObservationProtocolMismatchError(ValueError):
 MODEL_PROTOCOL_VERSION = 4
 PROTOCOL_SCHEMA_REVISION = 17
 CANDIDATE_CONTEXT_VERSION = 1
+OPPONENT_FILM_VERSION = 1
 
 
 def candidate_context_version(config):
@@ -88,6 +89,14 @@ def candidate_context_version(config):
     version = config.get("candidate_context_version", 0)
     if type(version) is not int or version not in (0, CANDIDATE_CONTEXT_VERSION):
         raise ValueError(f"unsupported candidate_context_version: {version!r}")
+    return version
+
+
+def opponent_film_version(config):
+    """读取策略的对手风格调制版本，旧模型按原策略推理"""
+    version = config.get("opponent_film_version", 0)
+    if type(version) is not int or version not in (0, OPPONENT_FILM_VERSION):
+        raise ValueError(f"unsupported opponent_film_version: {version!r}")
     return version
 
 
@@ -560,6 +569,7 @@ def apply_current_protocol_metadata(
     )
     normalized = dict(config)
     candidate_context_version(normalized)
+    opponent_film_version(normalized)
     present_keys = [key for key in metadata if key in normalized]
     if present_keys and len(present_keys) != len(metadata):
         raise ValueError("network config contains incomplete protocol metadata")

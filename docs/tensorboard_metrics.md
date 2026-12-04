@@ -325,6 +325,10 @@ Worker会分别累计完整终局与可信截断。实时面板在合并前显�
 | `<范围>_Rows`、`<范围>_MSE` | 拟合前的状态数和误差。范围包括全部、非镜像及两者各自的早中晚阶段。汇总多个时点时每局等权 |
 | `Reference_Games`、`<范围>_Reference_MSE`、`<范围>_MSE_Gain` | 用以前各轮最多 64 局拟合牌表，在本轮重新编码并取均值，得到完全不看局面的预测。增益等于基线误差减去预测误差，正值表示胜过这个常量。没有历史牌表时不绘制基线和增益 |
 | `Heldout_Games`、`Heldout_<范围>_*` | 每 10 轮有至少两局时，分出约五分之一整局，用本轮更新后的风格头测试。留出只针对本轮风格头，其对局仍可供 PPO 使用，相同构筑也可能在其他对局出现 |
+| `Heldout_Nonmirror_Games`、`Heldout_Nonmirror_Deck_Dispersion` | 用来评估策略调制的非镜像留出局数、不同对手构筑目标的逐维方差均值 |
+| `Policy_FiLM_Evaluated`、`Policy_FiLM_Published` | 1 分别表示本轮有足够数据比较预测误差、已替换策略使用的预测器。预测器可保持原样而强度发生变化 |
+| `Policy_FiLM_Deployed_MSE`、`Policy_FiLM_Relative_Gain` | 前者为原生效预测器在本次非镜像留出集上的误差，后者为两份可用预测中较优者相对参考均值的误差降幅。独立对局的棋力需另行评测 |
+| `Policy_FiLM_Strength` | 下一轮策略调制强度，0 表示关闭，1 对应每个缩放增量和平移的绝对上限 0.10 |
 | `Update_Steps`、`Skipped_Nonfinite`、`Skipped_No_PPO_Update` | 预测器累计成功更新次数、非有限数值跳过标记、本轮无有效 PPO 更新而跳过的标记 |
 | `Performance/Opponent_Style_Current_Target_Seconds`、`Performance/Opponent_Style_Current_Fit_Seconds` | 前者为当前及参考牌表的编码秒数，后者包括抽样、重算状态、误差计算和拟合。两项均发生在采集结束后 |
 

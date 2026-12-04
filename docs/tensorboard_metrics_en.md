@@ -333,6 +333,10 @@ average response time. No TensorBoard charts are added.
 | `<scope>_Rows`, `<scope>_MSE` | State count and pre-fit error for all games, nonmirror games, and each group’s early, middle and late states. Aggregates across stages weight games equally |
 | `Reference_Games`, `<scope>_Reference_MSE`, `<scope>_MSE_Gain` | The observation-free baseline averages this iteration’s re-encodings of up to 64 prior fitting decklists. Gain is baseline MSE minus predictor MSE. Positive values beat that constant. The baseline and gain require prior lists |
 | `Heldout_Games`, `Heldout_<scope>_*` | Every tenth iteration with at least two games, about one fifth of whole games are reserved for evaluation with the updated head. These games can participate in PPO. The same decklists may occur in other games |
+| `Heldout_Nonmirror_Games`, `Heldout_Nonmirror_Deck_Dispersion` | Count of nonmirror games available to assess policy conditioning and mean coordinate variance of their distinct opponent targets |
+| `Policy_FiLM_Evaluated`, `Policy_FiLM_Published` | A value of one marks a completed assessment or replacement of the deployed predictor respectively. Strength can change while the same predictor stays deployed |
+| `Policy_FiLM_Deployed_MSE`, `Policy_FiLM_Relative_Gain` | MSE of the previously active predictor on the current nonmirror holdout, and fractional MSE improvement of the better available predictor over the reference mean. Playing strength requires independent games |
+| `Policy_FiLM_Strength` | Policy conditioning strength for the next iteration. Zero disables it. At one, the per-feature scale increment and shift each have absolute limit 0.10 |
 | `Update_Steps`, `Skipped_Nonfinite`, `Skipped_No_PPO_Update` | Successful predictor updates, nonfinite-value skip indicator, and the skip indicator for a round without an effective PPO update |
 | `Performance/Opponent_Style_Current_Target_Seconds`, `Performance/Opponent_Style_Current_Fit_Seconds` | Time to encode current and reference decks, then time spent sampling, rebuilding states, scoring and fitting. Both are recorded after collection |
 

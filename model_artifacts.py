@@ -24,7 +24,7 @@ from checkpoint_utils import (
     validate_training_checkpoint_file,
     validate_model_id,
 )
-from protocol_schema import (candidate_context_version, get_current_protocol_metadata, validate_protocol_metadata,
+from protocol_schema import (candidate_context_version, opponent_film_version, get_current_protocol_metadata, validate_protocol_metadata,
                              SemanticLookupMismatchError, ObservationProtocolMismatchError)
 from training_validation import validate_model_prefix
 from semantic_assets import (
@@ -52,6 +52,7 @@ ARTIFACT_MANIFEST_FORMAT_VERSION = 3
 ONNX_SEMANTIC_REQUIREMENT_REVISION = 1
 ONNX_SEMANTIC_REQUIREMENT_KEY = "galatea.semantic_requirement_revision"
 ONNX_CANDIDATE_CONTEXT_KEY = "galatea.candidate_context_version"
+ONNX_OPPONENT_FILM_KEY = "galatea.opponent_film_version"
 
 
 class OnnxGraphImplementationMismatchError(ValueError):
@@ -769,6 +770,8 @@ def inspect_onnx_updates(model_directory='./models', *, checkpoint_paths=None):
                 raise ValueError('ONNX缺少Core模型身份')
             if metadata and candidate_context_version(metadata['net_config']) != candidate_context_version(record):
                 raise OnnxGraphImplementationMismatchError('ONNX候选集合评分版本与同名PTH不一致，需要重新导出')
+            if metadata and opponent_film_version(metadata['net_config']) != opponent_film_version(record):
+                raise OnnxGraphImplementationMismatchError('ONNX对手风格调制版本与同名PTH不一致，需要重新导出')
             appended = record['card_vocab_card_count'] < protocol['card_vocab_card_count']
             row.update(status='append_only' if appended else 'current', needs_update=appended,
                 reason='旧卡语义前缀一致，仍可加载；尚未包含新增卡片语义' if appended else '当前协议、语义及依赖文件一致')
@@ -1084,6 +1087,7 @@ def tag_onnx_model_identity(
     properties.update(
         {
             ONNX_CANDIDATE_CONTEXT_KEY: str(candidate_context_version(network_config or {})),
+            ONNX_OPPONENT_FILM_KEY: str(opponent_film_version(network_config or {})),
             ONNX_SEMANTIC_REQUIREMENT_KEY: str(ONNX_SEMANTIC_REQUIREMENT_REVISION),
             ONNX_IDENTITY_KEYS["model_id"]: model_id,
             ONNX_IDENTITY_KEYS["model_prefix"]: model_prefix,
@@ -1245,6 +1249,8 @@ def _validate_onnx_artifact_manifest(
         raise ValueError(f"ONNX artifact file list mismatch: {marker_path.name}")
     if candidate_context_version(onnx_record) != candidate_context_version(record):
         raise OnnxGraphImplementationMismatchError(f'ONNX候选集合评分版本与清单不一致: {marker_path.name}')
+    if opponent_film_version(onnx_record) != opponent_film_version(record):
+        raise OnnxGraphImplementationMismatchError(f'ONNX对手风格调制版本与清单不一致: {marker_path.name}')
     if payload.get('training_lineage') != record.get('training_lineage'):
         raise ValueError(f'ONNX lineage differs from manifest: {marker_path.name}')
     from checkpoint_utils import get_training_lineage
@@ -1591,11 +1597,13 @@ def describe_onnx_artifact(
         "external_data": files[1:],
         "status": "complete",
     }
-    context_tag = properties.get(ONNX_CANDIDATE_CONTEXT_KEY, "0")
-    if context_tag not in ("0", "1"):
-        raise ValueError(f"unsupported ONNX candidate_context_version: {context_tag!r}")
-    if context_tag != "0":
-        record['candidate_context_version'] = int(context_tag)
+    for property_key, field in ((ONNX_CANDIDATE_CONTEXT_KEY, 'candidate_context_version'),
+                                (ONNX_OPPONENT_FILM_KEY, 'opponent_film_version')):
+        tag = properties.get(property_key, '0')
+        if tag not in ('0', '1'):
+            raise ValueError(f"unsupported ONNX {field}: {tag!r}")
+        if tag != '0':
+            record[field] = int(tag)
     if validate_manifest:
         _validate_onnx_artifact_manifest(
             graph_path,
@@ -1972,6 +1980,9 @@ def build_package_model_records(
             context_version = candidate_context_version(checkpoint['net_config'])
             if context_version:
                 records[-1]['candidate_context_version'] = context_version
+            film_version = opponent_film_version(checkpoint['net_config'])
+            if film_version:
+                records[-1]['opponent_film_version'] = film_version
             if compatibility is not None:
                 records[-1]['semantic_compatibility'] = compatibility
     return records
@@ -1979,7 +1990,8 @@ def build_package_model_records(
 
 def _deployment_manifest_records(records):
     """GKG 4/5 的外层清单沿用原字段，策略版本从实际模型读取并配对"""
-    return [{key: value for key, value in record.items() if key != 'candidate_context_version'}
+    return [{key: value for key, value in record.items()
+             if key not in ('candidate_context_version', 'opponent_film_version')}
             for record in records]
 
 
@@ -1990,16 +2002,20 @@ def _model_training_counts(record):
 
 def get_model_iteration_mismatch(records):
     """比较同一选择中的 PTH 与 ONNX 轮次集合，并返回可展示的提示"""
-    checkpoints = {_model_training_counts(record): candidate_context_version(record)
+    checkpoints = {_model_training_counts(record): (candidate_context_version(record), opponent_film_version(record))
                    for record in records if record.get("format") == "pytorch_checkpoint"}
-    graphs = {_model_training_counts(record): candidate_context_version(record)
+    graphs = {_model_training_counts(record): (candidate_context_version(record), opponent_film_version(record))
               for record in records if record.get("format") == "onnx"}
     if checkpoints and graphs:
         if checkpoints.keys() != graphs.keys():
             return (f"PTH 与 ONNX 的内置轮次不一致（PPO, BC）: "
                     f"PTH={sorted(checkpoints)}, ONNX={sorted(graphs)}")
-        if checkpoints != graphs:
-            return "同一轮 PTH 与 ONNX 的候选集合评分版本不同"
+        for counts, (context, film) in checkpoints.items():
+            graph_context, graph_film = graphs[counts]
+            if context != graph_context:
+                return "同一轮 PTH 与 ONNX 的候选集合评分版本不同"
+            if film != graph_film:
+                return "同一轮 PTH 与 ONNX 的对手风格调制版本不同"
     return None
 
 
@@ -2034,6 +2050,7 @@ def validate_package_model_records(
         raise ValueError("deployment package model protocol version is incompatible")
     for record in records:
         candidate_context_version(record)
+        opponent_film_version(record)
         validate_protocol_metadata(
             record,
             label="deployment model record",
@@ -2192,6 +2209,9 @@ def discover_model_repository(model_dir):
                 context_version = candidate_context_version(checkpoint['net_config'])
                 if context_version:
                     record['candidate_context_version'] = context_version
+                film_version = opponent_film_version(checkpoint['net_config'])
+                if film_version:
+                    record['opponent_film_version'] = film_version
                 if (checkpoint.get('training_lineage') is not None and marker_path.is_file()
                         and payload.get('training_lineage') != checkpoint['training_lineage']):
                     raise ValueError('checkpoint lineage differs from manifest')

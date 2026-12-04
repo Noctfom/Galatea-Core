@@ -216,6 +216,7 @@ def run_training_command(args, parser):
             clip_eps=args.clip_eps,
             ppo_epochs=args.ppo_epochs,
             target_kl=args.target_kl,
+            opponent_style_film=getattr(args, 'opponent_style_film', None),
             use_onnx=args.use_onnx,
             model_prefix=args.model_prefix,
             preloaded_resume_checkpoint=resume_checkpoint,
@@ -333,6 +334,8 @@ def main():
     train_parser.add_argument('--clip_eps', type=float, default=0.2, help='单次顿悟的上限')
     train_parser.add_argument('--ppo-epochs', type=int, default=DEFAULT_PPO_EPOCHS, choices=range(1, 5), help='每轮 PPO 更新次数上限（1～4）')
     train_parser.add_argument('--target-kl', type=float, default=DEFAULT_TARGET_KL, help='目标 KL；超过 1.5 倍目标停止本轮共享更新，0 关闭')
+    train_parser.add_argument('--opponent-style-film', action=argparse.BooleanOptionalAction, default=None,
+        help='用通过留出评估的对手风格预测逐步调制出招，关闭时仅训练预测头；默认沿用检查点，新训练启用')
     train_parser.add_argument('--windbot', action='store_true', help='显式启用WindBot主训练对手，关闭时不加载可选模块')
     train_parser.add_argument('--inference-profile-batches', type=int, default=0,
         help='每轮中央推理诊断的最大批次数，0关闭，1～10000；记录CPU分段与CUDA流区间，会增加诊断窗口开销')

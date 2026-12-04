@@ -724,6 +724,7 @@ def render_training_runtime():
                 'Gamma / GAE lambda': f"{config.get('gamma')} / {config.get('gae_lambda')}",
                 'Entropy / Clip': f"{config.get('entropy')} / {config.get('clip_eps')}",
                 'PPO epochs / Target KL': f"{config.get('ppo_epochs')} / {config.get('target_kl')}",
+                _('对手风格参与出招', 'Opponent style in policy'): config.get('opponent_style_film', '—'),
                 'ONNX / compile / CUDA Graph': f"{config.get('onnx')} / {config.get('compile')} / {config.get('inference_cuda_graph')}",
                 _('中央搬运布局', 'Central transfer layout'): config.get('inference_transport'),
                 _('卡组目录', 'Deck directory'): config.get('deck_dir'), _('保存目录', 'Save directory'): config.get('save_dir'),
@@ -1524,6 +1525,16 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
                     help=_("默认 0.02；近似 KL 超过目标的 1.5 倍时停止本轮策略、价值与辅助共享更新。", "Default 0.02; approximate KL above 1.5 times target stops policy, value, and shared auxiliary updates for the current rollout."),
                 )
         
+            style_modes = {
+                'inherit': _('沿用检查点（新训练启用）', 'Inherit from checkpoint (enabled for new training)'),
+                'enable': _('按预测表现逐步启用', 'Enable gradually with held-out prediction gains'),
+                'disable': _('仅学习预测，关闭出招调制', 'Train the predictor with policy conditioning off'),
+            }
+            style_mode = st.selectbox(_('对手风格参与出招', 'Opponent style in policy'), list(style_modes),
+                format_func=style_modes.get, key='training_opponent_style_film',
+                help=_('启用后，训练器每 10 轮检查非镜像留出局，用优于参考均值的预测逐步调节动作评分。仅学习预测适合做同起点棋力对照。',
+                       'When enabled, the trainer reviews held-out nonmirror games every 10 iterations. Predictions that beat the reference mean can gradually influence action scores. Use predictor-only for a matched policy comparison.'))
+
         # --- 高级开关 ---
         st.write(_("⚡ 高级开关", "⚡ Advanced Toggles"))
         st.caption(_(
@@ -1802,6 +1813,8 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
                     if not is_bc_initialization:
                         cmd.extend(['--dir', os.path.dirname(os.path.abspath(t_resume))])
                 if c_nocomp: cmd.append("--no_compile")
+                if style_mode != 'inherit':
+                    cmd.append('--opponent-style-film' if style_mode == 'enable' else '--no-opponent-style-film')
                 if c_onnx: cmd.append("--use_onnx")
                 if c_protocol_audit: cmd.append("--protocol-audit")
                 if c_inference_profile: cmd.extend(["--inference-profile-batches", str(t_inference_profile_batches)])

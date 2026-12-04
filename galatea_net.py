@@ -30,8 +30,9 @@ from protocol_schema import (
     MODEL_PROTOCOL_VERSION,
     apply_current_protocol_metadata,
     candidate_context_version,
+    opponent_film_version,
 )
-from deck_encoder import DeckCardFeatures, DeckEncoder
+from deck_encoder import DeckCardFeatures, DeckEncoder, OpponentStylePredictor
 from event_encoder import EventHistoryEncoder
 from public_context_encoder import PublicContextEncoder
 from auxiliary_heads import StructuredAuxiliaryHeads
@@ -42,6 +43,7 @@ from semantic_lookup import get_static_semantic_lookup
 FILM_SUBLAYER_COUNT = 2
 FILM_PARAMETER_COUNT = 2
 FILM_MAX_AMPLITUDE = 0.5
+OPPONENT_POLICY_FILM_MAX_AMPLITUDE = 0.10
 
 
 def expand_semantic_requirements(indices):
@@ -347,6 +349,48 @@ class CandidateSetScorer(nn.Module):
         return (scores * self.scale).tanh().masked_fill(~(mask & (count > 1)), 0)
 
 
+class OpponentPolicyFiLM(nn.Module):
+    """用可见局面预测的对手风格弱调制策略意图"""
+
+    def __init__(self, width):
+        super().__init__()
+        self.predictor = OpponentStylePredictor(width).requires_grad_(False)
+        # 新增投影使用独立初始化，旧策略迁移后首次出招保持一致
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(0)
+            rank = min(64, width)
+            self.condition = nn.Linear(width, rank, bias=False, device='cpu')
+            self.output = nn.Linear(rank, 2 * width, bias=False, device='cpu')
+            nn.init.zeros_(self.output.weight)
+        self.register_buffer('strength', torch.zeros((), dtype=torch.float32))
+
+    @torch.no_grad()
+    def publish(self, predictor, strength):
+        """在采集轮之间更新预测器和调制强度，保留图捕获的张量地址"""
+        strength = float(strength)
+        if not 0.0 <= strength <= 1.0:
+            raise ValueError('对手风格调制强度须在 0 到 1 之间')
+        self.predictor.load_state_dict(predictor.state_dict())
+        self.strength.fill_(strength)
+
+    def inactive_projection_parameters(self):
+        """在轮次边界列出关闭调制时应暂停 Adam 更新的投影参数"""
+        if self.strength.item() == 0.0:
+            return self.condition.weight, self.output.weight
+        return ()
+
+    def forward(self, policy_state, visible_state, deck_film_mask):
+        # 监督预测只读未经对手调制的可见局面，策略损失仅学习后续调制投影
+        with torch.no_grad():
+            style = self.predictor(visible_state)
+        raw = self.output(F.silu(self.condition(style)))
+        gamma, beta = torch.tanh(raw).to(policy_state.dtype).chunk(2, dim=-1)
+        # 监督时按完整己方画像编码，关闭己方调制的样本沿用原策略
+        enabled = deck_film_mask.reshape(-1, 1).to(policy_state.dtype)
+        amplitude = enabled * (OPPONENT_POLICY_FILM_MAX_AMPLITUDE * self.strength)
+        return policy_state + amplitude * (policy_state * gamma + beta)
+
+
 class GalateaNet(DeckCardFeatures, nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -628,6 +672,9 @@ class GalateaNet(DeckCardFeatures, nn.Module):
         # 追加模块使已有参数在 Adam 中的顺序稳定，零初始化保留接续时的策略
         self.candidate_set_scorer = (
             CandidateSetScorer(self.d_model) if candidate_context_version(config) else None
+        )
+        self.opponent_policy_film = (
+            OpponentPolicyFiLM(self.d_model) if opponent_film_version(config) else None
         )
 
     def process_semantics(
@@ -1279,6 +1326,10 @@ class GalateaNet(DeckCardFeatures, nn.Module):
 
         # 终极双塔匹配机制 (Dual-Tower Matching)
         # 1. 意图塔 (Intent)：全局底蕴决定了ai想干什么
+        if self.opponent_policy_film is not None:
+            policy_state_repr = self.opponent_policy_film(
+                policy_state_repr, state_repr, batch_dict['deck_film_mask']
+            )
         intent_vec = self.intent_proj(policy_state_repr.unsqueeze(1))
         intent_vec = intent_vec.expand(-1, act_mask.shape[1], -1) 
         
