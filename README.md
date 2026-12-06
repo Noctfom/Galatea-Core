@@ -195,7 +195,7 @@ python main.py parse --local-update --script_dir ./script
 | 硬盘 | 10GB | SSD |
 | Linux | GLIBC ≥ 2.35（Ubuntu 22.04+） | — |
 
-以上用于环境入门，不保证完整 V4 的 `512/8/6 + mini_batch=512` 可用。显存主要取决于网络与 PPO 切片；先用小配置冒烟，逐步增加切片并观察 PPO 峰值。3.14.0 的 CUDA 语义聚合消除了大块临时展开，但不是整网显存同比下降或自动减批量，详见 [实测边界](docs/architecture.md#cuda-语义直接聚合2026-10-10)。
+显存需求主要取决于网络规模与 PPO 小批大小。使用 `512/8/6` 时，先用较小的小批跑完采集和 PPO，再根据 PPO 阶段的实际显存峰值调整小批。不同输入规模下的测量条件见[显存实测](docs/architecture.md#cuda-语义直接聚合)。
 
 ---
 

@@ -1,23 +1,12 @@
 # 🧬 Framework Special Handling Logic
 
-> Detailed explanation of modules specially built to overcome inherent framework limitations — these are the core competitive advantages of Galatea-Core.
-
-> This document applies to **Galatea-Core v3.16.7**. The model protocol is V4; historical V3 audit names are retained.
+This guide covers Core prompts, effect-slot binding, public hand memory, and deck sampling during training.
 
 ---
 
-## Fixed Core chain/confirmation protocol (3.13.2)
-
-Type 16 forced flags belong to individual candidates, not the header; cancellation is legal only
-when none are forced. Type 31's `skip_panel` controls display, not card disclosure or optional bytes.
-Model and RuleBot share strict decoding; malformed packets fail explicitly and training uses its
-existing invalid-episode rollback. Empty chain prompts automatically send `-1` without RNG, inference,
-PPO samples, decision steps or transition events. Trajectory Schema 2 records them separately from
-behavior-cloning labels. Type 21 now reaches full state-update dispatch.
-See the [message audit](core_message_audit_en.md) for layouts/deferred boundaries and [3.13.3 public observations](public_observations_en.md) for hint/deck-position/snapshot support, not a universal active-effect tracker.
-
 ## 📋 Table of Contents
 
+- [Chain and confirmation prompts](#chain-and-confirmation-prompts)
 - [Semantic Module (Semantic KB)](#semantic-module-semantic-kb)
 - [142 Announce Pool Wrapper Logic](#142-announce-pool-wrapper-logic)
 - [Multi-Select and Sequential Selection Logic](#multi-select-and-sequential-selection-logic)
@@ -26,6 +15,16 @@ See the [message audit](core_message_audit_en.md) for layouts/deferred boundarie
 - [Virtual Disguise Pool Module (Virtual Mix Pools)](#virtual-disguise-pool-module-virtual-mix-pools)
 
 ---
+
+<a id="fixed-core-chainconfirmation-protocol-3132"></a>
+
+## Chain and confirmation prompts
+
+Type 16 forced flags belong to individual candidates, not the header; cancellation is legal only
+when none are forced. Type 31's `skip_panel` controls display, not card disclosure or optional bytes.
+Model and RuleBot share strict decoding; malformed packets fail explicitly and training uses its
+existing invalid-episode rollback. Empty chain prompts automatically send `-1` without RNG, inference,
+PPO samples, decision steps or transition events. Trajectory schema 2 records these automatic responses separately from actual decisions used for behavior cloning. Type 21 sorting prompts also reach state-update dispatch. See the [message layouts](core_message_audit_en.md) and [public observations](public_observations_en.md).
 
 ## Semantic Module (Semantic KB)
 
@@ -87,18 +86,19 @@ In **🧠 Semantic Knowledge Engine**:
 3. Select both to sync first and then continue; clear without sync makes local update rebuild from scratch
 4. Click **Start Extracting Card Semantics** and wait for the selected operations
 
-Hash-cluster labels are derived deterministically from normalized code through MD5. v3.6.0 fixes a different source of nondeterminism: semantic fields were deduplicated through unordered sets before fixed-slot truncation. Since 3.7.0, remote sync and local extraction are explicit separate operations. If the remote Hash map is absent, continuation records are still reconstructed from existing `CUSTOM_HASH_*` tags in the KB.
+Hash labels are determined by the MD5 of normalized code. If the remote Hash map is missing, the updater reconstructs continuation records from the existing `CUSTOM_HASH_*` tags in the knowledge base.
 
-Since3.13.4, continuation verifies source/dependency/encoder identity rather than key presence alone: changed slots regenerate, unchanged slots reuse, and modern bundles contain `code_embeddings_meta.json`. Coarse hashes do not replace vectors or require every effect to have a distinct vector. See [trusted semantics and deployment](code_semantics_en.md).
+`code_embeddings_meta.json` identifies the source code, dependencies and encoder. Local extraction reuses unchanged slots and regenerates vectors for changed slots. Effects in the same coarse category may still have distinct code vectors. See [code semantics and deployment](code_semantics_en.md).
 
-### V3 Observation and Effect-Slot Audit
+<a id="v3-observation-and-effect-slot-audit"></a>
 
-V3 observation auditing was introduced in 3.6.1. Since 3.6.3, training and Arena keep it disabled unless `--protocol-audit` is explicitly enabled, while RuleBot self-check still collects by default. Runtime collection only aggregates Core messages and public chain fields into per-process reports under `system_logs/protocol_v3_audit/`; it never reads Lua and does not participate in action selection or reward calculation.
+### Effect-slot binding and public observation audit
 
-Version 3.6.2 no longer treats the low four bits of `desc`, or the Stringid index, as Lua effect-creation order. Semantic generation follows a statically recognizable `SetDescription(aux.Stringid(...))` on the same `Effect.CreateEffect(c)` object and stores the complete `desc` on the corresponding code-semantic slot. Dynamic expressions, ambiguous bindings, and passive effects without descriptions are never guessed; runtime falls back to whole-card semantics and does not set a false “used this turn” bit. WebUI reports unresolved observations as `binding_missing` so static-parser coverage can be expanded safely.
+The semantic generator traces a static `SetDescription(aux.Stringid(...))` on the same `Effect.CreateEffect(c)` object and binds its full `desc` to the corresponding Lua slot. Dynamic descriptions, ambiguous bindings and passive effects without descriptions fall back to whole-card semantics. Unresolved bindings leave the slot-specific usage bit unset and appear as `binding_missing` in the WebUI.
 
-Version3.9.0 adds an exact-card-token × Lua-effect-slot static table. Identity hashes cover logical structure/vectors rather than physical `.npy` row order. Card appends preserve old prefixes; revising old cards changes content identity. From3.16.1, compatible label IDs/vector encoders permit PTH weights to use current semantics. Exact replay and ONNX retain content checks; see [semantic updates](code_semantics_en.md#existing-models-and-semantic-updates). Version3.9.1 removes per-step expansion: scene/deck rows reuse tokens and chain/history carry compact slot IDs. Unknown bindings/missing slots retain whole-card fallback without losing prior observations.
-Version 3.9.2 writes that table as validated NPZ/JSON runtime assets. Official source-semantic or authority-vocabulary update flows invalidate the previous compiled pair before a one-time rebuild. Spawn Workers read only the JSON runtime catalog instead of retaining the full numeric table merely to resolve effect slots.
+The model looks up values by exact card token and effect-slot ID. Workers only need the JSON catalog for slot binding. The content identity covers structured fields and logical vectors, so reordering physical `.npy` rows preserves it. Appending cards preserves the older prefix. For edits to existing cards, PTH weights can use the updated semantics when IDs and the vector encoder remain compatible. Exact replay and ONNX check the content identity. See [semantic update compatibility](code_semantics_en.md#existing-models-and-semantic-updates).
+
+Use `--protocol-audit` to enable auditing in training or the Arena. RuleBot self-check collects it by default. The per-process files under `system_logs/protocol_v3_audit/` report Core messages and public chain fields for checking binding coverage.
 
 ---
 
@@ -135,7 +135,7 @@ OP_NEG        = 0x40000006  # Negation
 OP_NOT        = 0x40000007  # Logical NOT
 ```
 
-The3.14.1 hotfix extracts the interpreter into `card_announcement.py`. A single `[1]` is constant true, not a card-code whitelist; whitelists use predicates such as `ISCODE`. Type/race/attribute operations return the actual bit intersection: multiple bits allow any match, not all bits simultaneously. Other words follow Core literal semantics; evaluation must leave exactly one nonzero stack value. Missing database entries, `alias` alternate artwork and Tokens are excluded. Numeric thresholds no longer guess Token status, and real card-code high nibbles are not truncated.
+`card_announcement.py` evaluates Core RPN expressions. A single `[1]` is always true. Predicates such as `ISCODE` restrict card codes. Type, race and attribute operators return the bit intersection, so any matching bit qualifies. Evaluation must finish with exactly one nonzero stack value. Cards need an actual database entry. Alternate artwork with `alias` and Tokens are filtered, and evaluation preserves the full card code.
 
 #### Layer 2: Common-Sense Candidate Pool Collection
 
@@ -162,9 +162,7 @@ def get_priority_score(c):
 
 ### Crash Prevention Fallback
 
-When the small pool has legal entries, its sources, priorities and existing candidate cap/weighted reduction remain in use. The actual prompt owner determines the own deck; hidden opponent identities cannot supply candidates or priority scores. If the pool has no match, the real database is searched under **the same RPN predicate**, lazily caching declaration metadata. Neither the model nor RuleBot receives an unvalidated fallback pool. Malformed expressions or no legal database match fail explicitly through the existing abnormal-game rollback rather than repeatedly submitting rejected responses.
-
-No model fields, parameters, semantic assets or learning rewards are added. Steps without142 do not search the database. Removing formerly invalid candidates can change decisions; this is a legality fix, not network migration.
+When the seat-visible pool has matching entries, the system samples from those candidates by priority. An empty result triggers a database search with **the same RPN condition**, lazily caching announcement metadata. A malformed expression or a database with no legal match rolls the game back. Other messages do not trigger this search.
 
 ### WebUI Operation
 
@@ -182,6 +180,8 @@ In **🗃️ Assets & Deck Management → 🃏 142 Announcement Add-on Pool**:
 ### Problem Background
 
 OCGCore exposes two easily confused protocols. Types 15/20/22/23 require the client to **return a complete combination in one response**. Type 26 (`MSG_SELECT_UNSELECT_CARD`) is the protocol where Core recomputes candidates and sends another message after each Select/Unselect. They must not share one static wrapper.
+
+<a id="additional-optimization"></a>
 
 ### Static Combinations: Macro Actions
 
@@ -206,11 +206,9 @@ action.decision_bytes = b'...'      # Complete raw Core response
 
 Type 20 follows Core's summed `release_param` rule instead of approximating tribute value by card count. Multi-race/attribute Types 140/141 likewise return an integer mask with exactly `count` bits.
 
-Starting in 3.8.1, Types 20 and 23 expose each candidate's release/dual value to Pass 1 before constructing complete combinations. Type 23 has no Core cancel flag, so its pool no longer invents `-1`. Every Type 15/20/23 package is revalidated against the equivalent Core boundary before reaching the model, and a real cancel package is pinned when the pool is reduced to 120 actions.
+Types 20/23 expose each candidate’s tribute or dual value to Pass 1. Types 15/20/23 validate the complete response against Core limits. For Type 23, combinations are enumerated by optional material count. Each distinct group occurs once and mandatory placeholders receive no preference score. Exact sums enforce both count and dual-value rules. At-least sums use the value bound. This message has no cancel flag.
 
-Starting in 3.8.2, same-code cards on the field, in the Graveyard, and in banishment are no longer folded by code because proper-summon status, reason, and public relations can differ. Hidden/reset-zone copies use one equivalent representative only when prompt values and known state match. Core candidate indices are unchanged; the existing 5,000-option bound and weighted reduction still control pool size.
-
-Since 3.17.6, Types 15/20/23 produce complete responses by optional material count. Each sum combination appears once. Mandatory placeholders do not contribute Pass 1 preference. At-least sums use the value bound, not the packet's min/max as count limits; exact sums still enforce their count range and alternative values. Known equivalent copies on the acting side may be folded; opposing candidates, unidentified cards and overlay materials stay separate
+Equivalence folding preserves the Core indices and applies only to interchangeable copies with known identity on the acting side and identical prompt values and state. Same-code cards on the field, in the Graveyard or in banishment can have different status or relations. Opposing candidates, unknown identities and overlay materials remain distinct.
 
 The generator retains up to 5,000 distinct legal material combinations plus a legal cancel. Each feasible cardinality gets a representative before the remaining generation budget follows Pass 1 preferences. The 120 model slots retain cancel and a representative per cardinality before weighted sampling without replacement. If even the number of cardinalities exceeds the available slots, distinct cardinalities are sampled using their best candidate weights. This covers **counts when capacity permits**, not every individual combination. Choosing zero cards is not cancellation; Type 26 does not use this procedure
 
@@ -246,57 +244,30 @@ Training retains compact episode-wide visit counts derived from the complete sta
 | `MSG_ANNOUNCE_RACE/ATTRIB` (140/141) | Multi-value announcement | Wrap complete bitmasks |
 | `MSG_SELECT_UNSELECT_CARD` (26) | Dynamic select/deselect | Model decides sequentially per Core message |
 
-#### Additional Optimization
-
-Static enumeration is capped at 5,000 legal combinations and the final action pool at 120. Pass-1 card scores drive weighted random reduction while every legal package keeps a minimum exploration weight. Equivalent off-field copies with identical code and parameters use canonical count representatives so duplicates do not consume the pool. Reduction remains stochastic and does not turn RuleBot's top score into a fixed answer.
-
 ---
+
+<a id="in-pool-record-when-cards-visibly-enter-opponents-hand"></a>
+<a id="out-pool-forget-when-cards-leave-hidden-zones-or-are-revealed"></a>
+<a id="hand-tracker-uses"></a>
 
 ## Simple Hand Tracker Logic
 
 ### Why It's Needed
 
-In Yu-Gi-Oh!, many effects briefly expose cards in the opponent's hand (e.g., search effects). Human players remember this information, but AI by default only sees public information at the current moment and cannot leverage historically exposed hand intelligence.
+A public search, reveal or return from a public zone gives information about the opposing hand. For each holder, Core keeps an unordered table of up to 64 distinct card identities. Each entry records a lower bound on the number of copies still provably in hand. The model reads the acting seat’s view.
 
 ### How It Works
 
-`DuelState` maintains a `known_hand_codes` dictionary tracking known cards in the opponent's hand:
+| Public event | Memory update |
+|---|---|
+| Two copies of a card revealed together | Raise the lower bound to at least two. Showing the same set again does not add copies |
+| An identified card enters or leaves the hand | Increment its count on entry. On a known exit, reduce its count or remove the entry |
+| One card leaves with no publicly known identity | Reduce each possible identity’s lower bound by one, down to zero. A zero entry means previously seen, current presence uncertain |
+| Public hand size reaches zero | Clear the memory for this holder |
 
-```python
-class DuelState:
-    def __init__(self):
-        self.known_hand_codes = {0: [], 1: []}  # [self-known, opponent-known]
-```
+For example, an opponent publicly searches Ash Blossom, then sets an unidentified card from hand. Ash Blossom becomes previously seen with uncertain presence. Memory assigns it neither a hand index nor the identity of the set card.
 
-#### In-Pool (Record): When cards visibly enter opponent's hand
-
-```python
-# 1. Public search to hand (e.g. "Reinforcement of the Army")
-if new_l == Zone.HAND and is_public_move and pure_code != 0:
-    self.known_hand_codes[new_c].append(pure_code)
-
-# 2. After being revealed then entering hand
-if pure_code in self.recently_confirmed:
-    self.known_hand_codes[new_c].append(pure_code)
-```
-
-#### Out-Pool (Forget): When cards leave hidden zones or are revealed
-
-```python
-# Leaving hand
-if old_l == Zone.HAND and pure_code in self.known_hand_codes[old_c]:
-    self.known_hand_codes[old_c].remove(pure_code)
-
-# Face-down card flipped to reveal true identity
-if is_from_hidden and pure_code in self.known_hand_codes[old_c]:
-    self.known_hand_codes[old_c].remove(pure_code)
-```
-
-### Hand Tracker Uses
-
-1. **142 Announce Pool Enhancement**: Tracked cards are prioritized in the 142 candidate pool
-2. **Action Priority Scoring**: AI can reference known opponent hand when making decisions
-3. **Situational Awareness**: Provided to neural network as part of global features
+Snapshots supply the public context encoder and the Type 142 announcement pool with these entries. `public_observation.py` maintains the memory and `feature_encoder.py` encodes the fields visible to the acting player. See [public observations](public_observations_en.md).
 
 ---
 

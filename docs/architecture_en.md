@@ -2,7 +2,7 @@
 
 > In-depth introduction to Galatea-Core's technical architecture and core algorithms. Suitable for users who want to understand internals or contribute to development.
 
-> Applies to **Galatea-Core v3.18.1**, model protocol V4, checkpoint format 3 and observation revision 17. Independent imitation and optional WindBot training opponents start separately: the former supervises demonstrations, while the latter trains only the model's own actions with PPO. Human games never train automatically. Partial player views remain diagnostic, not complete native observations.
+The model uses protocol V4, checkpoint format 3 and observation revision 17. Independent imitation learning uses expert actions as labels. Main training against WindBot optimizes the model seat’s actions with PPO. The single-player online receiver provides diagnostic projections.
 
 Eight independent inputs complete current prompts and chain states. Existing notification parameters feed per-chain/global representations, then policy, value and planning. This observation extension reuses the original parameters. Compatible revision 14–16 checkpoints can resume training. ONNX graphs with an older observation contract require re-export. See [observation contracts and lifetimes](public_observations_en.md#3169-current-prompt-and-chain-context).
 
@@ -58,7 +58,7 @@ V4 observations + exact vocabulary + compiled semantic tables
 | `gamestate.py` | Environment | Game state parsing (core!) |
 | `deck_protocol.py` | Protocol | Full construction, single-duel deck image, and BO3 upper-layer boundary |
 | `deck_trajectory.py` | Trajectory | Worker deck-profile catalogs, index remapping and lossless static-field reconstruction |
-| `deck_encoder.py` | Cognition | Unordered Main/Extra encoding, deck style and upper-layer reuse interfaces |
+| `deck_encoder.py` | Cognition | Unordered Main/Extra encoding, opening-deck style targets, and an opponent-style predictor for visible game states |
 | `goal_planner.py` | Cognition | Per-decision planning latent, policy/value gates and target decoder |
 | `auxiliary_heads.py` / `auxiliary_targets.py` | Learning | Training-only prediction heads and actual-outcome posterior labels |
 | `ppo_control.py` | Learning | GAE/PPO defaults, KL protection and actual-update auditing |
@@ -75,15 +75,16 @@ V4 observations + exact vocabulary + compiled semantic tables
 
 ### GalateaNet Structure
 
-GalateaNet is a Transformer Encoder-based policy-value network, with FiLM global modulation and SwiGLU gated FFN introduced in v3.2.0:
+GalateaNet uses a Transformer encoder, FiLM feature modulation and SwiGLU feed-forward sublayers.
 
 ```text
-Inputs: 120 card slots / up to120 actions; 17 global values + phase/player categories
+Inputs: 120 card slots / up to 120 actions; 17 global values + phase/player categories
         stable Main/Extra profiles + dynamic remaining decks; no Side in duel observations
 Semantics: exact tokens → static Lua slots/384D code vectors → trainable projection/Slot Attention
 Backbone: numeric/categorical/public relations → Transformer (layered FiLM + SwiGLU)
 Context: 12 chain entries, 8 recent activations, 16 transitions, public hints/known deck positions
 Deck: 8 learned latents → deck_style → FiLM / shared state / planner
+Opponent style: acting seat’s visible state → deployed predictor → strength-limited policy FiLM
 Outputs: action-matching policy + value; 128D plan_latent through independent bounded gates
 Training-only: action-conditioned auxiliary heads + goal decoder (not standard ONNX outputs)
 ```
@@ -94,7 +95,7 @@ maintains fields and versions; `galatea_net.py` implements the tensor paths.
 ### Layered FiLM: global context and deck style
 
 FiLM applies `x * (1 + γ) + β` after LayerNorm. V4 uses two independent low-rank
-generators: global context reads17 state values and a16D phase embedding, including first/second
+generators: global context reads 17 state values and a 16D phase embedding, including first/second
 seat, own/opponent turn, turn progress and LP; deck modulation reads the learned `deck_style`.
 Each layer's attention and FFN receive separate γ/β rather than sharing one pair.
 
@@ -104,7 +105,9 @@ PPO updates. The direct deck-to-shared-state policy/value channel remains active
 **learns** conditional feature use rather than assigning a hand-authored attack/defense style
 or replacing all network weights for each duel.
 
-### SwiGLU Gated Feed-Forward Network (new in v3.2.0)
+<a id="swiglu-gated-feed-forward-network-new-in-v320"></a>
+
+### SwiGLU gated feed-forward network
 
 Transformer feed-forward sublayers replace the traditional MLP (Linear→ReLU→Linear) with SwiGLU gated linear units:
 
@@ -155,7 +158,7 @@ Intent Tower                        Option Tower
           Action probability distribution
 ```
 
-**Comparing legal actions within a prompt.** Starting with 3.18.0, training pools the normalized option features over legal choices. A learned per-feature weight compares each option with that mean. The resulting correction lies between −1 and +1 and is added to the original action score before masking and softmax. A single legal choice receives zero correction. For example, offering a second activation B can change the odds of activating A relative to passing. PPO learns the weights from sampled actions and estimated advantages. BC learns them from demonstration choices.
+**Comparing legal actions within a prompt.** Training pools the normalized option features over legal choices. A learned per-feature weight compares each option with that mean. The resulting correction lies between −1 and +1 and is added to the original action score before masking and softmax. A single legal choice receives zero correction. For example, offering a second activation B can change the odds of activating A relative to passing. PPO learns the weights from sampled actions and estimated advantages. BC learns them from demonstration choices.
 
 The scorer adds one parameter per model dimension. When training resumes from an older PTH, the new weights start at zero, preserving the initial policy output and the existing Adam moments. Inference follows the architecture stored in the file. Deploy newly trained weights with an ONNX graph exported from that checkpoint.
 
@@ -203,7 +206,7 @@ feat_numeric = [
 # + 9-dim link arrows
 ```
 
-Starting with 3.8.2, standard public `query_card/query_field_count` data also supplies dynamic identity, reason bits, original owner, `DISABLED/PROC_COMPLETE/FORBIDDEN`, equip/effect-target/reason-card relations, up to 16 overlay identities, eight typed-counter slots, and the 32-bit disabled-zone mask. Reason, counter types, and zone masks are stored losslessly as little-endian bytes in trajectories and expanded only during the network forward pass, avoiding redundant bit matrices in PPO rollout storage. Player-relative visibility masking is applied before these fields enter the network, so facedown opponent cards do not leak identity or state.
+Standard public `query_card/query_field_count` data also supplies dynamic identity, reason bits, original owner, `DISABLED/PROC_COMPLETE/FORBIDDEN`, equip/effect-target/reason-card relations, up to 16 overlay identities, eight typed-counter slots, and the 32-bit disabled-zone mask. Reason, counter types, and zone masks are stored losslessly as little-endian bytes in trajectories and expanded only during the network forward pass, avoiding redundant bit matrices in PPO rollout storage. Player-relative visibility masking is applied before these fields enter the network, so facedown opponent cards do not leak identity or state.
 
 Although CDB reuses one raw integer for Level, Rank, and Link Rating, Core queries expose independent `level/rank/link_rating` values. Xyz and Link monsters ordinarily have `level=0`; the model treats zero as “not applicable,” not missing, and never backfills Level from static Rank or Link Rating.
 
@@ -235,7 +238,9 @@ act_dict = {
 }
 ```
 
-### Ordered Context Aggregation (Model Protocol V3)
+<a id="ordered-context-aggregation-model-protocol-v3"></a>
+
+### Ordered context aggregation
 
 Chains and recent activation history cannot be represented by adding positions and then taking a mean: `Σ(semanticᵢ + positionᵢ) = Σsemanticᵢ + Σpositionᵢ`, so swapping two events leaves the result unchanged. `OrderedContextPool` uses this path instead:
 
@@ -257,20 +262,15 @@ Each card's eight effects also carry explicit slot embeddings. Bit N in `used_ef
 
 Action Protocol V2 does not treat `GameAction.index` as learned semantics. `index` and `decision_bytes` only translate the final choice back to Core; the policy sees operation, card code, location, constraints, and resulting selection set. Type 26 retains Core's native sequential Select/Unselect flow, producing a new snapshot and trajectory row at each step. Static combinatorial messages such as Types 15/20/21/22/23/25 first enumerate complete legal responses and then let the policy choose one. Type 21 simultaneous-trigger sorting shares the sort response with Type 25; Type 22 exposes candidate cards, counter type, requested total, and per-card availability to Pass 1.
 
-V4 schema revision 4 maps the six fixed `MSG_SELECT_IDLECMD` lists to normal summon, special summon, reposition, monster set, spell/trap set, and activate instead of labeling all six as activation. `act_operation` and `act_summon_method` are `[120] uint8` fields scoped to the current legal-action snapshot and consumed by the action signature, policy network, ONNX, and replay. Standard Core list ordinals prove only the broad normal/special family; they do not prove Ritual, Fusion, Synchro, Xyz, Pendulum, or Link. Special-summon candidates therefore use `SPECIAL_UNKNOWN` unless a future Core message or verified runtime context supplies direct evidence. Source zone and monster card category may be displayed separately but never become summon-method labels. The normal-summon list likewise does not prove a Tribute subtype; `TRIBUTE` remains reserved for direct evidence.
+V4 maps the six fixed `MSG_SELECT_IDLECMD` lists to normal summon, special summon, reposition, monster set, spell/trap set, and activate. `act_operation` and `act_summon_method` are `[120] uint8` fields scoped to the current legal-action snapshot and consumed by the action signature, policy network, ONNX, and replay. Standard Core list ordinals prove only the broad normal/special family; they do not prove Ritual, Fusion, Synchro, Xyz, Pendulum, or Link. Special-summon candidates therefore use `SPECIAL_UNKNOWN` unless a future Core message or verified runtime context supplies direct evidence. Source zone and monster card category may be displayed separately but never become summon-method labels. The normal-summon list likewise does not prove a Tribute subtype; `TRIBUTE` remains reserved for direct evidence.
 
-V4 schema revision 5 fixes each selection state machine against `playerop.cpp`: Type 15 enforces its count range; Type 20 enforces both maximum card count and summed `release_param`; Type 23 carries mandatory placeholders and dual values through Core's Exact/SumGreater boundary and never invents cancellation; Type 26 returns exactly one Select/Unselect index or `int32(-1)` for Finish/Cancel. Types 20/23 now expose Pass-1 material candidates so model preference participates in macro reduction. Type 26 pins its terminal action at the front so the legal exit survives the 120-action fixed shape. The `set_responseb` lifetime buffer now matches Core's fixed 512-byte read, eliminating the former 64-byte truncation and out-of-bounds read.
+The selection state machines follow `playerop.cpp`. Type 15 enforces its count range; Type 20 enforces both maximum card count and summed `release_param`; Type 23 carries mandatory placeholders and dual values through Core's Exact/SumGreater boundary and never invents cancellation; Type 26 returns exactly one Select/Unselect index or `int32(-1)` for Finish/Cancel. Types 20/23 expose Pass-1 material candidates so model preference participates in macro reduction. Type 26 pins its terminal action at the front so the legal exit survives the 120-action fixed shape. The `set_responseb` buffer matches Core's 512-byte read.
 
 `MODEL_PROTOCOL_VERSION` is maintained independently from both the framework release and checkpoint-container version. It is embedded in PTH top-level metadata, `net_config`, model state, ONNX metadata, and artifact manifests. A mismatch means the input tensors or action-head weights are incompatible and is rejected.
 
 ### Exact Card Identity (Model Protocol V4)
 
-Starting in 3.7.0, V4 no longer folds real card codes into shared embedding rows with
-`code % 19990`. Root-level `card_vocab.json` assigns every real code one unique,
-contiguous, append-only token. Token `0` is padding, `1` is unknown, `2/3` represent
-hidden opponent Hand/Spell-Trap occupancy, and real cards begin at `10`. The current
-`cards.cdb` registers 14,981 cards within the unchanged capacity of 20,000, so the
-embedding parameter count does not increase.
+The root `card_vocab.json` assigns each real card code a unique, contiguous, append-only token. Token `0` means padding, `1` means unknown, and `2/3` represent hidden opponent hand and Spell/Trap occupancy. Real cards begin at `10`. The embedding table has 20,000 rows. The number of registered cards depends on the synchronized vocabulary.
 
 Scene cards, top overlays, initial decks, chain cards, candidate/announcement cards,
 macro-action targets, and Lua-semantic references all share this vocabulary. The structural
@@ -281,28 +281,18 @@ which keeps older V4 models usable while rejecting reordered or independently fo
 Ordinary resource updates synchronize Galatea's authority by default and may target a custom
 source. Custom cards can be appended through WebUI or `python main.py vocab`, but every machine
 in one model lineage must receive the same file. A locally newer CDB only excludes affected decks.
-Starting in 3.9.0, Lua static semantics have their own append-only prefix identity.
-`semantic_lookup.py` compiles each card's eight Lua effect slots onto the same token row,
-and PTH, ONNX, artifact manifests, and deployment packages record a logical semantic hash.
-Appending a card and its effects preserves older prefixes; changing an existing card's
-structured fields or code vector is rejected. Starting in 3.9.1, the Encoder emits only card
-tokens and chain/history effect-slot IDs. The model reconstructs the same static semantics on
-device, so observation content is unchanged while shared memory, Worker trajectories, and the
-PPO merge pool no longer duplicate the matrices.
-Version 3.9.2 materializes the result as `semantic_lookup_v1.npz` (model-side numeric
-tables) plus `semantic_lookup_v1.json` (effect-slot runtime catalogs and integrity metadata).
-Training/PTH loads the former directly, spawn Workers load only the latter, and ONNX export
-freezes the same tables into the graph/`.onnx.data` so inference does not reread source assets.
-These two rebuildable files stay out of Git but are included automatically in one-click and
-`.gkg` packages.
+`semantic_lookup.py` compiles the eight Lua slots per card into rows indexed by exact card token. Scene and deck observations carry tokens, while chain and history rows also carry slot IDs. The network reconstructs static features on device, so shared memory and trajectories need only the indices.
+
+`semantic_lookup_v1.npz` contains the numeric model table. Workers use `semantic_lookup_v1.json` for slot resolution and integrity information. ONNX export embeds the table into the graph or `.onnx.data`. Appending cards preserves older prefixes. PTH weights can keep using current semantics after compatible edits to existing cards. Exact replay and ONNX check the semantic content identity. Both compiled assets are rebuildable and included in one-click and `.gkg` packages. See [semantic update compatibility](code_semantics_en.md#existing-models-and-semantic-updates).
 `protocol_schema.py` is the single owner of V4's `MODEL_PROTOCOL_VERSION=4`, while
 `checkpoint_utils.py` owns `CHECKPOINT_FORMAT_VERSION=3`. V3 checkpoints are
 intentionally not migrated.
 
-### Phase 4 deck-protocol boundary
+<a id="phase-4-deck-protocol-boundary"></a>
 
-Version 3.10.0 introduces independent `DeckSpec`, `DeckProfile`, `MatchContext`, and
-`DuelSummary` contracts. `DeckSpec` retains the complete Main/Extra/Side construction and
+### Opening decks and deck encoding
+
+The deck protocol defines `DeckSpec`, `DeckProfile`, `MatchContext` and `DuelSummary`. `DeckSpec` retains the complete Main/Extra/Side construction and
 derives content identity from section, exact card code, and copy count rather than filename
 or `.ydk` ordering. `DeckProfile` is derived from Main and Extra only; its serialized form has
 no Side field and is the only stable deck boundary available to the current BO1 policy.
@@ -315,21 +305,9 @@ mistaking drawn cards for cards absent from the construction. `MatchContext` and
 are external extension points for future BO3 siding and deck building; they currently emit no
 policy inputs and never enter single-duel observations, the network, or PPO trajectories.
 
-In the 3.10.1 batch, the stable image first entered training trajectories without changing model inputs at that stage.
-Each Worker registers the training seat's per-duel profile by `profile_id`, stores only an
-`int32 deck_profile_index` per sample, and continues storing dynamic `deck_idx/deck_mask` per
-step. Because `deck_race/deck_attr/deck_setcodes` are static properties of an exact card token,
-they are registered once per Worker, conflict-checked during Trainer merge, and reconstructed in
-original token order immediately before each PPO mini-batch. The values match the old expanded
-Encoder output element for element, so GalateaNet, central inference, PTH/ONNX, and the schema
-revision remain unchanged.
+A Worker registers the learner seat’s per-duel opening list by `profile_id`. Each sample stores an `int32 deck_profile_index` along with dynamic `deck_idx/deck_mask`. The Worker registers `deck_race/deck_attr/deck_setcodes` once per token. The Trainer checks these static attributes for conflicts, remaps local indices to the merged catalog, and reconstructs attributes in token order before each PPO mini-batch. The catalog contains tensors and supports `weights_only=True`. The numeric profile index is used only for lookup.
 
-The private catalog contains tensors only and remains loadable with `weights_only=True`; local
-indices are remapped to Trainer-global indices during merge. In 3.10.1 the index only checked
-identity and reserved an entry point; from 3.10.2 it reconstructs the Deck Encoder inputs below.
-The numeric index itself is not a policy feature. Side remains excluded at the `DeckProfile` type boundary.
-
-Version 3.10.2 adds a 128-entry model image. Each unique entry carries an exact card token,
+The model accepts up to 128 opening-list entries. Each distinct entry carries an exact card token,
 Main/Extra section, initial and current remaining copy counts, plus the existing race, attribute,
 and set-code labels. The same code in different sections is counted independently. PPO still
 reconstructs stable fields from the per-duel catalog; only `deck_profile_remaining_count` is
@@ -340,12 +318,7 @@ The standalone `DeckEncoder` uses no positional embedding. Eight learned latents
 the unordered entries and expose a permutation-invariant `deck_style`, fixed-shape latents, and
 permutation-equivariant per-card outputs. Card inputs reuse exact tokens and static labels, plus a
 masked mean of every valid Lua code vector for that card; no printed text, per-step script I/O, or
-CDB lookup enters the network hot path. The current policy adds only `deck_style` to the shared
-intent representation, affecting both policy and value, and skips unused per-card writeback;
-explicit upper-layer calls still receive all three outputs. Layered FiLM and planning latents landed
-in3.11/3.12; upper-layer deck-building consumers remain future work. Legacy dynamic `deck_idx/deck_mask` stays
-as an exact fallback for cards inserted into the Deck during play but absent from the initial
-profile.
+CDB lookup enters the network hot path. `deck_style` feeds the shared policy/value state, layered FiLM and the planner. Inference can skip per-card writeback. Standalone calls to `DeckEncoder` can obtain all three outputs. Dynamic `deck_idx/deck_mask` also represents cards added during play that were absent from the opening list.
 
 The eight learned latents are not hand-authored labels such as “starter” or “end board.” They are
 trainable query vectors that read every unordered deck entry and acquire distinct relational
@@ -355,9 +328,7 @@ fixed set of relations, and `per_card_features` remains aligned and equivariant 
 The standalone API exposes all three, so a future deck-building layer need not reverse-engineer
 the duel action head.
 
-Version 3.11.0 replaces the one γ/β pair previously shared by all layers and both sublayers with
-two low-rank branches. Global state/phase and `deck_style` independently produce γ/β for every
-Transformer layer's attention and FFN. They combine as
+Global and deck context have separate low-rank FiLM branches. Global state/phase and `deck_style` supply scale and shift for each Transformer layer’s attention and FFN. The two branches combine as
 `0.5 * tanh(global_raw + tanh(deck_gate) * deck_raw)`, bounding total modulation to ±0.5. The
 per-layer, per-sublayer, per-channel deck gate starts at exactly zero, so deck modulation cannot
 disturb the initial backbone. The deck generator itself is nonzero-initialized, allowing the main
@@ -370,13 +341,9 @@ for 10% of complete training duels using a separate RNG and store the same `deck
 central inference and every PPO sample. Updates therefore replay the exact condition used by the
 saved old log-prob, unlike ordinary train-mode Dropout. The mask never disables the direct
 policy/value path; Arena, Link, and deployment default to enabled. The Deck Encoder and direct
-`deck_style` path do not use ordinary Dropout: this path is the stable construction identity and
-rare key-card relations should not disappear independently at each PPO evaluation. Online deck
-diversity reduces exact-list memorization but does not replace held-out deck-family evaluation. If
-the direct path later proves overfit, use replayable whole-duel structured ablation or consistency
-between deck variants instead of resampling elementwise Dropout during PPO updates.
+`deck_style` path do not use ordinary dropout. Held-out deck families allow construction-specific dependence to be evaluated separately from fit on known lists.
 
-Version 3.11.1 adds independent `TRANSITION_EVENT_FORMAT_VERSION=1`. A record starts only after an
+The event protocol uses `TRANSITION_EVENT_FORMAT_VERSION=2`. An event starts after an
 action is successfully submitted to Core and ends at the next decision, Retry, or terminal boundary;
 the latest 16 completed transitions are retained. Each event carries actor, turn/phase, action
 semantics, source/targets/effect slot/summon method, public Core message labels, and LP, eight-zone-per-
@@ -385,7 +352,7 @@ have deterministic result bits. Event existence, intent, source, and targets hav
 visibility masks: fully private internal selections disappear from the opponent sequence while public
 consequences remain.
 
-Version 3.11.2 tensorizes these events into 19 fixed-shape compact fields after player-view masking.
+The encoder converts seat-visible events to fixed-shape compact tensors.
 Sources recover exact Lua effect-slot semantics, while targets use card identity and all-code semantic
 summaries. Up to five targets are pooled within an event; fixed temporal positions, a depthwise local
 convolution, and attention pooling retain order across events. Empty history is exactly zero. The final
@@ -393,29 +360,16 @@ vector enters shared policy/value `v_input` through a per-channel zero-initializ
 initial behavior while allowing the first backward pass to open the path. The same contract now spans
 central inference, Worker/PPO trajectories, and ONNX without changing rewards, legal actions, or GAE.
 
-Version 3.12.0 adds the independent training-posterior contract
-`AUXILIARY_TARGET_FORMAT_VERSION=1`. The network still consumes only the latest 16 visible events;
-the training Worker explicitly asks the recorder to retain references to all completed events within
-the current duel, aligns
-training steps through the monotonically increasing sequence ID returned by action submission, and
-builds four horizons at commit time: next decision, chain end, turn end, and genuine Core terminal.
+#### Posterior labels and auxiliary heads
+
+Training labels follow `AUXILIARY_TARGET_FORMAT_VERSION=3`. The network reads the latest 16 visible events. A training Worker retains references to the completed events in the duel and aligns them to decisions using the increasing sequence ID returned on action submission. At trajectory commit it builds four horizons covering the next decision, chain end, turn end and genuine Core terminal.
 Targets contain validity masks, accumulated LP and both players' eight-zone deltas, event counts, plus
 immediate result bits, public message groups, boundary, summon method, chain depths, player-relative
 outcome, terminal reason, and remaining event count. Aborted duels still roll back atomically. A
 truncation or unfinished final action remains missing instead of receiving a fabricated zero label.
-Full-event references and temporary prefix sums are released at duel end; only 187 compact bytes per
-step travel with the rollout. Arena, Link, and ordinary inference do not enable complete-event
-retention.
+Full-event references and temporary prefix sums are released at duel end. Only fixed-shape posterior targets reach the Trainer. `Auxiliary_Targets/*` records coverage at each horizon and the observed frequencies of retry, cancellation, state change and chain negation. The ground truth is used for supervision and reporting after collection.
 
-These posterior targets remain outside observations and are not consumed by central inference,
-standard ONNX, PPO losses, or the model-protocol hash. The Trainer currently writes only horizon
-coverage and Retry/cancel/state-change/chain-negation rates under `Auxiliary_Targets/*` in TensorBoard.
-Consequently 3.12.0 changes no policy, value, reward, GAE, network parameter, or deployment behavior;
-it exists to validate alignment, visibility, and label distribution before auxiliary gradients are
-allowed into the model.
-
-Version 3.12.1 advances the posterior contract to `AUXILIARY_TARGET_FORMAT_VERSION=2`, adds the
-actor seat per step, and connects training-only `StructuredAuxiliaryHeads`. The heads consume the
+Each row also records the actor seat. The training-only `StructuredAuxiliaryHeads` consume the
 shared state representation plus the option representation that was actually executed, then use an
 independent 256-wide MLP to predict immediate result bits/public messages/boundary, immediate
 resource and chain changes, chain-end/turn-end/terminal resource changes, terminal outcome, and
@@ -433,12 +387,11 @@ checkpointed `train_step` rather than restarting.
 The ordinary three-output forward does not execute the auxiliary MLP. Central inference, Arena,
 Link, and historical ONNX opponents use that path. The standard ONNX wrapper still returns only
 `action_logits` and `values`, so export prunes unused head weights; PTH training checkpoints retain
-them for exact resume. Curves are written under `Auxiliary_Train/*`, while raw target-distribution
-audits remain under `Auxiliary_Targets/*`. Schema revision 12 prevents a development checkpoint
-without the head parameters from being resumed accidentally.
+them for training resumption. Their training curves appear under `Auxiliary_Train/*`.
 
-Version 3.12.2 advances the posterior contract to `AUXILIARY_TARGET_FORMAT_VERSION=3` and adds one
-planning-consistency pair-role byte per step. Only adjacent decisions by the same actor in the same
+#### Planning latents and consistency training
+
+Each step also carries a planning-consistency pair role. Only adjacent decisions by the same actor in the same
 turn and phase form non-overlapping pairs. PPO shuffles even mini-batches as two-sample units, keeping
 real pairs intact without duplicating samples; incomplete random tails are omitted. Consistency constrains only the direction
 of the two 128-dimensional planning vectors. Its weight is `0.1` inside the planning objective, which
@@ -473,13 +426,13 @@ The predictor takes the acting player’s state representation, including their 
 
 The PTH stores the predictor, its optimizer and up to 64 recent training decklists. Normal resumes restore them. BC carries the current predictor forward. A weights-only PPO branch starts fresh optimizers. On migration from a frozen target, the style head learns in the new coordinate system and the policy follows its existing checkpoint resume rules. The PTH and the usual runtime resources suffice.
 
-Version 3.18.1 adds opponent FiLM to the actor. At each action decision a deployed predictor estimates style from the acting seat's visible state. A low-rank projection supplies scale and shift immediately before the action intent projection. PPO learns the projection from action advantages, while the independent predictor learns from complete opening lists after collection. The player's own style still conditions the Transformer layers. Opponent FiLM acts once and shares the per-game own-deck FiLM mask. The critic and style predictor both read the state before opponent conditioning.
+Opponent FiLM conditions the actor. At each action decision a deployed predictor estimates style from the acting seat's visible state. A low-rank projection supplies scale and shift immediately before the action intent projection. PPO learns the projection from action advantages, while the independent predictor learns from complete opening lists after collection. The player's own style still conditions the Transformer layers. Opponent FiLM acts once and shares the per-game own-deck FiLM mask. The critic and style predictor both read the state before opponent conditioning.
 
-Every ten iterations the trainer assesses held-out nonmirror games. An assessment requires at least four games, variation among target styles and positive reference-mean MSE. The trainer scores the candidate and any active predictor on the same states. It publishes the candidate only if it improves on both the reference mean and the active predictor. Strength moves toward the better predictor's fractional MSE improvement, clamped to [0, 1], by at most 1/8 per assessment. If both trail the reference it decreases gradually. An insufficient sample keeps the previous snapshot and strength. Collection and PPO on that rollout share the same snapshot and strength.
+Every ten iterations the Trainer scores whole held-out nonmirror games. Adjusting policy requires the feature to be enabled, at least four such games, positive variation across distinct deck targets, positive reference-mean MSE and finite scores. A first candidate qualifies if its MSE is **strictly lower** than the reference mean’s MSE. If a predictor is active, the candidate must also improve on that predictor on the same states. Set `g = 1 − lowest eligible predictor MSE / reference MSE`. Strength moves toward `g` clamped to `[0, 1]` by at most 1/8 per assessment. For example, reference MSE 0.050 and first candidate MSE 0.049 can enable strength 0.02. If both lag the reference, strength falls. Insufficient evidence leaves the snapshot and strength intact.
 
 The absolute scale increment and shift are each bounded by 0.10 times strength. Migration from an older PTH starts with zero output weights and zero strength. Normal resumes restore projection weights, the deployed predictor, strength and the training switch. The WebUI **Opponent style in policy** setting inherits the checkpoint by default and enables the feature for new training. Select predictor-only or use `train --no-opponent-style-film` for a matched control. Arena and historical opponents use the policy saved in their respective artifacts.
 
-Arena prediction recording can score a PTH with a trained style head from each model seat’s perspective when the opponent’s initial deck is known. Lower coordinate-wise mean squared error means a closer estimate of that checkpoint’s encoding of the full list. See the [TensorBoard metric guide](tensorboard_metrics_en.md#predicting-opponent-deck-style) for baselines and slices.
+Arena prediction recording can score a PTH with a trained style head from each model seat’s perspective when the opponent’s initial deck is known. Lower coordinate-wise mean squared error means a closer estimate of that checkpoint’s encoding of the full list. See the [TensorBoard metric guide](tensorboard_metrics_en.md#12-predicting-opponent-deck-style) for baselines and slices.
 
 ### V4 Player and Categorical Global State
 
@@ -494,14 +447,7 @@ categorical embeddings instead of treating bit masks divided by constants as dis
 
 ## Semantic Knowledge Base
 
-Version 3.9.1 registers the `[card_token, effect_slot]` table as non-parameter model buffers.
-Scene/deck semantics use `card_idx/deck_idx`; chain and recent-history rows additionally carry
-effect-slot IDs 1–8, while 0 means an unknown binding and preserves whole-card fallback. This
-path is elementwise equivalent to the 3.9.0 expanded tensors. Incomplete bundles, slot/index
-mismatches, and existing-card semantic identity mismatches still stop before construction.
-Starting in 3.9.2, a fully validated compiled runtime pair can construct the model without the
-source trio. Included KB/vector/index files must form a complete matching group; modern code sources
-also require the generation manifest. Source-less compiled deployment needs neither group.
+The model registers the `[card_token, effect_slot]` table as non-parameter buffers. A card token and effect-slot ID select the static features. Missing bindings use whole-card semantics. A verified compiled pair is sufficient to construct the model. The source group is used to generate or refresh it. Checks cover slot and vector indices and semantic identity.
 
 ### Construction Flow
 
@@ -538,9 +484,9 @@ Each card has up to 8 effect slots, each containing:
 | race | 4 | Associated races |
 | attr | 4 | Associated attributes |
 
-Every effect also carries an explicit0–7 slot identity. Sync treats the KB, Hash continuation map, code matrix/index and modern `code_embeddings_meta.json` as a complete source group. Since3.13.4, source/dependency/encoder/chunking identity controls reuse: unchanged slots reuse, changed same-key content regenerates, and legacy vectors without provenance rebuild on the first local update. Key presence alone is not content validity; see [semantic assets](code_semantics_en.md).
+Each effect carries an explicit slot identity from 0 to 7. The source group contains the KB, Hash continuation map, code matrix/index and `code_embeddings_meta.json`. Source, dependency, encoder and chunking identities decide which slots need regeneration. Existing vectors without provenance are rebuilt on their first local update.
 
-In 3.6.1, encoder initialization began cross-checking every modeled KB slot against code-vector rows and index keys. In 3.6.2, semantic generation additionally tracks each `Effect.CreateEffect(c)` object to its `SetDescription(aux.Stringid(...))` call and binds the complete runtime `desc` to that same Lua code-semantic slot. GameState, action candidates, chain/history context, and `used_effect_mask` share this mapping; dynamic forms that cannot be proven statically fall back to whole-card semantics. Neither printed card text nor the numeric Stringid index defines slot identity.
+At initialization, the encoder cross-checks modeled slots against code-vector rows and index keys. The semantic generator follows a single `Effect.CreateEffect(c)` object to its `SetDescription(aux.Stringid(...))` and binds the full runtime `desc` to its Lua slot. GameState, candidate actions, chains, history and `used_effect_mask` use this mapping. Unresolved dynamic descriptions fall back to whole-card semantics. See [semantic assets](code_semantics_en.md).
 
 ### Hash Clustering Algorithm
 
@@ -567,7 +513,7 @@ def _hash_code_block(self, code_block):
 
 The [TensorBoard Metric Reference](tensorboard_metrics_en.md) documents exact training/auxiliary/planning aggregation and source locations, separating training fit, actual updates and independent playing-strength evaluation.
 
-Since 3.13.0, `ppo_control.py` centralizes GAE lambda=0.98, at most four epochs, and target KL=0.02.
+`ppo_control.py` centralizes GAE lambda=0.98, at most four epochs, and target KL=0.02.
 CLI/WebUI support explicit 0.95/0.99 comparisons or target KL=0 to disable the finite-shift threshold.
 Before each backward pass, sampled old/new action log-probabilities estimate
 `mean(expm1(log_ratio)-log_ratio)`. Above 1.5×target, all remaining policy, value, auxiliary, and
@@ -580,11 +526,9 @@ reuse, tail size, quantiles of mini-batch mean KL/clip fraction, and stop flags�
 individual actions. `Configuration/PPO` records launch controls, requested learning rate, and
 effective optimizer rates. Resume uses current launch controls rather than treating checkpoint
 audit values as command-line overrides. `train_step` counts actual optimizer updates; FP16
-GradScaler skips no longer advance the auxiliary ramp. Network/protocol contracts remain unchanged.
+GradScaler skips do not advance the auxiliary ramp.
 
-From3.16.8, collection distinguishes true terminals, decision limits, Worker budgets and failures. Once a limit is reached, no new training-player action starts. Consume messages/opponent replies until that player's next decision or a true terminal, checking a15-second boundary grace period; roll back games without a trustworthy boundary. Terminal GAE bootstraps with zero; trusted truncation evaluates the successor state from the training player's perspective rather than reusing the last pre-action value. Preserve the episode's deck-FiLM mask. The existing value head produces no action, log-prob or learning row for this request. An internal value-only ZMQ request reuses shared slots/completion IDs; ordinary action inference and V4 tensor shapes stay unchanged. Restart Trainer and Workers together.
-
-Count each truncation once, retaining actual decision counts and separate decision-limit/Worker-budget reasons in logs. Stalled pumps, rejected responses and failed evaluations are not fabricated zero-reward truncations. Outcome rewards, long-game/repetition penalties, GAE settings and PPO objectives retain their values; corrected truncation targets intentionally differ from the old erroneous implementation.
+Collection distinguishes a genuine terminal from a decision limit, Worker budget or failed duel. At a limit, the Worker advances messages and opponent responses to the learner’s next decision or a genuine terminal, with a 15-second grace period. Missing a trustworthy boundary rolls the duel back. Terminal GAE bootstraps with zero. A trusted truncation evaluates the successor state from the learner’s perspective using that duel’s deck FiLM mask. A value-only ZMQ request produces no action, log probability or training row. Each truncation is counted once with its reason and actual decision count.
 
 ### Interpreting KL early stopping
 
@@ -672,21 +616,9 @@ To prevent strategy degradation, mixed opponent training is used:
 | Historical Models | 25% | Prevent forgetting old strategies |
 | RuleBot | 15% | Baseline anchor, ensure basic ability |
 
-Opponent types are first assigned by worker-level weights. If no worker draws RuleBot for an
-iteration, one AI worker is selected in rotation and its first game is temporarily forced to
-RuleBot; it then resumes its original self/hist configuration. This preserves weighted randomness
-while preventing small worker pools from missing the rules baseline for several iterations. When no
-historical checkpoint exists, the hist share naturally falls back to self-play.
+With WindBot disabled, the default weights in RuleBot/WindBot/history/self-play order are `0.15/0/0.25/0.60`. With WindBot enabled the defaults are `0/0.15/0.25/0.60`. The WebUI and `--league-weights` accept four weights summing to 1. The legacy `--windbot-rate` scales the remaining shares and cannot be combined with `--league-weights`.
 
-This table describes the disabled-WindBot default. Version3.15.5 exposes four absolute probabilities in
-RuleBot/WindBot/history/self order: `0.15/0/0.25/0.60`, or `0/0.15/0.25/0.60` with WindBot enabled.
-Customize in WebUI or with `--league-weights`; the total must be1 without implicit normalization.
-Each Worker draws once. Mixed mode prefers regular AI Workers for extra Rule coverage, whereas100%
-WindBot inserts no Rule games. Explicit legacy `--windbot-rate` retains remaining-share scaling and
-cannot be combined with the new argument.
-Each external opponent shares its Worker's existing Core. Only model candidates, log-probabilities
-and values enter ordinary PPO/GAE; Bot replies are environmental transitions. See
-[integration and holdout rules](../integrations/windbot/README.md#optional-main-training-opponents).
+In worker-probability mode each Worker draws one opponent type. Mixed training rotates an extra opening RuleBot game, preferring an ordinary AI Worker when no RuleBot was drawn. Pure WindBot batches omit that extra game. In step-quota mode the weights apply to accepted decision targets and the scheduler assigns Workers. An empty history pool redirects its share to self-play. WindBot responses advance the environment. PPO trains the model seat’s actions. See [WindBot training opponents](../integrations/windbot/README.md#主训练对手).
 
 ### Central Batched Inference Service
 
@@ -751,10 +683,7 @@ class DuelState:
 
 ### Central inference timing diagnostics
 
-3.16.0 adds optional timing, disabled by default. It locates bottlenecks and is not itself a speed
-optimization. Network, inputs, sampling, rewards, PPO and ONNX are unchanged. Append
-`--inference-profile-batches 200` to a training command, or enable Central Inference Timing in
-WebUI. Each iteration times the first up to 200 valid microbatches:1–10000 allowed, 0 disables.
+To distinguish queueing, transfers and forward-pass time, enable Central Inference Timing in the WebUI or run with `--inference-profile-batches 200`. Timing is off by default. This example measures the first 200 valid microbatches per iteration. Valid counts range from 1 to 10,000, and 0 disables timing.
 CUDA events stop at the limit; Workers continue carrying lightweight phase timestamps. Diagnostics
 add cost and may alter concurrent arrival order, so multi-Worker trajectories are not guaranteed
 to repeat action-for-action. The profiler consumes no model RNG and changes no sampling algorithm.
@@ -823,7 +752,7 @@ Workers, device and decks consistent when comparing gather/transfer time and who
 
 ### CUDA Graph acceleration for central inference
 
-From 3.16.7, **Accelerate Central Inference with CUDA Graphs** is checked by default in the WebUI
+**Accelerate Central Inference with CUDA Graphs** is checked by default in the WebUI
 and can be unchecked. CLI still requires `--inference-cuda-graph`. It targets NVIDIA
 GPU collection dominated by small-batch forward scheduling. CPU uses normal inference. It does
 not require `torch.compile`: graphs accelerate collection; the existing compile setting still controls PPO.
@@ -860,7 +789,7 @@ Use the existing stage-timing switch and JSON reports:
 | `collection_phase_seconds` | Full-iteration setup, Worker startup, wait, reaping and merge seconds from a monotonic clock, separate from the bounded inference window |
 
 Reports are generated after collection and before PPO, so cumulative releases cover previous updates.
-The current release is printed before PPO and included in the next report. No scalar charts are added.
+The current release is printed before PPO and included in the next report.
 
 Collection timers and Worker deadlines use a monotonic clock so wall-clock corrections cannot distort
 them. `worker_timeout` bounds waiting after all Workers start; startup, reaping and merging are separate,
@@ -888,7 +817,9 @@ with torch.amp.autocast('cuda', dtype=self.amp_dtype):
 
 CPU mode stays in FP32 and does not enable CUDA autocast, GradScaler, or pinned memory.
 
-#### Direct CUDA semantic aggregation (2026-10-10)
+<a id="direct-cuda-semantic-aggregation-2026-10-10"></a>
+
+#### Direct CUDA semantic aggregation
 
 `GalateaNet.process_semantics()` still sums categories, setcodes, card references, races and
 attributes separately for each effect slot. CUDA uses `embedding_bag(mode='sum')` with the
@@ -903,9 +834,7 @@ AMP retains the original FP32 embedding reduction. For shape512/75/8/4/512, meas
 peak increment drops from2.9297 to0.6123 GiB, removing one2.34375 GiB reference expansion.
 This is not the whole-network peak reduction. Mathematical objectives and gradient paths are
 unchanged; floating-point reduction order can differ across operators/devices, so bitwise
-reproduction of every training trajectory is not promised. Model Protocol4, Checkpoint3,
-schema revision14, parameter names/shapes, semantic identity and PPO/GAE/auxiliary/planning
-objectives remain unchanged. Compatible V4 checkpoints can resume without rebuilding assets.
+reproduction of every training trajectory is not promised. Direct summation uses the same embedding weights and semantic assets.
 
 Local RTX5070Ti16GiB/Torch2.9.1+cu130 tests use512/8/6, BF16, no compilation and synthetic
 observations/labels containing actual semantic cards. They exercise the existing complete
@@ -920,18 +849,7 @@ Direct aggregation retains grouping/index metadata for backward. Whole-network a
 peaks are about0.9% higher in this test, not materially lower; the benefit is avoiding large
 temporary semantic allocations and reducing reserved-cache pressure. Allocated memory after
 gradient release stays near0.67GiB without accumulation. Reserved memory is not live tensors
-or proof of a leak. These results cannot guarantee that cloud32GiB/mini-batch512 fits the entire
-PPO update. This patch does not automatically change batch sizes or add gradient accumulation
-or semantic activation checkpointing.
-
-Regression covers repeated references, nonzero padding, original reference clamping, empty
-slots, AMP, finite gradients, actual CUDA PPO, ONNX/Core and input/parameter/protocol identity.
-A512/8/6 BF16 fixture matches all outputs and307 gradient-bearing parameters exactly; this is
-not a long-run learning-strength guarantee. `tests/benchmark_semantic_aggregation.py` reproduces
-the complete PPO probe under the existing ignored-tests convention. Compilation checks cover
-Dynamo eager full-graph capture only, not Linux Inductor. The user reports temporary short-run
-stability on the same32GiB cloud configuration; multi-scene peaks,50-iteration trends and
-production long-run/playing-strength acceptance remain required.
+or proof of a leak. Measure a complete PPO update on the target device when choosing a mini-batch size.
 
 ### 2. Static Memory Pool
 
@@ -999,7 +917,9 @@ socket.setsockopt(zmq.ROUTER_HANDOVER, 1)  # Auto load balancing
 - **Device-Aware Staging**: CUDA uses pinned memory and `non_blocking=True`; CPU uses ordinary memory and synchronous copies
 - **Timeout Isolation**: Requests include the iteration and a local sequence; a timeout or mismatched response rebuilds the worker socket without reading stale results
 
-### 6. ONNX Inference Acceleration (new in v3.2.0)
+<a id="6-onnx-inference-acceleration-new-in-v320"></a>
+
+### 6. ONNX inference acceleration
 
 With `--use_onnx`, ONNX is exported synchronously at each 10-iteration checkpoint. Workers use
 ONNX Runtime only for historical opponents; the current policy and self opponents continue through
@@ -1029,9 +949,11 @@ class ONNXWrapper(torch.nn.Module):
 
 ---
 
-#### Historical-opponent state reuse (3.17.2)
+<a id="historical-opponent-state-reuse-3172"></a>
 
-Material and multi-selection prompts use Pass1 for individual-card priorities and Pass2 to score macro-action candidates. Both formerly ran the complete CPU ONNX graph. Loading now analyzes the existing graph, exposes the state tensors needed by the action head in memory, and derives an action subgraph. Pass1 computes the state; Pass2 reuses computation independent of `act_*` and recomputes all action-dependent nodes. Policy, value, planning, deck FiLM and semantic formulas and weights are unchanged.
+#### Historical-opponent state reuse
+
+Material and multi-selection prompts use Pass1 for individual-card priorities and Pass2 to score macro-action candidates. Loading a historical opponent analyzes the existing graph, exposes the state tensors needed by the action head in memory, and derives an action subgraph. Pass1 computes the state; Pass2 reuses computation independent of `act_*` and recomputes all action-dependent nodes. Policy, value, planning, deck FiLM and semantic formulas and weights are unchanged.
 
 Reuse requires exact dtype, shape and content equality for every non-action input, including the current prompt, chain, events, deck and visible state. Any change requires a full forward. Independent input copies protect against encoder array reuse. Only the current Pass1/Pass2 pair is cached; consumption or a new episode clears it. The cache is capped at 64 MiB. Ordinary single-pass decisions still run the full graph without an extra state pass.
 
@@ -1047,13 +969,11 @@ Local Windows/9950X, ORT 1.29.0, 512/8/6 weights and real Core inputs: single-th
 
 Maximum logit absolute error against the original graph was about `1.17e-6`, with identical values, within the existing `1e-4` tolerance. Graph boundaries may change floating-point fusion order, so bitwise-identical stochastic trajectories are not promised. `tests/benchmark_historical_onnx.py` repeats the probe with retained weights and real paired inputs, writing diagnostics only to its specified output directory.
 
-#### WindBot message wakeup and startup assets (3.17.3)
+<a id="windbot-message-wakeup-and-startup-assets-3173"></a>
 
-The original release loop slept for 30 ms after every `Tick`. `BinaryClient` now checks and waits under the same
-packet-queue lock, waking on connection, a complete packet or disconnection. Partial frames retain the existing
-assembler; all decision callbacks still execute serially in the update loop. Idle waits have a one-second upper
-bound and return earlier on notification, without busy polling or extra threads. Executor ordering, deck decisions
-and protocol fields are unchanged.
+#### WindBot message wakeup and startup assets
+
+`BinaryClient` checks and waits under the same packet-queue lock. Connection, a complete packet, or disconnection wakes the loop. The assembler handles partial frames. All decision callbacks execute serially. An idle wait lasts at most one second.
 
 The Python bridge sends all visible query updates and the prompt as the same ordered, separately framed messages
 in one `sendall`. Queries, masking and response checks remain intact. On first use, each training worker prepares
@@ -1062,22 +982,13 @@ reuse those files but still create fresh processes, writable subdirectories, con
 Worker exit releases resources; the parent removes leftovers derived from its own process-registry path. Each new
 collection iteration prepares fresh resources.
 
-Model inputs (116), weights, PPO/GAE, rewards, temperature and quota logic are unchanged. Controlled games and
-imitation workflows also get message wakeup and batched writes; cross-game asset reuse currently applies to main
-training. Per-game process/database initialization and actual strategy calculations remain; no persistent Bot
-service is introduced. Startup audit lines separately show preparation/process/handshake time, excluded from
-interaction totals but included in existing worker-seconds and collection duration.
+Controlled games and imitation workflows also use message wakeup and batched writes. Cross-game asset reuse applies to main training. Each game still initializes a Bot process and its database. Startup audit lines separate preparation, process and handshake time. These stages count toward worker-seconds and collection time, outside the interaction total.
 
 A local Windows/9950X probe used Type19 with one legal position, four processes and 400 identical expected responses
 per version: round-trip median 31.06→0.051 ms, P95 31.67→0.154 ms; startup/handshake median 0.358→0.211 seconds,
-plus about 0.067 seconds of initial preparation for the new version. This isolates polling latency, not full-game
-or whole-training speed. No GPU allocation is added. Target Linux/Mono concurrency and long-run validation remain
-pending; no WSL testing was used.
+plus about 0.067 seconds of initial preparation with message wakeup. This measures polling latency for a single legal position.
 
-Update the bundled `runtime/WindBot.exe` together with the code; no user compilation or model re-export is needed.
-[Source provenance](../integrations/windbot/UPSTREAM.json) lists the pinned upstream and before/after hashes of both
-C# patches. The [runtime manifest](../integrations/windbot/runtime/manifest.json) records the executable hash and
-Windows Release AnyCPU build. Explicit older executables remain usable, with their original polling overhead.
+The bundled `runtime/WindBot.exe` includes the message-driven loop. `UPSTREAM.json` identifies the upstream revision and C# changes. `runtime/manifest.json` identifies the executable digest and build environment. See [WindBot source and license](../integrations/windbot/README.md#上游来源与许可证).
 
 ## Next Steps
 

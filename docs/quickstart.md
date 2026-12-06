@@ -2,7 +2,7 @@
 
 > 本文档将带你从零开始完成 Galatea-Core 的首次训练配置。已有环境和资产时约需 **5–10 分钟**；首次下载或全量语义生成可能明显更久。
 
-> 文档适用于 **Galatea-Core v3.16.7**，Model Protocol V4 / Checkpoint Format 3。
+> 本指南使用模型协议 V4 和检查点格式 3。
 
 > 代码语义构建/同步与质量检查见 [语义资产指南](code_semantics.md)。源码、向量、索引和生成清单须成组使用；编号与编码器兼容时旧PTH可使用新语义。旧ONNX的可用边界及重导出见[ONNX引擎更新](code_semantics.md#onnx引擎更新)。
 
@@ -61,7 +61,7 @@ bash setup.sh --skip-windbot --install-only  # 不用 WindBot 时跳过其系统
 bash setup.sh --python /path/to/python --install-only
 ```
 
-`--python`或`GALATEA_PYTHON`可指定解释器，默认优先选择当前 PATH 中的 `python`，不会绕过已激活的环境改用系统 Python。若没有 Torch，默认沿 `requirements.txt` 和现有 pip 源安装；需要特定构建时优先手动安装，也可用 `GALATEA_TORCH_INDEX_URL=<目标wheel源> bash setup.sh --install-only`，该源只用于首次安装 Torch。脚本不再硬编码 cu121；已有 Torch 损坏或依赖与其版本冲突时停止，不自动覆盖。系统 Python 若受发行版保护，请先激活可写环境；脚本不会使用 `--break-system-packages`。缺少卡库／脚本时，安装模式沿用 `main.py update --data` 补齐，只读模式仅报告缺失。
+`--python`或`GALATEA_PYTHON`可指定解释器，默认优先选择当前 PATH 中的 `python`，不会绕过已激活的环境改用系统 Python。若没有 Torch，默认沿 `requirements.txt` 和现有 pip 源安装；需要特定构建时优先手动安装，也可用 `GALATEA_TORCH_INDEX_URL=<目标wheel源> bash setup.sh --install-only`，该源只用于首次安装 Torch。已有 Torch 损坏或依赖与其版本冲突时停止，不自动覆盖。系统 Python 若受发行版保护，请先激活可写环境；脚本不会使用 `--break-system-packages`。缺少卡库／脚本时，安装模式沿用 `main.py update --data` 补齐，只读模式仅报告缺失。
 
 
 ## 同步资源与卡库
@@ -105,12 +105,11 @@ python main.py update --core --github-mirror https://your-proxy.example/
 
 等待解析完成（首次可能需要几分钟），结构化知识、Hash 接续索引和代码语义向量会作为一组保存在项目根目录。
 
-3.9.0 起，启动训练/竞技场时还会把这组资产编译为精确卡片 token × Lua 效果槽静态表，并把逻辑前缀哈希写入模型身份。向词表与语义资产只追加新卡可以继续加载旧模型；修改旧卡语义后必须使用新模型谱系，不能用文件名绕过校验。3.9.1 起逐步观测不再携带展开语义矩阵，网络会从卡片/效果槽 ID 自动查表，用户不需要增加 CLI 或 WebUI 参数。
-3.9.2 起同步或本地语义更新完成后会预生成 `semantic_lookup_v1.npz/.json`；训练和竞技场直接加载，源资产发生受控更新时自动失效并重建。无需新增启动参数，也不要手工编辑这两个派生文件。
+同步或本地更新会生成 `semantic_lookup_v1.npz` 和 `semantic_lookup_v1.json`。训练和竞技场按卡片编号和 Lua 效果槽查询这份静态表。卡片编号、向量编码器及已有权重兼容时，可继续使用原 PTH；精确重放和已有 ONNX 仍核对语义内容。语义发生变化后，可在 **资源同步中枢 → ONNX 引擎更新** 检查并重导出。
 
 训练或竞技场需勾选 **V3 观测审计 (`--protocol-audit`)** 才会生成报告，RuleBot 自检默认开启。可在 **语义知识库引擎 → V3 观测审计** 查看，原始 JSON 位于 `system_logs/protocol_v3_audit/`。首次正式训练前建议点击 **校验完整语义资产**。
 
-审计页的名称和目录仍保留“V3”，不表示当前模型协议退回 V3。`known_observation_gap` 用于记录已知缺口；3.13.3 已补齐 37/38、120、160/165 和 162，不能把这些正常消息本身当成当前错误。Type35 批量区域交换和 Type161 Tag 模式仍有支持边界；若报告出现缺口请保留样本，不要用私有 Core 绕过。
+`known_observation_gap` 记录无法完整重建的观测，例如某些 Type 35 批量区域交换和 Type 161 Tag 消息。报告会保留消息种类，便于核对受影响的对局。
 
 ---
 
@@ -253,7 +252,7 @@ Galatea-Core 的训练参数分为三个层级，理解这个分类有助于你�
 
 配置完毕后，点击 **🔥 在后台启动训练**。
 
-3.16.7起，WebUI默认勾选“CUDA 图加速中央推理”，可取消；CLI仍需显式追加
+WebUI 默认勾选“CUDA 图加速中央推理”，CLI 需显式追加
 `--inference-cuda-graph`。适合NVIDIA显卡采集，首次批量需要预热并占用额外显存，无需开启模型编译。
 程序自动管理缓存，PPO前释放图显存、下轮重建；CPU或捕获失败时使用常规前向。
 见[CUDA图说明](architecture.md#cuda图加速中央推理)。
@@ -295,20 +294,11 @@ Galatea-Core 的训练参数分为三个层级，理解这个分类有助于你�
 低比例来源至少尝试一局，不为凑齐精确步数裁切对局。历史池为空时其份额回到自对局。
 RuleBot比例为0时仍补一局有效对局，完整样本额外保留；只有100% WindBot时不补。
 
-Worker在本轮内复用环境与至多一个历史模型运行时，轨迹池容量固定，整局提交后按块保存；
-失败只丢弃尚未提交或未成功保存的数据。所有Worker收尾后才执行PPO，下一轮重新启动Worker，
-不混入上轮策略的采样。12个Worker时合并池容量沿用原余量；少量Worker的小采集目标会为完整对局预留至少3000步余量。
-每局领取任务增加小型CPU管道通信，不额外运行网络或同步GPU；慢来源的前向计算本身并不会因此加速。
+每个 Worker 在本轮内复用环境与至多一个历史模型运行时。轨迹按完整对局提交并分块保存，所有 Worker 收尾后才执行 PPO。每局领取任务有少量 CPU 管道通信开销。
 
-3.17.2起，启用现有“同时导出ONNX”后，兼容的历史ONNX自动复用材料、多选等操作两次评分间的局面计算。
-无需新开关、重导出或维护文件；状态变化会完整重算。单局日志的“历史ONNX”一行显示实际复用次数，
-原历史CPU前向与Pass1耗时仍可比较。此功能以额外CPU内存和加载开销减少重复计算，不占显存；
-当前模型/self和WindBot不使用该缓存，详见[实现与适用范围](architecture.md#历史对手的局面计算复用3172)。
+启用“同时导出 ONNX”后，兼容的历史对手可以复用同一局面的两次评分。单局日志的“历史 ONNX”列出复用次数。该缓存使用 CPU 内存，状态变化即重新计算。[历史对手的局面计算复用](architecture.md#历史对手的局面计算复用)
 
-3.17.3的WindBot优化自动启用，更新代码时一并更新随库的`integrations/windbot/runtime/WindBot.exe`即可，
-Windows和Linux仍使用同一托管程序，无需编译或增加配置。原单局日志的“WindBot启动”单列启动/握手秒数，
-原“WindBot刷新与响应”记录交互部分。Worker内复用只读启动资源，各局进程与决策状态独立；
-模型输入和权重不变，无需重导出ONNX。详见[WindBot运行说明](../integrations/windbot/README.md#3173消息唤醒与启动资源复用)。
+WindBot Worker 在多局间复用只读运行资源，每局启动独立的机器人进程。“WindBot 启动”显示启动和握手耗时，“WindBot 刷新与响应”显示局内交互耗时。[WindBot 运行说明](../integrations/windbot/README.md#消息唤醒与启动资源复用)
 
 运行时不能初始化未启用的WindBot，也不能改变网络、Worker总数、采集目标或PPO参数。
 新进程仍按启动配置运行，不会自动套用上一进程的待处理请求。CLI可用
@@ -332,34 +322,19 @@ Windows和Linux仍使用同一托管程序，无需编译或增加配置。原�
 
 点击侧边栏进入 **📉 训练流形图**，点击 **🚀 启动 TensorBoard** 查看训练曲线：
 
-| 关键指标 | 理想趋势 |
-|----------|----------|
-| `Train/Total_Loss` | 不要求单调下降，主要排查非有限值和持续突变 |
-| `Train/Entropy` | 缓慢下降 |
-| `Train/Approx_KL` | 保持较小，不应持续尖峰 |
-| `Train/Clip_Fraction` | 保持中低水平，不应长期接近 0 或 1 |
-| `Train/Explained_Variance` | 逐渐由 0 向 1 提升 |
-| `Train/Gradient_Norm` | 有限且无持续尖峰 |
-| `Rollout/Average_Reward` | 比较同对手分组的平滑趋势 |
-| `League_Overall/WinRate_Total` | 结合 Rule/Self/Hist 分项解读 |
-| `Performance/Rollout_Steps_Per_Second` | 稳定或提升 |
-| `Auxiliary_Train/Total_Loss` | 只比较同版本平滑趋势；不要求与 PPO Loss 同尺度 |
-| `Auxiliary_Train/Backbone_Scale` | 前 100 次更新为 0，随后 900 次线性升至 0.2 |
-| `Auxiliary_Train/Boundary_Accuracy` | 在覆盖率稳定时逐渐上升；需结合 `Auxiliary_Targets/coverage_next` 解读 |
-| `Auxiliary_Train/Terminal_Accuracy` | 只统计真实 Core 终局标签，不把超时/截断当答案 |
-| `Planning/Total_Loss` | 只比较同版本平滑趋势；需结合各分项和标签覆盖率判断 |
-| `Planning/Latent_Active_Dimension_Fraction` | 不应长期逼近 0；过低可能表示规划表示坍塌 |
-| `Planning/Pair_Cosine` | 同回合同阶段相邻目标应逐步稳定，但不要求趋近 1 |
-| `Planning/Policy_Gate_RMS` / `Value_Gate_RMS` | 从 0 逐步开启；持续为 0 表示规划尚未影响决策，快速饱和则需复核 |
-| `Planning/Gradient_Norm` | 应保持有限且无持续尖峰；与 `Train/Gradient_Norm` 分开解读 |
+首次查看时可以先回答三个问题：
 
-`Planning_Histograms/Plan_Latent`、`Policy_Gate` 和 `Value_Gate` 每 200 次更新记录一次分布，
-用于观察表示坍塌、门是否只集中在少数通道或是否过早饱和。这些曲线和直方图是训练诊断，
-不是可直接命名的“进攻/防守/某套 combo”解释，也不会在全息回放中自动生成自然语言计划。
+| 问题 | 看哪些曲线 | 怎样判断 |
+|---|---|---|
+| 采到了数据，PPO 也用上了吗？ | `Performance/Rollout_Steps_Per_Second`、`PPO_Update/Effective_Epochs` | 对手配比和机器相近时，采集速度持平或上升表示吞吐保持。有效 epoch 持续为零时，查看本轮 KL、非有限批次和实际优化器更新数 |
+| 策略表现有改善吗？ | `WindBot_Mirror/WinRate`、`WindBot_Pool/WinRate` 与各自的 `Games` | 在同一模式、执行器和先后手下按完成局数汇总。多轮提升且固定发牌评测也改善，才有较强的棋力证据。自对局胜率在一半附近很常见 |
+| 对手风格预测有用吗？ | `Opponent_Style_Current/Heldout_Nonmirror_MSE_Gain`、`Heldout_Nonmirror_Games`、`Policy_FiLM_Strength` | 留出增益连续为正说明比参考均值更准；负值趋近零只代表差距缩小。强度为零时，对手风格分支没有改变出招。记录以采集轮为横轴，每十轮检查一次留出表现 |
 
-### PPO 更新控制（3.13.0）
+<a id="ppo-更新控制3130"></a>
 
-3.13.0 在训练高级参数区提供 GAE lambda（默认 0.98）、PPO epoch 上限（默认 4）和
+### PPO 更新控制
+
+训练高级参数区提供 GAE lambda（默认 0.98）、PPO epoch 上限（默认 4）和
 目标 KL（默认 0.02，0 关闭有限阈值）。CLI 等价：
 
 ```bash
@@ -380,8 +355,8 @@ KL 提前停止只结束**本轮剩余更新**，不结束训练，也不撤销�
 
 竞技场勾选“记录 AI 预测曲线”并设置非零读心频率后，可在全息回放打开同名开关查看双方状态预测；
 无需人工校准才能查看，但曲线只是 AI 的理解，不代表真实胜率。剩余长度是双方决策转移事件数，
-不是回合数。新录像在每个已记录事件/决策快照评估模型侧，虚线跟随零基时间轴；P0/P1分开展示，
-悬停说明消息镜像/决策查询来源。旧录像不自动补算，缺口可查看覆盖说明。额外状态推理仅发生在录像局，
+不是回合数。开启状态预测的录像在每个已记录事件/决策快照评估模型侧，虚线跟随零基时间轴；P0/P1分开展示，
+悬停说明消息镜像/决策查询来源。只有决策点预测的录像按已有记录展示，缺口可查看覆盖说明。额外状态推理仅发生在录像局，
 可能增加对局耗时和文件体积，不改变训练。该诊断需要完整 PTH；标准 ONNX 仍只输出 logits/value。
 详见 [轨迹与曲线](core_trajectories.md#预测曲线与播放位置)。
 

@@ -2,7 +2,7 @@
 
 > Configure your first training run in **5–10 minutes** when the environment and assets are ready. Initial downloads or full semantic generation may take substantially longer.
 
-> This document applies to **Galatea-Core v3.16.7**, Model Protocol V4 / Checkpoint Format 3.
+> This guide uses Model Protocol V4 and checkpoint format 3.
 
 > See the [semantic-asset guide](code_semantics_en.md) for builds/sync and quality checks. Source/vector/index/provenance files form one bundle; compatible IDs and encoders allow old PTH weights to use updated semantics. For existing ONNX engines, see [ONNX engine updates](code_semantics_en.md#onnx-engine-updates).
 
@@ -91,7 +91,7 @@ python main.py parse --sync --local-update --github-mirror ghproxy
 python main.py update --core --github-mirror https://your-proxy.example/
 ```
 
-Third-party routes are transports, not publication sources. Switch routes or use `direct` on failure. Local continuation rules, model inputs and asset identities are unchanged. **📖 Open Project README** in the sidebar opens the local README and its relative documentation links inside WebUI.
+Third-party routes are transports, not publication sources. Switch routes or use `direct` on failure. **📖 Open Project README** in the sidebar opens the local README and its relative documentation links inside WebUI.
 
 ---
 
@@ -102,7 +102,7 @@ Go to **🧠 Semantic Knowledge Engine**:
 1. Select **🌐 Sync Remote Semantic Assets Only** when only repository assets are needed; this downloads without scanning local Lua
 2. Select **🧬 Extract/Continue Local Semantics** to process the current `script/`; structured semantics and code vectors continue incrementally
 3. Combine **Clear Local KB** with local update only for an intentional from-scratch build; sync and local update may be selected together to sync first and then continue
-4. The remote base now defaults to the Galatea repository URL while legacy raw `knowledge_base.json` links remain accepted
+4. The remote base defaults to the Galatea repository URL while legacy raw `knowledge_base.json` links remain accepted
 
 ![Semantic KB](图片/语义知识库.png)
 
@@ -110,12 +110,11 @@ Go to **🧠 Semantic Knowledge Engine**:
 
 Wait for parsing to complete (first time may take several minutes). Structured knowledge, the Hash continuation index, and code-semantic vectors are stored together in the project root.
 
-Starting in 3.9.0, training/Arena startup also compiles this bundle into an exact card-token × Lua-effect-slot table and embeds its logical prefix hash in model identity. Pure card/vocabulary appends remain compatible with older prefixes; changing existing-card semantics requires a new model lineage and cannot be bypassed by renaming files. Starting in 3.9.1, per-step observations no longer carry expanded semantic matrices; the network looks them up from card/effect-slot IDs without any new CLI or WebUI option.
-Starting in 3.9.2, remote/local semantic updates pre-generate `semantic_lookup_v1.npz/.json`; training and Arena load them directly, while controlled source updates invalidate and rebuild them automatically. No new startup option is required, and these derived files should not be edited manually.
+Sync and local updates generate `semantic_lookup_v1.npz` and `semantic_lookup_v1.json`. Training and Arena look up this static table by card ID and Lua effect slot. A PTH can continue with updated semantics when card IDs, vector encoding and learned weights remain compatible. Exact replay and ONNX still check semantic content. After a semantic update, use **Resource Sync Hub → ONNX Engine Updates** to check or re-export an engine.
 
 Training and Arena create reports only when **V3 Observation Audit (`--protocol-audit`)** is enabled; RuleBot self-check keeps it enabled by default. Inspect reports under **Semantic Knowledge Engine → V3 Observation Audit** or as raw JSON under `system_logs/protocol_v3_audit/`. Before the first real training run, use **Validate Semantic Bundle**.
 
-The audit page/directory retain their historical “V3” names; the current model protocol remains V4. `known_observation_gap` records known gaps. Types37/38,120,160/165 and162 were completed in3.13.3, so their normal occurrence alone is not a current error. Type35 bulk exchange and Type161 Tag still have support limits; retain gap reports rather than patching a private Core.
+`known_observation_gap` records observations the Core cannot fully reconstruct, including some Type 35 bulk zone exchanges and Type 161 Tag messages. The report identifies the message type for the affected game.
 
 ---
 
@@ -259,7 +258,7 @@ Galatea-Core's training parameters are divided into three tiers:
 
 Click **🔥 Start Training Process**.
 
-From 3.16.7, the WebUI checks **Accelerate Central Inference with CUDA Graphs** by default; uncheck
+The WebUI checks **Accelerate Central Inference with CUDA Graphs** by default. Uncheck
 to disable it. CLI still requires explicit `--inference-cuda-graph`. NVIDIA collection warms up each
 batch size with extra GPU memory and no Torch Compile requirement. CPU or capture failure uses normal
 inference. Graph memory is released before PPO and rebuilt next collection automatically.
@@ -305,25 +304,11 @@ shortfalls and initial/participating/current workers. A worker may participate i
 Low-share sources get at least one game; games are not sliced to hit exact quotas. Empty history falls back to
 self-play. At zero RuleBot share, one valid RuleBot game is still added with all its samples, except at 100% WindBot.
 
-Workers reuse their environment and at most one historical-model runtime per iteration. Rollout buffers have
-fixed capacity and complete episodes are saved in chunks; failed work cannot erase previously saved chunks.
-PPO starts only after all workers are reaped, and the next iteration uses new workers rather than old-policy rows.
-With 12 workers the original merge-pool allowance is retained; small collections with few workers reserve at least 3,000 extra rows for complete games.
-Each game adds a small CPU task message, with no extra network forward or GPU synchronization. This changes
-allocation and waiting time, not the intrinsic cost of historical or WindBot inference.
+Each worker reuses its environment and at most one historical-model runtime during the iteration. Complete episodes are committed in chunks. PPO begins after all workers finish. Claiming each game has a small CPU messaging cost.
 
-From 3.17.2, the existing ONNX export option also enables automatic state reuse between the two scoring passes
-of material/multi-selection prompts for compatible historical ONNX opponents. No extra switch, re-export or file
-maintenance is needed; changed states use a full forward. The historical ONNX audit line reports reuse counts;
-existing history CPU and Pass1 timings remain comparable. Extra CPU memory and load time reduce repeated computation,
-with no VRAM allocation. Current-policy/self-play and WindBot do not use this cache.
-See [implementation and scope](architecture_en.md#historical-opponent-state-reuse-3172).
+With ONNX export enabled, compatible historical opponents can reuse a state computation between two scoring passes. The historical ONNX entry in the episode log reports reuse counts. The cache uses CPU memory. A changed state triggers a fresh calculation. [Historical opponent state reuse](architecture_en.md#historical-opponent-state-reuse)
 
-WindBot optimizations in 3.17.3 are automatic: update the bundled `integrations/windbot/runtime/WindBot.exe` along
-with the code. Windows and Linux still use the same managed program, without compilation or new settings.
-Episode logs now show startup/handshake seconds separately from refresh/response time. Workers reuse read-only
-startup assets; every game retains its own process and decision state. Model inputs and weights are unchanged,
-so no ONNX re-export is required. See [implementation and scope](architecture_en.md#windbot-message-wakeup-and-startup-assets-3173).
+WindBot workers share read-only assets between games and launch a separate bot process per game. The episode audit lists startup and handshake time separately from in-game refresh and response time. [WindBot runtime](../integrations/windbot/README.md#english-summary)
 
 A running job cannot initialize disabled WindBot support or change its network, worker count, rollout target or PPO settings.
 New processes use startup settings and do not inherit pending requests. CLI: `--collection-allocation sample_quota`;
@@ -348,35 +333,19 @@ See the [TensorBoard Metric Reference](tensorboard_metrics_en.md) for every fixe
 
 Go to **📉 Training Manifold**, click **🚀 Start TensorBoard** to view:
 
-| Key Metric | Ideal Trend |
-|------------|-------------|
-| `Train/Total_Loss` | Need not decrease monotonically; watch for non-finite values and persistent discontinuities |
-| `Train/Entropy` | Slowly decreasing |
-| `Train/Approx_KL` | Small, with no persistent spikes |
-| `Train/Clip_Fraction` | Moderate, not persistently near 0 or 1 |
-| `Train/Explained_Variance` | Rising from 0 toward 1 |
-| `Train/Gradient_Norm` | Finite, with no persistent spikes |
-| `Rollout/Average_Reward` | Compare smoothed trends within the same opponent category |
-| `League_Overall/WinRate_Total` | Interpret together with Rule/Self/Hist splits |
-| `Performance/Rollout_Steps_Per_Second` | Stable or increasing |
-| `Auxiliary_Train/Total_Loss` | Compare smoothed trends only within the same version; it is not on the PPO-loss scale |
-| `Auxiliary_Train/Backbone_Scale` | Zero for 100 updates, then linearly rises to 0.2 over 900 updates |
-| `Auxiliary_Train/Boundary_Accuracy` | Should rise after coverage stabilizes; interpret with `Auxiliary_Targets/coverage_next` |
-| `Auxiliary_Train/Terminal_Accuracy` | Counts genuine Core-terminal labels only, never timeout/truncation as truth |
-| `Planning/Total_Loss` | Compare smoothed trends only within one version and interpret with components plus target coverage |
-| `Planning/Latent_Active_Dimension_Fraction` | Should not remain near zero; a low value may indicate latent collapse |
-| `Planning/Pair_Cosine` | Adjacent same-turn/same-phase goals should become steadier, but need not approach 1 |
-| `Planning/Policy_Gate_RMS` / `Value_Gate_RMS` | Should open gradually from zero; persistent zero means no decision effect, while rapid saturation needs review |
-| `Planning/Gradient_Norm` | Should stay finite without persistent spikes; interpret separately from `Train/Gradient_Norm` |
+For a first run, start with three questions.
 
-`Planning_Histograms/Plan_Latent`, `Policy_Gate`, and `Value_Gate` record distributions every 200
-updates to reveal collapse, concentration in a few channels, or premature gate saturation. These are
-training diagnostics, not directly nameable “attack/defense/combo” explanations, and they do not
-automatically create natural-language plans in Holographic Replay.
+| Question | Curves | How to read them |
+|---|---|---|
+| Does PPO use the collected decisions? | `Performance/Rollout_Steps_Per_Second`, `PPO_Update/Effective_Epochs` | Stable or rising throughput under a comparable opponent mix and hardware means collection is keeping pace. Repeated zero effective epochs warrant checking KL, nonfinite batches and optimizer updates |
+| Is play improving? | `WindBot_Mirror/WinRate`, `WindBot_Pool/WinRate` and their `Games` counts | Pool wins by completed games within the same mode, executor and seat. Gains across windows corroborated by fixed-deal evaluation give stronger evidence. Self-play may stay near 50% as both seats improve |
+| Does opponent style help prediction? | `Opponent_Style_Current/Heldout_Nonmirror_MSE_Gain`, `Heldout_Nonmirror_Games`, `Policy_FiLM_Strength` | Repeated positive holdout gains indicate an advantage over the reference mean. A negative gain moving toward zero means the deficit is shrinking. At zero strength this branch contributes nothing to the action. Holdout assessments occur every ten rollout iterations |
 
-### PPO Update Controls (3.13.0)
+<a id="ppo-update-controls-3130"></a>
 
-Since 3.13.0, advanced training settings expose GAE lambda (default 0.98), PPO epoch limit (4),
+### PPO Update Controls
+
+Advanced training settings expose GAE lambda (default 0.98), PPO epoch limit (4),
 and target KL (0.02; 0 disables the finite threshold). CLI equivalent:
 
 ```bash

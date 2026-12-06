@@ -199,7 +199,7 @@ python main.py parse --local-update --script_dir ./script
 | Disk | 10GB | SSD |
 | Linux | GLIBC ≥ 2.35 (Ubuntu 22.04+) | — |
 
-These are entry-level environment requirements, not a guarantee for full V4 at `512/8/6 + mini_batch=512`. VRAM depends mainly on network size and PPO mini-batches: begin with a smoke configuration, then increase batches while measuring PPO peaks. The 3.14.0 CUDA semantic optimization removes a large temporary expansion; it does not proportionally shrink whole-network memory or automatically reduce batches. See [measurements and limits](docs/architecture_en.md#direct-cuda-semantic-aggregation-2026-10-10).
+VRAM use depends mainly on network size and the PPO mini-batch. For a `512/8/6` network, start with a smaller mini-batch, run collection and a PPO update, then size the batch against the observed PPO peak. See the [memory measurements](docs/architecture_en.md#direct-cuda-semantic-aggregation) for the conditions behind the figures.
 
 ---
 

@@ -1344,6 +1344,16 @@ class PPOTrainer:
             torch.cuda.empty_cache()
         return torch.cat(batches)
 
+    def _log_opponent_style_metrics(self, metrics):
+        """常用指标写入标量面板，完整记录按轮保存在同一事件文件的文本面板"""
+        for key in ('All_MSE', 'Heldout_Nonmirror_MSE_Gain', 'Heldout_Nonmirror_Games',
+                    'Distinct_Deck_Dispersion', 'Policy_FiLM_Strength', 'Update_Steps'):
+            if key in metrics:
+                self.writer.add_scalar(f'Opponent_Style_Current/{key}', metrics[key], self.iteration)
+        details = {key: value if math.isfinite(value) else str(value) for key, value in metrics.items()}
+        payload = json.dumps(details, sort_keys=True, indent=2, allow_nan=False)
+        self.writer.add_text('Opponent_Style_Details/Round', f'```json\n{payload}\n```', self.iteration)
+
     def _fit_opponent_style_round(self, total_steps):
         """在 PPO 临时张量释放后固定当期参数，同时重算目标、基线和稀疏可见状态"""
         catalog = self.opponent_deck_catalog
@@ -1406,8 +1416,7 @@ class PPOTrainer:
             metrics['Policy_FiLM_Strength'] = film.strength.item()
         metrics['Update_Steps'] = learner.update_steps if learner is not None else 0
         elapsed = time.perf_counter() - started
-        for key, value in metrics.items():
-            self.writer.add_scalar(f'Opponent_Style_Current/{key}', value, self.iteration)
+        self._log_opponent_style_metrics(metrics)
         self.writer.add_scalar('Performance/Opponent_Style_Current_Target_Seconds', target_time, self.iteration)
         self.writer.add_scalar('Performance/Opponent_Style_Current_Fit_Seconds', elapsed - target_time, self.iteration)
 
@@ -2376,7 +2385,10 @@ class PPOTrainer:
                 if self.train_step > previous_step:
                     self._fit_opponent_style_round(total_steps)
                 else:
-                    self.writer.add_scalar('Opponent_Style_Current/Skipped_No_PPO_Update', 1, self.iteration)
+                    self._log_opponent_style_metrics({
+                        'Skipped_No_PPO_Update': 1,
+                        'Update_Steps': getattr(self.opponent_style_learner, 'update_steps', 0),
+                    })
 
     def _update_policy_training(self, total_steps):
         """

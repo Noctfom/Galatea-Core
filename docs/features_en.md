@@ -2,7 +2,7 @@
 
 > Complete guide to all Galatea-Core modules, including WebUI and CLI tools.
 
-> This guide covers **Galatea-Core v3.18.1**, Model Protocol V4, checkpoint format 3 and observation revision 17. Compatible PTH checkpoints from known revisions 14–16 can resume training. See [public observations](public_observations_en.md).
+> The model uses Protocol V4 and checkpoint format 3. For observation revisions and compatible PTH checkpoints, see [public observations](public_observations_en.md).
 
 ---
 
@@ -71,15 +71,15 @@ See the [TensorBoard Metric Reference](tensorboard_metrics_en.md) for complete a
 
 #### Key Metrics
 
-| Metric | Meaning | Ideal Trend |
+| Metric | Meaning | How to read changes |
 |--------|---------|-------------|
 | `Train/Total_Loss` | Combined policy, value, entropy and weighted auxiliary/planning objectives | Need not decrease monotonically; watch for non-finite values and persistent discontinuities |
 | `Train/Policy_Loss` | Clipped policy objective | May oscillate around zero and is not a standalone playing-strength metric |
 | `Train/Value_Loss` | Smooth L1 between values and GAE lambda-returns | Read alongside target distributions and explained variance; need not narrow monotonically |
-| `Train/Entropy` | Policy exploration uncertainty | May decrease slowly, but should not collapse toward zero too early |
+| `Train/Entropy` | Entropy of the distribution over legal actions | With similar legal menus, a decline means the policy favors fewer actions. If fixed-match results also worsen, inspect early loss of exploration |
 | `Train/Approx_KL` | Approximate old/new policy divergence | Small and stable; avoid persistent spikes |
 | `Train/Clip_Fraction` | Fraction of probability ratios outside the clip interval | Not the exact fraction of gradients clipped; interpret alongside KL |
-| `Train/Explained_Variance` | How much return variance the value network explains | Rise from 0 toward 1; persistent negatives need investigation |
+| `Train/Explained_Variance` | Share of return-target variation explained by the value network | An increase under a comparable sampling distribution means smaller relative residuals. Persistent negative values warrant checking returns and truncation targets |
 | `Train/Gradient_Norm` | Pre-clipping joint gradient norm on PPO-base parameters, excluding separate planning/prediction groups | Finite and without sustained abnormal spikes |
 | `Rollout/Average_Reward` | Equal-weight mean of nonzero Worker episode-reward means | Not a game-weighted mean; inspect win rates and opponent composition |
 | `League_Overall/WinRate_Total` | Win rate over the mixed league pool | Read alongside Rule/Self/Hist splits to avoid opponent-mixture bias |
@@ -138,7 +138,7 @@ Configure and launch AI training tasks.
 - **Central Batched Inference**: Always enabled; all workers stay on CPU
 - **Disable Compile**: Recommended on Windows or when the compiler toolchain is incomplete
 - **Export ONNX**: Export synchronously at every 10-iteration checkpoint for historical opponents in workers
-- **Fixed Core protocol**: use the bundled public Core layout; the ghost-byte/standard-Core toggle is removed. Future Core upgrades require separate protocol migration checks
+- **Core protocol**. Training reads the layout used by the bundled public Core. Verify message compatibility before switching engines.
 - **Central Inference Data Transfer**: keep Batched Transfer (recommended) for normal CPU/CUDA training. Per-field Transfer (original) is for performance comparisons or investigating problems. See [batched transfers](architecture_en.md#dtype-packed-transfers)
 - **Central inference timing**: enable when collection is slow to inspect time spent waiting, transferring data and computing. Measures the first 200 batches per iteration by default; leave it off for normal training. Reports are under Storage & Logs → Runtime Diagnostics; see [field definitions](architecture_en.md#central-inference-timing-diagnostics)
 
@@ -146,33 +146,11 @@ RuleBot self-check optionally compares native and player observations at the fir
 points across both players. It adds query/encoding cost, never drives a model and does not enable
 online inference. See the [player observation contract](core_trajectories_en.md#player-observation-contract-and-field-comparison).
 
-**Model Action Protocol**:
-- v3.7.0 completes Model Protocol V4 Phase 1: append-only `card_vocab.json` removes real-card collisions and supports exact-prefix compatibility; decision/turn/starting players are separate, while phase, zone, and position use categorical embeddings
-- v3.8.0 completes V4 Phase 2 batch 1: the six Main Phase candidate families have distinct operations, and summon methods are encoded only from direct Core evidence; unproven special-summon methods are explicitly unknown
-- v3.8.1 completes V4 Phase 2 batch 2: Type 26 remains iterative while Types 15/20/23 return complete combinations; tribute values, dual-value sums, cancel/finish boundaries, and the 512-byte Core response buffer are source-checked
-- v3.8.2 completes V4 Phase 2 batch 3: public `query_card/query_field_count` now supplies dynamic identity, Level/Rank/Link/Scale values, proper-summon status, equip/target/reason-card relations, all overlay identities, typed counters, and disabled zones. Exact summon provenance remains an upstream public-API item; no private Core fork or guessed value is used
-- v3.9.0 completes V4 Phase 3 batch 1: Lua structured semantics and code vectors compile into an exact card-token × effect-slot table whose append-only prefix hash is embedded in PTH, ONNX, artifacts, and deployment packages
-- v3.9.1 completes V4 Phase 3 batch 2: Encoder/shared-memory/PPO trajectories carry only card/effect-slot IDs, and the model reconstructs exactly the same static semantics on device. This removes about 149.4 KiB per step, or about 4.67 GiB from one 32,768-step trajectory pool
-- v3.9.2 completes Phase 3: the compiled static-semantic table is materialized with automatic invalidation/rebuild, spawn Workers load only the lightweight effect-slot catalog, and GKG V4 requires runtime tables while leaving source KB/vectors optional for continued semantic maintenance
-- v3.10.0 starts Phase 4: full `DeckSpec` objects retain Main/Extra/Side while single-duel `DeckProfile` objects exclude Side by construction; `DuelState` separates the stable initial image from dynamic remaining cards and reserves BO3/deck-building context interfaces outside the current policy
-- v3.10.1 connects stable profiles to Worker/PPO trajectories: register once per duel, store only `deck_profile_index` per step, and losslessly rebuild three token-static fields before the network. Current policy inputs and behavior stay unchanged while each 32,768-step trajectory drops by about 112.4 MiB
-- v3.10.2 completes Phase 4: Main/Extra labels plus initial and per-step remaining counts enter a dedicated permutation-invariant Deck Encoder. Eight fixed latents and permutation-equivariant per-card outputs are reusable by the later deck-building layer, while Side remains invisible to the current BO1 policy
-- v3.11.0 starts Phase 5: global state and deck style use independent low-rank FiLM branches with separate γ/β for every layer's attention and FFN sublayer. A zero-initialized deck gate, ±0.5 bound, and replayable per-duel mask integrate deck conditioning without breaking PPO old/new log-prob consistency
-- v3.11.1 adds the latest 16 between-decision state-transition events with strict submitted-action and next-decision/Retry/terminal boundaries, public outcomes, and field-level player visibility masks. They are snapshot/audit-only for now and do not change the network, PPO, ONNX, rewards, or schema revision
-- v3.11.2 compacts the 16 masked events into fixed tensors and an independent ordered encoder. Sources use exact Lua effect-slot semantics, targets use card/code semantics, a zero-initialized gate preserves initial policy behavior, and the same contract spans shared memory, PPO, and ONNX
-- v3.12.0 adds an independent four-horizon training-posterior contract aligned by action sequence ID: next decision, chain end, turn end, and genuine terminal. Missing masks prevent truncated or unfinished outcomes from becoming fake zeros; only coverage and result distributions are currently audited under `Auxiliary_Targets/*`, with no network, PPO-loss, or ONNX consumption
-- v3.12.1 connects training-only structured heads during PPO updates. They predict immediate action outcomes, multi-horizon public-resource changes, and genuine terminals, using 100 probe-only updates, a 900-update linear ramp, and at most a 0.2 gradient multiplier—not a 20% bound on PPO gradient norms. Predictions never feed action logits/value, and central inference plus standard ONNX add no computation
-- v3.12.2 adds a 128-dimensional goal-planning latent recomputed at every decision from shared state, stable deck style, and global context. Genuine future-resource/terminal posteriors self-supervise it, while separate zero-initialized policy/value gates integrate it without discrete saved plans, tree search, reward changes, or legality changes
-- v3.13.0 unifies GAE lambda=0.98, PPO epoch limits, and target KL; pre-backward guards protect all joint updates, and new audits report actual updates plus mini-batch-mean quantiles without changing network/observations
-- v3.13.1 adds logged-game-only canonical Core trajectories, deterministic replay checks and state-evaluation curves; see [Trajectory and evaluation replay](core_trajectories_en.md)
-- v3.13.2 corrects Type 16/31 decoding and Type 21 dispatch, with curves labeled “AI predictions”; see the [message/cognition audit](core_message_audit_en.md)
-- v3.13.3 adds missed-timing events, public hints, known deck positions and fixed snapshot rebuilding; Core-driven lifetimes, exact/parent/unknown semantics and shared training/ONNX/replay inputs; see [Public observations](public_observations_en.md)
-- v3.13.4 repairs code-source/incremental generation with provenance, long-code chunking and read-only quality checks; coarse hashes and network/inputs remain unchanged, new assets use fresh training. See [trusted semantic builds](code_semantics_en.md)
-- v3.13.5 completes Core/Link/YRP ingress and isolated gates without imitation training; v3.14.0 consolidates full V4 deployment and direct CUDA semantic sums without protocol/weight/objective changes. See [ingress](core_trajectories_en.md) and [VRAM boundaries](architecture_en.md#direct-cuda-semantic-aggregation-2026-10-10)
-- v3.5.0 introduced action semantics V2; v3.6.0 uses Model Protocol V3, binds effect-slot identity, and adds genuinely order-sensitive aggregation for the active chain and recent activation history. Checkpoints, network weights, ONNX graphs, and artifact manifests all record and validate it
-- v3.6.2 uses each Lua `Effect.CreateEffect(c)` object as identity and binds the complete runtime `desc` to its existing code-semantic slot. Action candidates can consume that exact effect vector, while chain/history context and used-this-turn bits share the same mapping. Stringid generates a Core identifier but is no longer interpreted as a slot ordinal
-- Action inputs include operation kind, actual response, selection constraints, target code/location/material values, and a stable semantic signature. Type 26 is decided step by step through Core's native Select/Unselect flow
-- A protocol mismatch is rejected before loading so structurally different weights cannot be applied silently to the current action head
+**What the model sees at a decision**
+
+Each seat observes its own opening Main and Extra Deck, the visible board and public events between decisions. Cards use exact vocabulary IDs. Lua effect slots identify matching effect descriptions. Summon methods the Core cannot establish remain unknown. Side Decks and the opponent’s complete decklist stay outside the single-duel policy input. [Public observations](public_observations_en.md) · [Semantic assets](code_semantics_en.md)
+
+The Core supplies the choices and constraints for each prompt. Types 15/20/23 select a complete combination. Type 26 selects or unselects an item at each prompt. The policy scores candidates using the visible state and its own deck representation. PPO updates also use observed outcomes and genuine terminals to supervise auxiliary predictions. See [architecture](architecture_en.md) for the paths into the policy.
 
 ##### 🏟️ Start Arena (Duel)
 
@@ -336,7 +314,7 @@ Scan all Lua scripts in `script/` directory to extract semantic information.
 - **Physical Clear**: Delete the local KB, Hash map, and code-semantic vectors before a full rebuild
 - **Remote Sync**: download structured knowledge, Hash mappings, code vectors/index and modern provenance; do not scan local Lua
 - **Local Extraction/Continuation**: validate source, dependencies, encoder and chunking policy; reuse unchanged slots, regenerate changed same-key content and rebuild legacy vectors without provenance on the first update. Sync and local updates work independently or as sync-then-continuation
-- **Model-side static table**: Exact-card-token/Lua-effect-slot cache. From3.16.1, old PTHs can automatically use current semantics when IDs and vector encoders remain compatible, preserving weights and recording content changes. Exact replay and ONNX retain content validation; unknown historical bases need evidence. See [semantic updates](code_semantics_en.md#existing-models-and-semantic-updates)
+- **Model-side static table**: Exact-card-token/Lua-effect-slot cache. Compatible PTH checkpoints can automatically use current semantics when IDs and vector encoders remain compatible, preserving weights and recording content changes. Exact replay and ONNX retain content validation; unknown historical bases need evidence. See [semantic updates](code_semantics_en.md#existing-models-and-semantic-updates)
 
 #### 🧬 Custom Hash Explorer
 
@@ -398,10 +376,7 @@ an iteration removes its PTH, ONNX, external data, and artifact manifest togethe
 The WebUI warns about the same prefix with different UUIDs, or one UUID with multiple prefixes.
 Resume and overwrite authorization always use the embedded UUID rather than trusting filenames alone.
 
-Trajectory & Imitation Files only views, exports and cleans files. New outputs group by data batch/BC
-experiment, legacy files by direct provenance. Select whole batches then adjust categories/files; manifests
-never trigger external-source deletion. Inspection/conversion, example extraction and splits are unified
-in imitation tab1. See [workflow and quality boundaries](core_trajectories_en.md#3135-external-ingestion-and-isolated-quality-gates).
+Use **Trajectory & Imitation Files** to inspect, download or remove entire batches. Files are grouped by data batch or BC experiment. Older files are grouped by their recorded source. After selecting a batch, adjust individual files as needed. Deletion preserves external source files. For inspection, conversion, example extraction and dataset splits, open the first **Independent Imitation Learning** tab. [Workflow and quality boundaries](core_trajectories_en.md#3135-external-ingestion-and-isolated-quality-gates)
 
 ![Storage & Logs](图片/存储与日志仓库.png)
 
@@ -477,8 +452,8 @@ Package models as .gkg format:
 - Optionally include semantic sources for continuation (`knowledge_base.json` + `code_embeddings.npy` + `code_embeddings_idx.json`, modern `code_embeddings_meta.json` and `hash_mapping_report.json` when present) and the 142 announcement add-on pool (`meta_staples.json`)
 - The three semantic source files cannot be imported or exported separately; the manifest cross-checks source files, compiled tables, vocabulary, and the model's logical semantic identity
 - Always generate and validate `manifest.json`
-- Version 3.16.7 optionally includes YDK decks, holographic/raw replays, developer/trainer notes and preset files. Select directories or individual files, preserving Unicode names and relative paths with deduplication. Nothing is included by default
-- Export GKG4 without shared attachments and GKG5 with them. The new Core reads both; older Core/Link readers need an update for GKG5. The model protocol remains V4
+- Packages can include YDK decks, holographic/raw replays, developer/trainer notes and preset files. Select directories or individual files, preserving Unicode names and relative paths with deduplication. Nothing is included by default
+- Export GKG4 without shared attachments and GKG5 with them. Core reads both formats. A GKG5 package requires a compatible reader in Core or Link. Both packages carry V4 models
 - Custom package names; leaving the WebUI field blank generates `Galatea_V4_Pkg_<timestamp>.gkg`. `V4` identifies the model protocol. Compatibility is determined by the embedded manifest, not the filename
 
 #### 📤 Unpack & Selective Import
@@ -858,10 +833,7 @@ Or click sync in WebUI's **🔄 Resource Sync Hub**.
 
 ## Optional WindBot controlled duels
 
-The main training page offers optional WindBot opponents. Version3.15.5 exposes absolute RuleBot/
-WindBot/history/self probabilities: `15%/0%/25%/60%` by default, `0%/15%/25%/60%` when enabled.
-Optional custom values must total100%. Windows/Linux startup adapts automatically without an OS choice.
-Mirror remains the default. Version 3.16.6 adds **Mix Mirror and Training Pool** alongside both pure modes.
+Enable WindBot on the main training page. The default weights for RuleBot/WindBot/history/self are `15%/0%/25%/60%` with WindBot off and `0%/15%/25%/60%` with it on. Custom weights must total 100%. Windows/Linux startup adapts automatically. The model mirrors the executor’s build by default. Choose **Mix Mirror and Training Pool** to sample both sources.
 Each WindBot game independently selects the model deck source, with a default 50% mirror probability
 adjustable from 0–100%; 100% is mirror only, 0% regular pool only. WindBot always keeps its fixed build.
 This is separate from league allocation: a 15% WindBot allocation and 60% mirror probability mean
@@ -877,11 +849,9 @@ Only model actions train PPO; imitation remains separate. A mixed opponent leagu
 Rule coverage; 100% WindBot league allocation uses WindBot only. Checkpoints/TensorBoard retain
 rosters, file/runtime hashes and settings, including model-side mirror probability.
 Example: `python main.py train --resume models/galatea_iter_200.pth --additional-iterations 10 --windbot --windbot-deck-mode mixed --windbot-mirror-probability 0.6 --no_compile`.
-Resume still requires explicit WindBot opt-in; WebUI reads saved deck settings, while CLI uses its
-defaults unless flags are supplied. Disabled by default, without new model input fields or network
-structure. See [usage and metrics](../integrations/windbot/README.md#optional-main-training-opponents).
+Resume requires explicit WindBot opt-in. WebUI can read saved deck settings. Supply any overrides on the CLI. [Configuration and metrics](../integrations/windbot/README.md#optional-main-training-opponents)
 
-3.15.3 adds Independent Imitation in the training console: separate teacher/validation/test pools,
+Independent Imitation in the training console provides teacher, validation and test pools,
 one-time compressed caches, BC epochs/experimental checkpoints and fixed-build swapped-seat
 candidate/baseline evaluation. It never auto-joins PPO or online-human learning, and PPO `--resume`
 cannot restore BC optimizers. See the [workflow guide](core_trajectories_en.md#3153-independent-imitation-workflow).
@@ -892,17 +862,9 @@ cumulative counters retained. Model Storage and packaging offer experiment/branc
 Independent evaluation replays default to model-side state predictions, with an opt-out, and appear
 in the unified replay list.
 
-Imitation tab1 now unifies format checks, reconstruction, example extraction and splitting. Defaults
-use different complete games from shared teachers; no split or separate-executor holdouts are optional.
-Existing files need no executor import. Storage only manages files, with source/batch selection covering
-caches, reports, captures, models and TensorBoard. Standalone expert verification remains a developer
-CLI/API, not an everyday prerequisite; see [expert API](core_trajectories_en.md#3152-expert-samples-from-complete-verified-traces).
+The first Imitation tab checks the input, reconstructs trajectories when needed, extracts examples and splits the dataset. Validation uses distinct complete games from the same teachers by default. You can also hold out executors. Existing full captures can be used directly. Storage groups files by source and batch. [Expert sample interface](core_trajectories_en.md#3152-expert-samples-from-complete-verified-traces)
 
-3.15.1 adds Core's player-view SDK for future Link reuse of Start/query, physical-seat and visibility
-contracts. It currently provides coverage-aware diagnostic projections, not complete online V4 inference
-or another normal training/Arena toggle. See [player-view ingress](core_trajectories_en.md#3151-core-owned-player-view-ingress).
-
-3.15.0 provides a separate Arena panel for native RuleBot/V4 models versus WindBot or WindBot mirrors. It runs controlled BO1, faithful capture and optional independent replay, without modifying PPO, league sampling or weights.
+Open **Optional WindBot Controlled Duel** in Arena to run native RuleBot/V4 opponents or WindBot mirrors. Each BO1 saves a raw capture with optional independent replay verification.
 
 Read/refresh local executor and compatible-model lists, then select entries from dropdowns with immediate side-type updates. Native opponents may follow the Bot build or reuse weighted/physical/virtual/single-deck Arena sources; WindBot keeps its fixed build. Optional Holographic Replay records both sides and board events for the existing viewer, with optional native-model state-prediction curves. External/rule actions have no model confidence, and WindBot win-rate curves are not fabricated.
 
@@ -912,6 +874,6 @@ Executors use their assigned builds. P0 starts and the Bot can take either seat.
 
 ## Next Steps
 
-- 🔧 Read [Architecture](architecture.md) for framework internals
-- 📝 View [Changelog](changelog.md) for version history
-- 🚀 Return to [Quick Start](quickstart.md) to begin training
+- 🔧 Read [Architecture](architecture_en.md) for framework internals
+- 📝 View [Changelog](changelog_en.md) for version history
+- 🚀 Return to [Quick Start](quickstart_en.md) to begin training
