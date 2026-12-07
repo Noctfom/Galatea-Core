@@ -53,6 +53,54 @@
         "blocks": "source_role_name_order_v1"
       },
       "code_dimension": 384
+    },
+    "fa25b0986d62407b4edda27f6caa48431defe39bd2e8efb56322526c698fb946": {
+      "format_version": 1,
+      "semantic_lookup_hash": "fa25b0986d62407b4edda27f6caa48431defe39bd2e8efb56322526c698fb946",
+      "card_vocab_hash": "72dd9cfbd8078eeed239ea9fdbbc195f196f38c75f0e80e8734cd443ff031b6e",
+      "card_count": 15250,
+      "category_count": 2197,
+      "category_prefix_hash": "fc0f2bbb0851c3961323c909cff0dc77f0975ce277322158fecff5f3e2778b89",
+      "requirement_count": 128,
+      "requirement_prefix_hash": "cc332bb81c9a5e75bd7b31d30123a2d50bd95091ac5e75d33d6fca88c3cd7802",
+      "encoder": {
+        "name": "all-MiniLM-L6-v2",
+        "revision": "1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
+        "dimension": 384,
+        "fingerprint": "5bacd20a5635182c87c58dde6e0f5e516c95bd7e5d61f5dfb16cac2aede25348"
+      },
+      "policy": {
+        "version": 1,
+        "max_tokens": 256,
+        "overlap_tokens": 32,
+        "aggregation": "new_token_weighted_mean_l2",
+        "blocks": "source_role_name_order_v1"
+      },
+      "code_dimension": 384
+    },
+    "dc9011d5b483717826d21d34e925c5563c0e445aefbd4fb2501a93d3363cd2f5": {
+      "format_version": 1,
+      "semantic_lookup_hash": "dc9011d5b483717826d21d34e925c5563c0e445aefbd4fb2501a93d3363cd2f5",
+      "card_vocab_hash": "72dd9cfbd8078eeed239ea9fdbbc195f196f38c75f0e80e8734cd443ff031b6e",
+      "card_count": 15250,
+      "category_count": 2225,
+      "category_prefix_hash": "aa71e91a85767cc6884a2b221d5aa8cbcc87625fc1f4c0eeee362fa12961fe71",
+      "requirement_count": 128,
+      "requirement_prefix_hash": "cc332bb81c9a5e75bd7b31d30123a2d50bd95091ac5e75d33d6fca88c3cd7802",
+      "encoder": {
+        "name": "all-MiniLM-L6-v2",
+        "revision": "1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
+        "dimension": 384,
+        "fingerprint": "5bacd20a5635182c87c58dde6e0f5e516c95bd7e5d61f5dfb16cac2aede25348"
+      },
+      "policy": {
+        "version": 1,
+        "max_tokens": 256,
+        "overlap_tokens": 32,
+        "aggregation": "new_token_weighted_mean_l2",
+        "blocks": "source_role_name_order_v1"
+      },
+      "code_dimension": 384
     }
   },
   "category_to_index": {
@@ -2252,7 +2300,35 @@
     "CUSTOM_HASH_E295A245": 2193,
     "CUSTOM_HASH_5FCF2122": 2194,
     "CUSTOM_HASH_033D86C9": 2195,
-    "CUSTOM_HASH_045B5304": 2196
+    "CUSTOM_HASH_045B5304": 2196,
+    "CATEGORY_DECK_SPSUMMON": 2197,
+    "CUSTOM_HASH_CBD18846": 2198,
+    "CUSTOM_HASH_06646954": 2199,
+    "CUSTOM_HASH_3D41F49F": 2200,
+    "CUSTOM_HASH_A343C039": 2201,
+    "CUSTOM_HASH_889BF182": 2202,
+    "CUSTOM_HASH_C72C3324": 2203,
+    "CUSTOM_HASH_BFC78FB4": 2204,
+    "CUSTOM_HASH_3F9F92D6": 2205,
+    "CUSTOM_HASH_953100EC": 2206,
+    "CUSTOM_HASH_160DEC18": 2207,
+    "CUSTOM_HASH_4944A1BD": 2208,
+    "CUSTOM_HASH_B180D0E7": 2209,
+    "CUSTOM_HASH_66F028B2": 2210,
+    "CUSTOM_HASH_F53B9C48": 2211,
+    "CUSTOM_HASH_923F891A": 2212,
+    "CUSTOM_HASH_28DA918C": 2213,
+    "CUSTOM_HASH_1E6BE12C": 2214,
+    "CUSTOM_HASH_7827205A": 2215,
+    "CUSTOM_HASH_1115ABCA": 2216,
+    "CUSTOM_HASH_3E925E43": 2217,
+    "CUSTOM_HASH_72C9D15B": 2218,
+    "CUSTOM_HASH_86EA72C2": 2219,
+    "CUSTOM_HASH_977E4761": 2220,
+    "CUSTOM_HASH_0DF26D8B": 2221,
+    "CUSTOM_HASH_A85FE3C7": 2222,
+    "CUSTOM_HASH_C602A234": 2223,
+    "CUSTOM_HASH_BD88991E": 2224
   },
   "requirement_to_index": {
     "TYPE_SINGLE": 0,

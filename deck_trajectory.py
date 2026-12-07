@@ -272,6 +272,9 @@ class OpponentDeckRegistry:
 class OpponentDeckCatalog(OpponentDeckRegistry):
     """合并各块的构筑和决策行范围，索引独立于策略的己方画像目录"""
 
+    STYLE_REFERENCE_COHORT = 256
+    STYLE_STATE_BUDGET = 3072
+
     def merge_bundle(self, bundle, *, row_offset: int, accepted_steps: int, source_steps: int) -> None:
         """先核对整块标签，再将有效前缀中的局部区间平移到 PPO 合并池"""
         if bundle is None:
@@ -322,20 +325,86 @@ class OpponentDeckCatalog(OpponentDeckRegistry):
         remap = {index: self._register(profile) for index, profile in profiles.items()}
         self.episodes.extend((start, end, player, remap[index]) for start, end, player, index in accepted)
 
+    def _style_episode_groups(self, eligible, iteration, limit, evaluate):
+        """保留原有代表性队列供留出和盲均值使用，额外的拟合局优先补未覆盖构筑"""
+        count = len(eligible)
+        natural = eligible
+        cohort_size = min(self.STYLE_REFERENCE_COHORT, limit)
+        if count > cohort_size:
+            natural = sorted(eligible[(iteration + i * count // cohort_size) % count]
+                             for i in range(cohort_size))
+        heldout = set()
+        if evaluate and len(natural) > 1:
+            heldout_size = max(1, len(natural) // 5)
+            heldout = {natural[(i * len(natural) // heldout_size + iteration // 10) % len(natural)]
+                       for i in range(heldout_size)}
+        reference_games = [i for i in natural if i not in heldout]
+        if count <= limit:
+            return eligible, heldout, reference_games
+        selected = set(natural)
+        candidates = [i for i in eligible if i not in selected]
+        represented = {self.episodes[i][3] for i in reference_games}
+        offset = iteration % len(candidates)
+        for i in candidates[offset:] + candidates[:offset]:
+            if len(selected) == limit:
+                break
+            profile = self.episodes[i][3]
+            if profile not in represented:
+                selected.add(i)
+                represented.add(profile)
+        # 构筑补齐后的剩余名额按对局区间均匀补发牌
+        free = limit - len(selected)
+        if free:
+            rest = [i for i in candidates if i not in selected]
+            for k in range(free):
+                selected.add(rest[(iteration + k * len(rest) // free) % len(rest)])
+        return sorted(selected), heldout, reference_games
+
+    def _style_phase_counts(self, selected, heldout, iteration):
+        """先让每局覆盖可用阶段，再轮换分配额外时点，保持状态重算的轮次预算"""
+        counts = {}
+        wanted = {}
+        used = len(selected)
+        for i in selected:
+            start, end, _, _ = self.episodes[i]
+            length = end - start
+            middle = min(4, (min(length - 1, 63) + 15) // 16)
+            late = min(4, (max(0, length - 64) + 31) // 32)
+            counts[i] = [int(middle > 0), int(late > 0)]
+            used += sum(counts[i])
+            if i not in heldout and middle + late > sum(counts[i]):
+                wanted[i] = (middle, late)
+        remaining = self.STYLE_STATE_BUDGET - used
+        if wanted:
+            order = list(wanted)
+            offset = iteration % len(order)
+            order = order[offset:] + order[:offset]
+            while order and remaining > 0:
+                pending = []
+                for i in order:
+                    if remaining == 0:
+                        break
+                    # 优先填充欠缺时点较多的阶段，同一轮分配每局只取一个
+                    middle_gap = wanted[i][0] - counts[i][0]
+                    late_gap = wanted[i][1] - counts[i][1]
+                    counts[i][int(late_gap > middle_gap)] += 1
+                    remaining -= 1
+                    if middle_gap + late_gap > 1:
+                        pending.append(i)
+                order = pending
+        return counts
+
     def style_samples(self, targets_by_profile, own_catalog=None, own_references=None,
-                      *, iteration=0, max_episodes=256):
-        """取首个决策，并在第 2～64 次和第 65 次以后的实际决策中各轮换取样一次"""
+                      *, iteration=0, max_episodes=512, evaluate=False):
+        """按真实决策深度分段取样，留出局沿用原三个时点及其轮换顺序"""
         if max_episodes < 1:
             raise ValueError("对手风格抽样的局数上限必须大于零")
         profile_ids = [profile.profile_id for profile in self.profiles]
         labeled = {index for index, key in enumerate(profile_ids) if key in targets_by_profile}
         eligible = [i for i, episode in enumerate(self.episodes) if episode[3] in labeled]
-        if len(eligible) > max_episodes:
-            # 在 Worker 合并的整段序列上等距抽局，逐轮移动起点，不消耗策略的随机数
-            count = len(eligible)
-            positions = sorted((iteration + i * count // max_episodes) % count
-                               for i in range(max_episodes))
-            eligible = [eligible[i] for i in positions]
+        selected, heldout, reference_games = self._style_episode_groups(
+            eligible, iteration, min(max_episodes, self.STYLE_STATE_BUDGET // 3), evaluate)
+        phase_counts = self._style_phase_counts(selected, heldout, iteration)
 
         own_ids = own_catalog.profile_ids if own_catalog is not None else ()
         if own_references is not None:
@@ -343,7 +412,7 @@ class OpponentDeckCatalog(OpponentDeckRegistry):
         columns = {key: [] for key in ("rows", "episode", "phase", "mirror", "target_indices")}
         target_table = []
         table_indices = {}
-        for episode_index in eligible:
+        for episode_index in selected:
             start, end, _, profile_index = self.episodes[episode_index]
             profile_id = profile_ids[profile_index]
             if profile_index not in table_indices:
@@ -355,15 +424,17 @@ class OpponentDeckCatalog(OpponentDeckRegistry):
                 if 0 <= own_index < len(own_ids):
                     mirror = int(own_ids[own_index] == profile_id)
 
-            # 使用已走到的决策数，短局和可信截断都不会被误记为较深时点
-            length = end - start
             rotation = iteration + episode_index * 2654435761
-            rows = [start]
-            if length >= 2:
-                rows.append(start + 1 + rotation % min(length - 1, 63))
-            if length >= 65:
-                rows.append(start + 64 + rotation % (length - 64))
-            for phase, row in enumerate(rows):
+            rows = [(0, start)]
+            # 独立等距区间保证不重复，不跨越真实终局或可信截断
+            ranges = ((start + 1, min(end, start + 64)), (start + 64, end))
+            for phase, (lo, hi) in enumerate(ranges, start=1):
+                bins = phase_counts[episode_index][phase - 1]
+                for j in range(bins):
+                    left = lo + j * (hi - lo) // bins
+                    right = lo + (j + 1) * (hi - lo) // bins
+                    rows.append((phase, left + (rotation + j) % (right - left)))
+            for phase, row in rows:
                 columns["rows"].append(row)
                 columns["episode"].append(episode_index)
                 columns["phase"].append(phase)
@@ -372,6 +443,8 @@ class OpponentDeckCatalog(OpponentDeckRegistry):
 
         result = {key: torch.tensor(values, dtype=torch.long) for key, values in columns.items()}
         result["targets"] = torch.stack(target_table) if target_table else torch.empty((0, 0), dtype=torch.float32)
+        result["heldout"] = torch.isin(result["episode"], torch.tensor(sorted(heldout), dtype=torch.long))
+        result["reference_episodes"] = torch.tensor(reference_games, dtype=torch.long)
         return result
 
 

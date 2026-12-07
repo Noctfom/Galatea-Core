@@ -20,8 +20,9 @@ import html
 from pathlib import Path
 from collections import deque
 import deck_utils
+from integrations import config_presets
 from arena_benchmark import load_benchmark_results
-from card_reader import CardReader
+from card_reader import CardReader, card_db as card_db_ui
 from checkpoint_utils import (
     CHECKPOINT_FORMAT_VERSION,
     DEFAULT_MODEL_PREFIX,
@@ -66,7 +67,8 @@ from replay_utils import (
     get_replay_frames,
     get_selected_replay_option_index,
     group_replay_card_codes,
-    queue_replay_cursor,
+    adjacent_replay_step,
+    greedy_replay_retry_spans,
     set_replay_cursor,
     sync_replay_session,
 )
@@ -76,8 +78,6 @@ warnings.filterwarnings("ignore")
 
 PROJECT_ROOT = os.path.realpath(os.path.dirname(__file__))
 
-# 强制使用绝对路径挂载 CDB，防止 WebUI 运行目录错位导致查不到卡名
-card_db_ui = CardReader(db_path=os.path.abspath(os.path.join(os.path.dirname(__file__), 'cards.cdb')))
 
 
 def get_stretch_width_args(widget):
@@ -212,6 +212,39 @@ def load_arena_deck_catalog(deck_root):
     return deck_utils.discover_arena_deck_catalog(deck_root)
 
 
+def scan_deck_compatibility(deck_root):
+    """更新中的 WebUI 也按当前项目的卡库、词表和脚本检查卡组"""
+    paths = dict(cdb_path=os.path.join(PROJECT_ROOT, "cards.cdb"),
+                 vocabulary_path=os.path.join(PROJECT_ROOT, "card_vocab.json"),
+                 script_dir=os.path.join(PROJECT_ROOT, "script"))
+    if "script_dir" in inspect.signature(deck_utils.audit_deck_directory).parameters:
+        return deck_utils.audit_deck_directory(deck_root, **paths)
+
+    # 页面重跑可能仍持有旧模块，让这次手动扫描在独立解释器读取磁盘上的实现
+    scan = (
+        "import contextlib, json, os, sys\n"
+        "sys.path.insert(0, os.getcwd())\n"
+        "with contextlib.redirect_stdout(sys.stderr):\n"
+        "    from deck_utils import audit_deck_directory\n"
+        "    records = audit_deck_directory(sys.argv[1], **json.loads(sys.argv[2]))\n"
+        "print(json.dumps(records))"
+    )
+    result = subprocess.run(
+        [sys.executable, "-X", "utf8", "-c", scan, os.path.abspath(deck_root), json.dumps(paths)],
+        cwd=PROJECT_ROOT, capture_output=True, encoding="utf-8", errors="replace",
+    )
+    if result.returncode:
+        detail = result.stderr.strip().splitlines()
+        reason = detail[-1] if detail else f"Python exit {result.returncode}"
+        if "unexpected keyword argument 'script_dir'" in reason:
+            raise RuntimeError(_(
+                "磁盘上的 deck_utils.py 也缺少脚本预检，请将它与当前 app.py 更新到同一版本",
+                "The deck_utils.py file on disk also lacks script checks. Update it to the same version as app.py.",
+            ))
+        raise RuntimeError(reason)
+    return json.loads(result.stdout)
+
+
 def render_arena_deck_source(prefix, catalog, allow_follow=False):
     """渲染一侧竞技场选池控件并返回稳定的 CLI 来源字符串"""
     choices = []
@@ -244,16 +277,15 @@ def render_arena_deck_source(prefix, catalog, allow_follow=False):
             deck_utils.ARENA_SOURCE_DECK,
         ),
     ])
-    label_to_kind = dict(choices)
-    selected_label = st.selectbox(
+    source_labels = {kind: label for label, kind in choices}
+    kind = st.selectbox(
         _(
             f"{prefix} 卡组选择方式",
             f"{prefix} deck selection",
         ),
-        list(label_to_kind),
+        list(source_labels), format_func=source_labels.get,
         key=f"arena_{prefix.lower()}_source_kind",
     )
-    kind = label_to_kind[selected_label]
     if kind in {
         deck_utils.ARENA_SOURCE_WEIGHTED,
         deck_utils.ARENA_SOURCE_SAME_RANGE,
@@ -294,7 +326,7 @@ def render_arena_deck_source(prefix, catalog, allow_follow=False):
 # ==========================================
 # 🚀 全局版本控制与智能探测器
 # ==========================================
-LOCAL_VERSION = "3.18.0"  # 当前本地版本号
+LOCAL_VERSION = "3.18.2"  # 当前本地版本号
 REMOTE_VERSION_URL = "https://raw.githubusercontent.com/Noctfom/Galatea-Core/main/version.txt"
 
 @st.cache_data(ttl=10800, show_spinner=False) # 缓存 3 小时，绝不拖慢用户启动速度
@@ -869,6 +901,20 @@ if st.sidebar.button(_("📖 打开项目主文档", "📖 Open Project README")
     st.session_state.main_menu_radio = _("📖 项目文档", "📖 Project Documentation")
 # 🌟 核心：绑定 key="main_menu_radio"
 menu = st.sidebar.radio("Navigation", menu_options, key="main_menu_radio", label_visibility="collapsed")
+in_control_hub = menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs")
+if in_control_hub and "parked_control_widgets" in st.session_state:
+    st.session_state.update(st.session_state.pop("parked_control_widgets"))
+elif not in_control_hub and st.session_state.get("preset_previous_control_hub"):
+    # 离开页面时单独保存控件值，Streamlit 会清理没有渲染的控件
+    keys = set()
+    for section in ("training", "arena", "windbot_arena"):
+        keys.update(st.session_state.get(f"applied_{section}_widget_keys", ()))
+    st.session_state["parked_control_widgets"] = {k: st.session_state[k] for k in keys if k in st.session_state}
+st.session_state["preset_previous_control_hub"] = in_control_hub
+
+if menu != _("👁️ 全息读心回放", "👁️ Holographic Replay") and "replay_document" in st.session_state:
+    del st.session_state.replay_document
+    st.session_state.is_playing = False
 
 csv_path = "./web_data/match_history.csv"
 
@@ -1308,11 +1354,29 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
         # 🌟 核心修复：将选择框移出表单！这样一选中就会立刻刷新网页！
         st.markdown("### 📂 " + _("存档加载器", "Checkpoint Loader"))
         t_resume = st.selectbox(
-            _("选择恢复存档 (Resume)", "Resume Checkpoint"), models, 
+            _("选择恢复存档 (Resume)", "Resume Checkpoint"), models, key="training_local_checkpoint",
             help=_("选择一个之前训练好的 .pth 文件继续训练。如果选 None 则是从零开始。", "Select a checkpoint to resume training.")
         )
         
         is_resume = (t_resume != "None")
+        pending = st.session_state.pop("config_preset_training_pending", None)
+        if pending is not None:
+            try:
+                catalog = st.session_state.get("training_windbot_catalog", {})
+                if pending["windbot_enabled"] and not catalog:
+                    from integrations.windbot.training import training_catalog, suggest_training_split
+                    report = {}
+                    catalog = training_catalog(diagnostics=report)
+                    st.session_state["training_windbot_catalog"] = catalog
+                    st.session_state["training_windbot_defaults"] = suggest_training_split(catalog)
+                    st.session_state["training_windbot_report"] = report
+                updates = config_presets.training_updates(pending, t_resume, catalog)
+                st.session_state.update(updates)
+                st.session_state["applied_training_widget_keys"] = (*updates, "training_local_checkpoint")
+                st.session_state.ui_cache.update({f"t_{k}": pending[k] for k in config_presets.TRAIN_CACHE})
+                st.success(_("训练配置已应用，接续训练时架构由所选检查点决定", "Training settings applied. On resume, the checkpoint supplies the architecture."))
+            except (ValueError, TypeError, OSError, RuntimeError, ImportError) as error:
+                st.error(str(error))
         folder_identity_records = load_folder_model_identities(
             "./models",
             get_model_identity_signature("./models"),
@@ -1415,13 +1479,13 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
             
             m1, m2, m3 = st.columns(3)
             with m1:
-                t_d_model = st.number_input("d_model", value=default_d_model, step=64, disabled=is_resume, 
+                t_d_model = st.number_input("d_model", key=f"arch_d_model_{t_resume}", value=default_d_model, step=64, disabled=is_resume,
                                             help=_("卡片向量的维度。越高越聪明，但计算越慢。必须能被 n_heads 整除。", "Feature dimension. Must be divisible by n_heads."))
             with m2:
-                t_n_heads = st.number_input("n_heads", value=default_n_heads, step=1, disabled=is_resume, 
+                t_n_heads = st.number_input("n_heads", key=f"arch_n_heads_{t_resume}", value=default_n_heads, step=1, disabled=is_resume,
                                             help=_("注意力头数。AI同时观察局面的视角数量(例如有的头看手牌，有的头看墓地)。", "Num of attention heads."))
             with m3:
-                t_n_layers = st.number_input("n_layers", value=default_n_layers, step=1, disabled=is_resume,
+                t_n_layers = st.number_input("n_layers", key=f"arch_n_layers_{t_resume}", value=default_n_layers, step=1, disabled=is_resume,
                                                 help=_("神经网络的思考深度。2层适合简单尝试，6层适合复杂的长线战术推演。", "Num of Transformer layers."))
 
         if identity_conflicts:
@@ -1445,7 +1509,8 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
         with col_r1:
             iteration_mode = st.radio(
                 _("轮次计算方式", "Iteration Mode"),
-                [_("训练至指定轮次", "Train to iteration"), _("追加训练轮数", "Additional iterations")],
+                ["target", "additional"], key="training_iteration_mode",
+                format_func=lambda mode: _("训练至指定轮次", "Train to iteration") if mode == "target" else _("追加训练轮数", "Additional iterations"),
                 horizontal=True,
                 help=_("两种方式互斥，不再自动追加 1000 轮。", "The modes are exclusive; no implicit 1000-iteration extension."),
             )
@@ -1541,13 +1606,13 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
             "中央批量推理服务固定启用；采集 Worker 固定使用 CPU。",
             "Central batched inference is always enabled; collection workers always use CPU.",
         ))
-        c_nocomp = st.checkbox(_("禁用模型编译 (--no_compile)", "Disable Torch Compile"), value=True, 
+        c_nocomp = st.checkbox(_("禁用模型编译 (--no_compile)", "Disable Torch Compile"), key="training_no_compile", value=True,
                                 help=_("Windows 系统下 PyTorch 2.0+ 的 compile 极易报错，勾选此项牺牲 5% 速度换取绝对稳定。", "Disable torch.compile for Windows compatibility."))
-        c_onnx = st.checkbox(_("同时导出 ONNX 静态模型 (--use_onnx)", "Export ONNX Model (--use_onnx)"), value=True, 
+        c_onnx = st.checkbox(_("同时导出 ONNX 静态模型 (--use_onnx)", "Export ONNX Model (--use_onnx)"), key="training_export_onnx", value=True,
                              help=_("保存检查点时同步导出ONNX，主训练的历史对手优先使用CPU ONNX推理。材料、多选等操作会自动复用两次评分间未变化的局面计算；当前模型与自对局仍使用中央推理。导出会增加保存耗时与磁盘占用。",
                                    "Export ONNX when saving checkpoints and prefer CPU ONNX for historical training opponents. Material and multi-selection prompts automatically reuse unchanged state computation between their two scoring passes. Current-policy and self-play inference remain centralized. Export adds save time and disk usage."))
         c_protocol_audit = st.checkbox(
-            _("V3 观测审计 (--protocol-audit)", "V3 Observation Audit (--protocol-audit)"),
+            _("V3 观测审计 (--protocol-audit)", "V3 Observation Audit (--protocol-audit)"), key="training_protocol_audit",
             value=False,
             help=_(
                 "仅用于协议排查：按 Worker 统计 Core 消息和效果槽映射。默认关闭，不影响模型输入或训练结果。",
@@ -1688,7 +1753,7 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
 
         from training_validation import resolve_league_weights
         c_sample_quota = st.checkbox(_("按有效样本配额调度", "Allocate by valid sample quotas"),
-            value=False, key='training_sample_quota',
+            value=True, key='training_sample_quota',
             help=_("适合不同对手采集速度差异较大时使用。勾选后，联盟比例改为目标样本比例；Worker在整局结束后接手未完成来源，按观测吞吐分配并发。保留整局，实际比例可能有超额或欠额；不勾选沿用固定Worker概率抽选。运行中可在动态采集配置切换",
                    "Useful when opponents have different collection speeds. Proportions become target sample shares; workers take unfinished sources between games based on measured throughput. Complete games are retained, so shares can over/undershoot. Unchecked keeps fixed worker draws. Switch during a run in Live Collection Config"))
         with st.expander(_("⚖️ 联盟对手配比（可选高级设置）", "⚖️ League Opponent Mix (optional)")):
@@ -1715,6 +1780,8 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
                          f"Total base probability: {sum(league_values.values()):.2%}. Extra RuleBot coverage is retained except at 100% WindBot. Empty history falls back to self-play"))
             if abs(sum(league_values.values()) - 1) > 1e-8:
                 st.error(_("四类对手的基础比例必须合计100%", "The four base probabilities must total 100%"))
+
+        config_presets.render_controls(st, _, "training", lambda: config_presets.training_snapshot(st.session_state, t_resume))
 
         if st.button("🔥 " + _("在后台启动训练", "Start Training Process"), **REPLAY_BUTTON_WIDTH):
             if is_running:
@@ -1763,7 +1830,7 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
                         )
                     current_iteration = (int(saved_lineage['ppo_iteration']) if is_bc_initialization else
                                          int(saved_meta.get('iteration', 0)) if is_resume else 0)
-                    if iteration_mode == _("训练至指定轮次", "Train to iteration"):
+                    if iteration_mode == "target":
                         resolve_training_target(
                             current_iteration,
                             target_iteration=int(t_steps),
@@ -1785,7 +1852,7 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
 
                 iteration_flag = (
                     "--target-iteration"
-                    if iteration_mode == _("训练至指定轮次", "Train to iteration")
+                    if iteration_mode == "target"
                     else "--additional-iterations"
                 )
                 cmd = [
@@ -1839,14 +1906,23 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
 
     # --- 🏟️ 竞技场表单 ---
     with tab_duel:
+        pending = st.session_state.pop("config_preset_arena_pending", None)
+        if pending is not None:
+            try:
+                updates = config_presets.arena_updates(pending, load_arena_deck_catalog("./decks"))
+                st.session_state.update(updates)
+                st.session_state["applied_arena_widget_keys"] = (*updates, "arena_model_p0", "arena_model_p1", "arena_benchmark_plan")
+                st.success(_("竞技配置已应用", "Arena settings applied"))
+            except (ValueError, TypeError, OSError) as error:
+                st.error(str(error))
         st.markdown("### ⚔️ " + _("发起模型对决", "Initiate Model Duel"))
         
         # 同样把竞技场的出战模型拉到表单外面
         c_p0, c_p1 = st.columns(2)
         with c_p0:
-            d_p0 = st.selectbox(_("出战模型 (P0)", "Select P0 Model"), models, index=1 if len(models)>1 else 0)
+            d_p0 = st.selectbox(_("出战模型 (P0)", "Select P0 Model"), models, index=1 if len(models)>1 else 0, key="arena_model_p0")
         with c_p1:
-            d_p1 = st.selectbox(_("守擂模型/规则 (P1)", "Select P1 Model/RuleBot"), models, index=0, help=_("如果选 None，对手就是内置的规则脚本 (RuleBot)。", "Opponent. None means RuleBot."))
+            d_p1 = st.selectbox(_("守擂模型/规则 (P1)", "Select P1 Model/RuleBot"), models, index=0, key="arena_model_p1", help=_("如果选 None，对手就是内置的规则脚本 (RuleBot)。", "Opponent. None means RuleBot."))
 
         d_arena_mode = st.radio(
             _("竞技方式", "Arena mode"),
@@ -1941,7 +2017,7 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
         d_policy_temperature = 0.8
         if d_policy_mode == "deployment":
             d_policy_temperature = st.number_input(
-                _("部署采样温度", "Deployment temperature"),
+                _("部署采样温度", "Deployment temperature"), key="arena_temperature",
                 min_value=0.05,
                 max_value=5.0,
                 value=0.8,
@@ -1958,13 +2034,13 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
                 "Samples Categorical(logits) at fixed T=1.0; after repeated backtracking triggers Arena protection, sampling uses the remaining candidates.",
             ))
 
-        with st.form("duel_form"):
+        with st.container():
             c1, c2 = st.columns(2)
             with c1:
-                d_num = st.number_input(_("对战局数", "Number of Games"), min_value=1, max_value=10000 if d_arena_mode == "benchmark" else 100000, value=100, step=10,
+                d_num = st.number_input(_("对战局数", "Number of Games"), key="arena_games", min_value=1, max_value=10000 if d_arena_mode == "benchmark" else 100000, value=100, step=10,
                                         help=_("让双方在竞技场打多少局。打完会在终端打印胜负原因统计。", "Total games to play."))
             with c2:
-                d_freq = st.number_input("🧠 " + _("读心频率 (导出 JSON)", "Thought Log Freq"), min_value=0, value=5,
+                d_freq = st.number_input("🧠 " + _("读心频率 (导出 JSON)", "Thought Log Freq"), key="arena_log_freq", min_value=0, value=5,
                                          help=_("每隔 N 局保存一次极其详尽的 AI 脑电波日志（存放于 ./ai_thoughts/），用于后续读心回放复盘。设为 0 关闭。", "Save AI probability dist every N games for replay."))
             d_benchmark_seed = 20260906
             d_benchmark_name = "baseline"
@@ -1972,7 +2048,7 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
                 b1, b2 = st.columns(2)
                 with b1:
                     d_benchmark_seed = st.number_input(
-                        _("基准随机种子", "Benchmark seed"),
+                        _("基准随机种子", "Benchmark seed"), key="arena_benchmark_seed",
                         min_value=0,
                         max_value=0xFFFFFFFF,
                         value=20260906,
@@ -1980,32 +2056,40 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
                     )
                 with b2:
                     d_benchmark_name = st.text_input(
-                        _("基准名称", "Benchmark name"),
+                        _("基准名称", "Benchmark name"), key="arena_benchmark_name",
                         value="baseline",
                         max_chars=64,
                     )
             d_record_trajectory = st.checkbox(
                 _("记录规范 Core 轨迹（仅录像局）", "Record canonical Core trajectories (logged games only)"),
-                value=False,
+                key="arena_record_trajectory", value=False,
                 help=_("保存原始消息/响应、注入顺序和资产身份；逐行压缩，上限 64 MiB 未压缩数据。",
                        "Save raw messages/responses, injection order and asset identities; streamed gzip, 64 MiB uncompressed limit."),
             )
             d_record_evaluations = st.checkbox(
                 _("记录 AI 预测曲线（仅录像局）", "Record AI prediction curves (logged games only)"),
-                value=False,
-                help=_("逐事件和决策记录各模型席的胜平负与预计剩余转移事件数。模型带有已训练的当期构筑预测头时，同时记录对手构筑风格误差。启用后会增加录像局的推理时间和文件体积。",
-                       "Records each model seat’s outcome and remaining-transition predictions on events and decisions. A model with a trained current-encoder style head also records opponent deck style error. Recording adds inference time and increases replay size."),
+                key="arena_record_evaluations", value=False,
+                help=_("逐事件和决策记录各模型席的胜平负与预计剩余转移事件数。带有已训练风格头的模型只在本席实际出招时记录对手构筑风格误差。启用后会增加录像局的推理时间和文件体积。",
+                       "Records each model seat’s outcome and remaining-transition predictions on events and decisions. A trained style head records opponent deck style error at that seat’s own decisions. Recording adds inference time and increases replay size."),
             )
             d_protocol_audit = st.checkbox(
                 _("V3 观测审计 (--protocol-audit)", "V3 Observation Audit (--protocol-audit)"),
-                value=False,
+                key="arena_protocol_audit", value=False,
                 help=_(
                     "为本次竞技场生成独立的 V3 协议诊断报告。",
                     "Generate an independent V3 protocol diagnostic report for this Arena run.",
                 ),
             )
             
-            if st.form_submit_button("⚔️ " + _("在后台启动竞技场", "Start Arena Process"), **get_stretch_width_args(st.form_submit_button)):
+            def current_arena_preset():
+                return dict(mode=d_arena_mode, policy_mode=d_policy_mode, temperature=d_policy_temperature,
+                            games=d_num, log_freq=d_freq, benchmark_plan_mode=benchmark_plan_mode,
+                            benchmark_seed=d_benchmark_seed, benchmark_name=d_benchmark_name,
+                            record_trajectory=d_record_trajectory, record_evaluations=d_record_evaluations,
+                            protocol_audit=d_protocol_audit, p0_source=d_p0_source or "weighted",
+                            p1_source=d_p1_source or "same_range")
+            config_presets.render_controls(st, _, "arena", current_arena_preset)
+            if st.button("⚔️ " + _("在后台启动竞技场", "Start Arena Process"), **REPLAY_BUTTON_WIDTH):
                 if is_running:
                     st.error(_("⚠️ 请先终止当前任务！", "⚠️ Stop current task first!"))
                 elif (d_record_trajectory or d_record_evaluations) and d_freq <= 0:
@@ -2096,6 +2180,15 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
             # These controls deliberately live outside a form: mode/deck changes
             # must rerun immediately, before the launch button is pressed.
             if wb_executors:
+                pending = st.session_state.pop("config_preset_windbot_arena_pending", None)
+                if pending is not None:
+                    try:
+                        updates = config_presets.windbot_arena_updates(pending, wb_executors, load_arena_deck_catalog("./decks"))
+                        st.session_state.update(updates)
+                        st.session_state["applied_windbot_arena_widget_keys"] = (*updates, "wb_model", "wb_runtime")
+                        st.success(_("WindBot 对局配置已应用", "WindBot duel settings applied"))
+                    except (ValueError, TypeError, OSError) as error:
+                        st.error(str(error))
                 wb_executor = st.selectbox(_("WindBot 执行器", "WindBot Executor"), wb_executors,
                     index=wb_executors.index('Blue-Eyes') if 'Blue-Eyes' in wb_executors else 0, key='wb_executor',
                     help=_("执行器始终携带自己的上游固定构筑；不从训练池给 WindBot 随机换牌。", "Each executor keeps its upstream fixed deck, never a random training-pool deck."))
@@ -2136,6 +2229,7 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
                     wb_second = st.selectbox(_("另一侧 WindBot 执行器", "Other WindBot Executor"), wb_executors,
                         index=wb_executors.index('Blue-Eyes') if 'Blue-Eyes' in wb_executors else 0, key='wb_second')
                 wb_seat = st.selectbox(_("WindBot 物理座位", "WindBot Physical Seat"), [1, 0], key='wb_seat', format_func=lambda actor: f"P{actor}")
+                wb_same_deck = True
                 if wb_other != 'windbot':
                     wb_same_deck = st.checkbox(_("原生侧使用该 WindBot 的相同构筑", "Native Side Uses the Same WindBot Deck"),
                         value=True, key='wb_same_deck', help=_("关闭后复用普通竞技场选池器，每局从所选来源重新抽取。只改变原生 RuleBot/模型，不改变 WindBot 构筑。", "Disable to use normal Arena deck sources, sampled per game. Only the native RuleBot/model deck changes."))
@@ -2154,12 +2248,19 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
                 wb_evaluations = False
                 if wb_record and wb_other == 'model':
                     wb_evaluations = st.checkbox(_("记录原生模型侧状态预测曲线", "Record Native Model State-Prediction Curves"),
-                        value=False, key='wb_evaluations', help=_("逐帧记录模型席的胜平负和预计剩余事件数。有已训练的当期构筑预测头时也记录对手构筑风格误差。额外的 CPU 推理会增加对局耗时。", "Records outcome and remaining-event predictions for the model seat on each replay frame. A trained current-encoder style head also records opponent deck style error. Additional CPU inference increases game duration."))
+                        value=False, key='wb_evaluations', help=_("逐帧记录模型席的胜平负和预计剩余事件数。带有已训练风格头的模型只在本席实际出招时记录对手构筑风格误差。额外的 CPU 推理会增加对局耗时。", "Records outcome and remaining-event predictions for the model seat on each replay frame. A trained style head records opponent deck style error at that seat’s own decisions. Additional CPU inference increases game duration."))
                 st.caption(_("原始 Core 捕获始终开启；全息录像和终局重放校验是两个独立选项。", "Raw Core capture is always enabled; Holographic Replay and terminal replay verification are separate options."))
                 wb_verify = st.checkbox(_("终局后独立转换与重放", "Convert and Independently Replay After Terminal"), value=True,
                     key='wb_verify',
                     help=_("每个正常终局额外初始化两次 Core（离线转换、独立重放），因此通常每局加载三次脚本，不是新增对局。关闭后仍保存原始捕获和已勾选的全息录像，可稍后手动转换。校验不会启动学习。",
                         "Each successful terminal adds two Core initializations for conversion and independent replay: normally three script loads per game, not three games. Disable to keep raw captures/selected Holographic Replays and convert later. Verification never starts learning."))
+                def current_windbot_preset():
+                    return dict(executor=wb_executor, other=wb_other, second=wb_second, policy_mode=wb_policy_mode,
+                                policy_temperature=wb_policy_temperature, seat=wb_seat, same_deck=wb_same_deck,
+                                native_source=wb_native_source or "weighted", games=wb_games, random_seed=wb_random_seed,
+                                seed=wb_seed if wb_seed is not None else 73, timeout=wb_timeout, record=wb_record,
+                                evaluations=wb_evaluations, verify=wb_verify)
+                config_presets.render_controls(st, _, "windbot_arena", current_windbot_preset)
                 if st.button(_("启动独立受控对局", "Start Controlled Duel"), key='wb_launch'):
                     if is_running:
                         st.error(_("请先终止当前任务。", "Stop the current task first."))
@@ -2570,8 +2671,8 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
             im_eval_predictions = False
             if im_eval_replay:
                 im_eval_predictions = st.checkbox(_("记录模型侧AI预测曲线", "Record Model AI Prediction Curves"), value=True,
-                    key='imitation_eval_predictions', help=_("逐帧记录模型席的胜平负和预计剩余事件数，已训练的当期构筑预测头还可记录对手构筑风格误差。BC 监督动作，共享表示的变化也会影响预测。启用后增加 CPU 推理耗时。",
-                        "Records model-side outcome and remaining-event predictions on each frame. A trained current-encoder style head also records opponent deck style error. BC supervises actions, and changes to shared features can shift predictions. Recording adds CPU inference time."))
+                    key='imitation_eval_predictions', help=_("逐帧记录模型席的胜平负和预计剩余事件数。带有已训练风格头的模型只在本席实际出招时记录对手构筑风格误差。BC 监督动作，共享表示的变化也会影响预测。启用后增加 CPU 推理耗时。",
+                        "Records model-side outcome and remaining-event predictions on each frame. A trained style head records opponent deck style error at that seat’s own decisions. BC supervises actions, and changes to shared features can shift predictions. Recording adds CPU inference time."))
             if st.button(_("启动对局评测（不学习）", "Run Playing Evaluation (No Learning)"), key='imitation_eval_start',
                 disabled=not im_eval_dataset or not im_eval_model or im_eval_model == 'None' or (im_eval_role == 'regression' and not im_eval_executors),
                 help=_("候选和基线分别运行同一计划，输出胜负、异常与描述性区间。不会修改权重或回流示范训练。", "Runs the shared schedule for candidate/baseline, reporting outcomes, aborts and descriptive intervals. No weight updates or demonstration ingestion.")):
@@ -2879,8 +2980,9 @@ elif menu == _("🔄 资源同步中枢", "🔄 Update Manager"):
                             custom_env["PYTHONIOENCODING"] = "utf-8"
                             result = subprocess.run(cmd, capture_output=True, text=True, check=False, encoding='utf-8', env=custom_env)
                             
-                            if result.returncode == 0:
+                            if c_data:
                                 st.session_state.pop("deck_compatibility_audit", None)
+                            if result.returncode == 0:
                                 st.success(_("✅ 同步完成！建议重启整个系统以加载最新代码。", "✅ Synchronization Complete! Restart recommended."))
                             else:
                                 st.error(_("⚠️ 同步遇到问题，请查看下方日志：", "⚠️ Sync encountered issues:"))
@@ -2921,6 +3023,31 @@ elif menu == _("🔄 资源同步中枢", "🔄 Update Manager"):
                 disabled=not confirm_local_vocab,
             )
 
+        if run_local_vocab:
+            cmd = [
+                sys.executable,
+                "main.py",
+                "vocab",
+                "--cdb",
+                local_cdb_path,
+                "--output",
+                local_vocab_path,
+            ]
+            with st.spinner(_("正在校验并只追加新卡编号...", "Validating and appending new card IDs...")):
+                custom_env = os.environ.copy()
+                custom_env["PYTHONIOENCODING"] = "utf-8"
+                vocab_result = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    encoding="utf-8",
+                    env=custom_env,
+                )
+            if vocab_result.returncode == 0:
+                st.session_state.pop("deck_compatibility_audit", None)
+
+        # 从已落盘的词表计算卡数与待追加示例
         try:
             from card_vocab import (
                 find_card_vocabulary_cdb_gaps,
@@ -2952,29 +3079,8 @@ elif menu == _("🔄 资源同步中枢", "🔄 Update Manager"):
             ))
 
         if run_local_vocab:
-            cmd = [
-                sys.executable,
-                "main.py",
-                "vocab",
-                "--cdb",
-                local_cdb_path,
-                "--output",
-                local_vocab_path,
-            ]
-            with st.spinner(_("正在校验并只追加新卡编号...", "Validating and appending new card IDs...")):
-                custom_env = os.environ.copy()
-                custom_env["PYTHONIOENCODING"] = "utf-8"
-                result = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                    encoding="utf-8",
-                    env=custom_env,
-                )
-            output = result.stdout + "\n" + result.stderr
-            if result.returncode == 0:
-                st.session_state.pop("deck_compatibility_audit", None)
+            output = vocab_result.stdout + "\n" + vocab_result.stderr
+            if vocab_result.returncode == 0:
                 st.success(_("✅ 本地词表更新完成。", "✅ Local vocabulary update completed."))
             else:
                 st.error(_("❌ 本地词表更新失败，原文件保持不变。", "❌ Local vocabulary update failed; the original file is unchanged."))
@@ -3428,28 +3534,24 @@ elif menu == _("🗃️ 资产与卡组管理", "🗃️ Assets & Decks"):
 
         with st.expander(_("🧪 卡组兼容性预检", "🧪 Deck Compatibility Preflight")):
             st.caption(_(
-                "检查主卡组、额外卡组与 Side Deck 是否存在于当前 cards.cdb 和 V4 权威词表。主/额外异常会退出 BO1 抽样；仅 Side 异常只会警告，不会影响当前单局训练",
-                "Checks Main, Extra, and Side cards against cards.cdb and the V4 vocabulary. Main/Extra failures exclude a deck from BO1 sampling; Side-only failures warn without affecting current single-duel training.",
+                "检查卡库、V4 词表及内核需要的 Lua 脚本。非灵摆通常怪兽可无脚本。主卡组或额外卡组缺少资源时退出 BO1 抽样，仅备牌缺少资源时仍可进行 BO1 对局",
+                "Checks the card database, V4 vocabulary and Lua scripts required by the engine. Non-Pendulum Normal Monsters can be used without a script. Missing Main or Extra resources exclude the deck from BO1 sampling. Side-only issues allow BO1 play.",
             ))
             if st.button(_("扫描全部卡组", "Scan All Decks"), key="scan_deck_compatibility"):
                 with st.spinner(_("正在扫描卡组...", "Scanning decks...")):
-                    st.session_state["deck_compatibility_audit"] = (
-                        deck_utils.audit_deck_directory(
-                            deck_root,
-                            cdb_path=os.path.join(PROJECT_ROOT, "cards.cdb"),
-                            vocabulary_path=os.path.join(
-                                PROJECT_ROOT,
-                                "card_vocab.json",
-                            ),
-                        )
-                    )
+                    import sqlite3
+                    try:
+                        st.session_state["deck_compatibility_audit"] = scan_deck_compatibility(deck_root)
+                    except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+                        st.session_state.pop("deck_compatibility_audit", None)
+                        st.error(_("卡组预检失败", "Deck preflight failed") + f" · {error}")
             deck_audit = st.session_state.get("deck_compatibility_audit")
             if deck_audit is not None:
                 invalid_decks = [record for record in deck_audit if not record["valid"]]
                 side_warnings = [
                     record
                     for record in deck_audit
-                    if record["valid"] and not record.get("full_valid", True)
+                    if record.get("unsupported_side_codes") or record.get("missing_side_script_codes")
                 ]
                 st.metric(
                     _("V4 可用卡组", "V4-compatible decks"),
@@ -3467,6 +3569,9 @@ elif menu == _("🗃️ 资产与卡组管理", "🗃️ Assets & Decks"):
                                 ),
                                 _("未支持卡密", "Unsupported codes"): ", ".join(
                                     str(code) for code in record["unsupported_codes"]
+                                ),
+                                _("主/额外缺少脚本", "Missing Main/Extra scripts"): ", ".join(
+                                    f"c{code}.lua" for code in record.get("missing_script_codes", [])
                                 ),
                             }
                         )
@@ -3489,11 +3594,14 @@ elif menu == _("🗃️ 资产与卡组管理", "🗃️ Assets & Decks"):
                                     str(code)
                                     for code in record["unsupported_side_codes"]
                                 ),
+                                _("备牌缺少脚本", "Missing Side scripts"): ", ".join(
+                                    f"c{code}.lua" for code in record.get("missing_side_script_codes", [])
+                                ),
                             }
                         )
                     st.info(_(
-                        f"另有 {len(side_warnings)} 副卡组仅 Side Deck 含未支持卡；当前 BO1 仍可使用。",
-                        f"{len(side_warnings)} additional decks contain unsupported Side cards only; current BO1 use remains available.",
+                        f"{len(side_warnings)} 副卡组的备牌缺少资源，BO1 可用性取决于主卡组和额外卡组",
+                        f"{len(side_warnings)} decks have missing Side resources. BO1 eligibility depends on the Main and Extra Deck.",
                     ))
                     st.dataframe(side_records, width="stretch", hide_index=True)
 
@@ -3701,6 +3809,18 @@ elif menu == _("🗃️ 资产与卡组管理", "🗃️ Assets & Decks"):
 
     # --- 3. 全局环境调度 (Global Weights - 分类+大滑块版) ---
     with tab_global:
+        pending = st.session_state.pop("config_preset_deck_pools_pending", None)
+        if pending is not None:
+            try:
+                deck_utils.apply_deck_pool_preset("./decks", pending)
+                load_arena_deck_catalog.clear()
+                for name in list(st.session_state):
+                    if name.startswith(("g_w_", "vsld_")):
+                        del st.session_state[name]
+                st.success(_("已保存卡池权重与虚拟池配方", "Saved pool weights and virtual pool recipes"))
+            except (ValueError, TypeError, OSError) as error:
+                st.error(str(error))
+        config_presets.render_controls(st, _, "deck_pools", lambda: deck_utils.export_deck_pool_preset("./decks"))
         st.markdown("### ⚖️ " + _("全局训练环境调度台", "Global Training Environment Weights"))
         st.info(_("此面板控制 AI 最终遇到哪一个环境池。为了方便管理，已将环境按来源分类。上方的大滑块可一键覆盖同类别的所有权重。", "Control environment probabilities. Pools are grouped by source. Use master sliders to bulk apply weights."))
         
@@ -3712,7 +3832,7 @@ elif menu == _("🗃️ 资产与卡组管理", "🗃️ Assets & Decks"):
         v_pools = []
         if os.path.exists(virtual_file):
             try:
-                with open(virtual_file, 'r') as f: v_pools = list(json.load(f).keys())
+                with open(virtual_file, 'r', encoding='utf-8-sig') as f: v_pools = list(json.load(f).keys())
             except: pass
             
         all_candidates = subdirs + v_pools
@@ -3723,7 +3843,7 @@ elif menu == _("🗃️ 资产与卡组管理", "🗃️ Assets & Decks"):
             current_g_weights = {}
             if os.path.exists(global_file):
                 try:
-                    with open(global_file, 'r') as f: current_g_weights = json.load(f)
+                    with open(global_file, 'r', encoding='utf-8-sig') as f: current_g_weights = json.load(f)
                 except: pass
             
             # 🌟 为池子分类
@@ -4625,23 +4745,88 @@ elif menu == _("👁️ 全息读心回放", "👁️ Holographic Replay"):
     if not json_files:
         st.info(_("暂无录像文件。请先在竞技场生成对局。", "No replay files found."))
     else:
-        c_file, c_space = st.columns([2, 1])
+        c_file, c_play, c_speed = st.columns([4, 1, 2], vertical_alignment="bottom")
+        previous_file = st.session_state.get("replay_loaded_file")
+        if st.session_state.get("replay_file_picker") not in json_files:
+            st.session_state.replay_file_picker = previous_file if previous_file in json_files else json_files[0]
         with c_file:
             sel_file = st.selectbox(_("📂 选择录像文件", "Select Replay File"), json_files,
-                format_func=lambda path: os.path.relpath(path, PROJECT_ROOT),
+                key="replay_file_picker", format_func=os.path.normpath,
                 help=_("同时列出普通竞技场与独立模仿评测录像，路径区分批次及候选/基线。", "Includes ordinary Arena and independent imitation evaluation replays, distinguished by batch and candidate/baseline path."))
         
-        with open(sel_file, "r", encoding="utf-8") as f:
-            try: replay_data = json.load(f)
-            except Exception: replay_data = {}
-            
+        file_stat = os.stat(sel_file)
+        file_signature = (sel_file, file_stat.st_mtime_ns, file_stat.st_size)
+        document = st.session_state.get("replay_document")
+        if document is None or document["signature"] != file_signature:
+            from decision_evaluation import replay_evaluation_summary
+            with open(sel_file, encoding="utf-8") as replay_stream:
+                try:
+                    replay_data = json.load(replay_stream)
+                except (ValueError, UnicodeError):
+                    replay_data = {}
+            if not isinstance(replay_data, dict):
+                replay_data = {}
+            retry_spans = greedy_replay_retry_spans(replay_data)
+            skipped = {i for start, (end, _) in retry_spans.items() for i in range(start + 1, end)}
+            document = {"signature": file_signature, "data": replay_data,
+                        "summary": replay_evaluation_summary(replay_data), "retry_spans": retry_spans,
+                        "visible_steps": [i for i in range(len(get_replay_frames(replay_data))) if i not in skipped]
+                                         if retry_spans else ()}
+            st.session_state.replay_document = document
+        replay_data = document["data"]
         replay_frames = get_replay_frames(replay_data)
-        if not replay_frames:
-            st.warning(_("录像格式过旧或损坏。", "Replay is empty or old format."))
-        else:
-            max_steps = len(replay_frames) - 1
-            sync_replay_session(st.session_state, sel_file, max_steps)
-            
+        max_steps = max(0, len(replay_frames) - 1)
+        sync_replay_session(st.session_state, sel_file, max_steps)
+        def on_speed_change():
+            if st.session_state.is_playing:
+                st.session_state.replay_tick_due = time.monotonic() + st.session_state.slider_play_speed
+
+        speed = c_speed.slider(_("⏱️ 播放间隔（秒）", "⏱️ Playback interval (seconds)"), 0.5, 5.0, 1.5, 0.5,
+                               key="slider_play_speed", on_change=on_speed_change)
+
+        def toggle_play():
+            """在主页面启停计时器，开始后立即推进，再按设定间隔播放"""
+            at_end = st.session_state.replay_step == max_steps
+            if not st.session_state.is_playing:
+                if at_end:
+                    set_replay_cursor(st.session_state, 0, max_steps)
+                st.session_state.replay_tick_due = time.monotonic() + (speed if at_end else 0)
+            st.session_state.is_playing = not st.session_state.is_playing
+
+        play_label = _("⏸️ 暂停播放", "⏸️ Pause") if st.session_state.is_playing else _("▶️ 自动播放", "▶️ Play")
+        c_play.button(play_label, type="primary" if st.session_state.is_playing else "secondary",
+                      key="btn_toggle_play", disabled=max_steps == 0, on_click=toggle_play, **REPLAY_BUTTON_WIDTH)
+        interval = speed if st.session_state.is_playing else None
+
+        @st.fragment(run_every=interval)
+        def render_replay_player():
+            if not replay_frames:
+                st.warning(_("录像格式过旧或损坏。", "Replay is empty or old format."))
+                return
+            # 手动跳转中断播放时，让页面撤销已注册的计时器
+            if interval is not None and not st.session_state.is_playing:
+                st.rerun()
+            visible_steps = document["visible_steps"] if st.session_state.get("fold_replay_retries", True) else ()
+            if interval is not None:
+                now = time.monotonic()
+                deadline = st.session_state.replay_tick_due
+                if now + 0.025 >= deadline:
+                    target = adjacent_replay_step(st.session_state.replay_step, 1, max_steps, visible_steps)
+                    set_replay_cursor(st.session_state, target, max_steps)
+                    st.session_state.replay_tick_due = max(deadline + interval, now + interval / 2)
+                    if target == max_steps:
+                        st.session_state.is_playing = False
+                        st.rerun()
+
+            # 定时片段可能更换执行线程，每次在当前线程打开卡库并在重绘结束时关闭
+            replay_reader = CardReader(db_path=os.path.join(PROJECT_ROOT, 'cards.cdb'))
+            try:
+                render_replay_frame(replay_reader, visible_steps)
+            finally:
+                if replay_reader.conn is not None:
+                    replay_reader.conn.close()
+
+        def render_replay_frame(card_db_ui, visible_steps):
             # 提前注册透视开关状态，防止回收
             if "tgl_p1_hand" not in st.session_state: st.session_state.tgl_p1_hand = False
             if "tgl_p0_hand" not in st.session_state: st.session_state.tgl_p0_hand = True
@@ -4654,32 +4839,25 @@ elif menu == _("👁️ 全息读心回放", "👁️ Holographic Replay"):
             
             # --- 🎛️ 控制台 (绝对去重版) ---
             st.markdown("---")
-            ctrl1, ctrl2, ctrl3, ctrl4, ctrl5 = st.columns([1,1,1,2,5])
+            ctrl_prev, ctrl_next, ctrl_timeline = st.columns([1, 1, 7])
             
             def step_prev():
                 """回退一帧并暂停，同步滑块与预测图游标。"""
-                set_replay_cursor(st.session_state, st.session_state.replay_step - 1, max_steps)
+                set_replay_cursor(st.session_state, adjacent_replay_step(st.session_state.replay_step, -1, max_steps, visible_steps), max_steps)
                 st.session_state.is_playing = False
             def step_next():
                 """前进一帧并暂停，同步滑块与预测图游标。"""
-                set_replay_cursor(st.session_state, st.session_state.replay_step + 1, max_steps)
+                set_replay_cursor(st.session_state, adjacent_replay_step(st.session_state.replay_step, 1, max_steps, visible_steps), max_steps)
                 st.session_state.is_playing = False
-            def toggle_play():
-                """切换播放状态，不改变预测面板的显示偏好。"""
-                st.session_state.is_playing = not st.session_state.is_playing
             def on_slider():
                 """跳转到滑块选定帧并暂停播放。"""
                 st.session_state.replay_step = st.session_state.step_slider_widget
                 st.session_state.is_playing = False
-            
-            ctrl1.button(_("⏮️ 上一步", "⏮️ Previous"), key="btn_prev_step", on_click=step_prev, **REPLAY_BUTTON_WIDTH)
-            play_label = _("⏸️ 暂停播放", "⏸️ Pause") if st.session_state.is_playing else _("▶️ 自动播放", "▶️ Play")
-            ctrl2.button(play_label, type="primary" if st.session_state.is_playing else "secondary", key="btn_toggle_play", on_click=toggle_play, **REPLAY_BUTTON_WIDTH)
-            ctrl3.button(_("⏭️ 下一步", "⏭️ Next"), key="btn_next_step", on_click=step_next, **REPLAY_BUTTON_WIDTH)
 
-            play_speed = ctrl4.slider("⏱️ 播放间隔", 0.5, 5.0, 1.5, 0.5, label_visibility="collapsed", key="slider_play_speed")
+            ctrl_prev.button(_("⏮️ 上一步", "⏮️ Previous"), key="btn_prev_step", on_click=step_prev, **REPLAY_BUTTON_WIDTH)
+            ctrl_next.button(_("⏭️ 下一步", "⏭️ Next"), key="btn_next_step", on_click=step_next, **REPLAY_BUTTON_WIDTH)
             if max_steps > 0:
-                st.slider(_("时间轴", "Timeline"), 0, max_steps, format=_("第 %d 步", "Step %d"), label_visibility="collapsed", key="step_slider_widget", on_change=on_slider)
+                ctrl_timeline.slider(_("时间轴", "Timeline"), 0, max_steps, format=_("第 %d 步", "Step %d"), label_visibility="collapsed", key="step_slider_widget", on_change=on_slider)
             else:
                 st.caption(_("该录像仅包含一个有效帧。", "This replay contains one frame."))
                 
@@ -4691,9 +4869,19 @@ elif menu == _("👁️ 全息读心回放", "👁️ Holographic Replay"):
             t_col5.toggle("🔄 P1 翻转180°", key="tgl_rotate_p1")
             t_col6.toggle(_("📊 P1 置信度", "📊 P1 Confidence"), key="tgl_p1_confidence")
 
+            if document["retry_spans"]:
+                st.toggle(_("略过贪心回放中的重复回退", "Skip repeated greedy retries"), value=True, key="fold_replay_retries",
+                          help=_("保留首次尝试与后续改选。拖动时间轴可查看任意原始帧。",
+                                 "Keeps the first attempt and the changed choice. Seek to any raw frame on the timeline."))
+                retry = document["retry_spans"].get(st.session_state.replay_step)
+                if retry:
+                    end, repeats = retry
+                    start = st.session_state.replay_step + 1
+                    st.caption(_(f"相同选择与回退又重复 {repeats} 次，共 {end - start} 步（原始第 {start}–{end - 1} 步）",
+                                 f"Same choice and return repeated {repeats} more times across {end - start} steps (raw {start}–{end - 1})."))
             step_data = replay_frames[st.session_state.replay_step]
             from replay_evaluation_ui import render_replay_evaluations
-            render_replay_evaluations(replay_data, st.session_state.replay_step, _)
+            render_replay_evaluations(replay_data, st.session_state.replay_step, _, summary=document["summary"])
             state = get_replay_frame_state(replay_data, step_data)
             replay_decklists = get_replay_decklists(replay_data)
             api_lang = "sc" if lang == "🇨🇳 中文" else "en"
@@ -5223,38 +5411,27 @@ elif menu == _("👁️ 全息读心回放", "👁️ Holographic Replay"):
                         f"replay_option_table::{sel_file}::"
                         f"{st.session_state.replay_step}"
                     )
-                    table_event = st.dataframe(
+                    def select_preview_option():
+                        st.session_state.replay_preview_option_index = get_selected_replay_option_index(
+                            st.session_state.get(option_table_key), len(df_data))
+                        st.session_state.is_playing = False
+
+                    st.dataframe(
                         df.style.apply(highlight_row, axis=1),
                         height=550,
                         hide_index=True,
                         key=option_table_key,
-                        on_select="rerun",
+                        on_select=select_preview_option,
                         selection_mode="single-row",
                         **REPLAY_DATAFRAME_WIDTH,
                     )
-                    selected_option_index = get_selected_replay_option_index(
-                        table_event,
-                        len(df_data),
-                    )
-                    if selected_option_index != preview_option_index:
-                        st.session_state.replay_preview_option_index = selected_option_index
-                        st.session_state.is_playing = False
-                        st.rerun()
                 elif not df.empty and frame_player == 1:
                     st.caption(_(
                         "P1 候选置信度表已隐藏；可使用顶部开关重新显示。",
                         "P1 confidence table is hidden; use the top toggle to show it.",
                     ))
 
-            if st.session_state.is_playing:
-                time.sleep(play_speed)
-                if st.session_state.replay_step < max_steps:
-                    # 滑块已经在本轮实例化，只推进逻辑游标并交给下一轮同步控件键。
-                    queue_replay_cursor(st.session_state, st.session_state.replay_step + 1, max_steps)
-                    st.rerun()
-                else:
-                    st.session_state.is_playing = False
-                    st.rerun()
+        render_replay_player()
 
 # ==========================================
 # 📉 模块 X：TensorBoard 训练流形图
@@ -5689,8 +5866,8 @@ elif menu == _("📦 模型部署与打包", "📦 Model Deployment"):
                                  "Supports Markdown, TXT, PDF and documentation images. Include linked pages and images. Imported Markdown supports local cross-page navigation; embedded HTML is not executed"))
                     optional_files['documents'] = render_deployment_content_picker('documents', 'gkg_content_documents', './model_docs')
                 with content_tabs[3]:
-                    st.caption(_("携带JSON、YAML、TOML等现有预设文件，支持导入后查看；本批不定义预设参数协议，也不自动应用训练、竞技场、联盟或卡池配置",
-                                 "Carry existing JSON, YAML, TOML and similar preset files for later viewing. This release does not define preset parameter schemas or automatically apply training, Arena, league or pool settings"))
+                    st.caption(_("从训练、竞技或全局环境权重页保存的 Core 配置可在接收方的同一页面应用。其他 JSON、YAML、TOML 预设可随包携带和查看",
+                                 "Core settings saved from Training, Arena or Global Weights can be applied on the corresponding page after import. Other JSON, YAML or TOML presets can be included and viewed"))
                     optional_files['presets'] = render_deployment_content_picker('presets', 'gkg_content_presets', './presets')
             optional_files = {category: files for category, files in optional_files.items() if files}
             st.session_state['deploy_optional_files'] = optional_files
@@ -6104,8 +6281,8 @@ elif menu == _("📦 模型部署与打包", "📦 Model Deployment"):
                             selected_text = st.selectbox(_("选择说明或预设文本", "Select a Note or Preset File"), viewable,
                                 key=f'gkg_imported_text_{imported_content["group"]}',
                                 format_func=lambda name: name.split('/' + imported_content['group'] + '/', 1)[-1],
-                                help=_("使用现有文档查看器打开UTF-8文本，Markdown支持本地相对链接；预设只展示原文，不会应用参数",
-                                       "Open UTF-8 text in the existing document viewer. Markdown supports local relative links; presets are displayed as text without applying any parameters"))
+                                help=_("查看 UTF-8 文本与 Markdown 相对链接。要应用 Core 配置，请在对应的训练、竞技或全局环境权重页选择此文件",
+                                       "View UTF-8 text or follow local Markdown links. To apply a Core preset, select it on the Training, Arena or Global Weights page"))
                             if st.button(_("在文档查看器打开", "Open in Document Viewer"), key='gkg_open_imported_text'):
                                 st.query_params['doc'] = selected_text
                                 st.rerun()

@@ -281,7 +281,7 @@ Create cross-pool mixing recipes, allowing decks from different physical pools t
 
 - **Update Core Code**: Pull latest framework code from GitHub
 - **Update CDB, Exact Vocabulary & Scripts**: Sync `cards.cdb` and `script/` from MyCard/official repos plus the cross-machine authoritative `card_vocab.json` from Galatea
-- **Deck Compatibility Preflight**: Report `.ydk` files containing cards absent from CDB or not yet numbered by the authoritative vocabulary; files remain on disk but temporarily leave training/Arena random pools
+- **Deck Compatibility Preflight** checks the database, V4 vocabulary and Lua scripts required by the engine. Scripts can reside in `script/` or `script/official/`. Alternate artwork uses the ID requested by the engine. Non-Pendulum Normal Monsters can be used without a script. A missing Main or Extra resource excludes the deck from BO1 sampling. Side Deck issues appear separately
 
 #### Advanced Options
 
@@ -426,12 +426,11 @@ Use **Trajectory & Imitation Files** to inspect, download or remove entire batch
 
 Full deck lists are post-game audit metadata only. They are never exposed to the Arena model and do not change training observations.
 
-Enable “Record AI prediction curves” in Arena to show both models' independent win/loss/draw probabilities and remaining-transition estimates in logged games, separately from actual outcomes. These reflect AI understanding, not actual win rates; PPO value is not a win probability. Full PTH is required, while standard ONNX still returns logits/value. See [interpretation and cost](core_trajectories_en.md#evaluation-semantics).
+With a full PTH, enable **Record AI prediction curves** in Arena to plot win probability, draw probability and predicted remaining transition events, each from the model seat’s own view. The standard ONNX artifact provides action logits and a value estimate. A fourth chart shows the mean squared error of the predicted opponent style when the seat uses a full PTH with a trained style head and the opponent’s opening deck is known. Select individual charts to display up to two per row. Clear all four to keep just the readings below. The dashed line marks the current raw frame. Dots mark each seat’s latest recorded prediction at or before that frame. Each seat has its own row of values with source steps and a separate terminal comparison. Older replays display the predictions stored in the file. [Prediction semantics](core_trajectories_en.md#evaluation-semantics) · [Curves and playback](core_trajectories_en.md#prediction-curves-and-playback-position)
 
-A persistent toggle shows new model-side predictions on each recorded event/decision snapshot through
-pauses and seeks. Localized charts include a playback cursor, source markers, snapshot timing and coverage
-diagnostics; legacy recordings retain their original decision predictions without recomputation.
-See [curves and playback](core_trajectories_en.md#prediction-curves-and-playback-position).
+Style error is recorded when that seat’s model makes a decision, including a chain response during the opponent’s turn. Between decisions, the reading shows the step of the last prediction. It stays blank until the seat’s first prediction. For older replays, the viewer filters style points by the recorded actor and decision source. Outcome probabilities and remaining length retain their recorded sampling times.
+
+Playing, pausing and stepping refresh only the replay area and retain the prediction toggle and playback position. Greedy replays skip recognized repeated cancellations or deselections by default, keeping the first attempt and the changed choice. Turn off **Skip repeated greedy retries** to play every frame, or seek directly to any original frame on the timeline. Charts and saved recordings retain their original frame numbers.
 
 ![Holographic Replay](图片/全息回放.png)
 
@@ -472,8 +471,9 @@ Shared content can be imported independently without installing models, vocabula
 Decks enter package-prefixed physical pools for their original directories. Holographic JSON joins the
 existing replay list; raw files enter `replays/imported/`. Notes and presets use
 `deploy_packages/imported/<group>/` with a traceable `contents.json`. Identical files are reused;
-different existing content is never overwritten. Presets are carried and viewed without applying
-training/Arena parameters; importing replays does not start learning. New deck pools follow current
+different existing content is never overwritten. After import, open the training, Arena, WindBot controlled duel or pool page to apply a matching Core JSON preset. Other preset attachments can be viewed as text. [Configuration presets](deployment_packages_en.md#sharing-configuration-presets)
+
+New deck pools follow current
 weight rules, adjustable in Asset Management. See the [GKG 4/5 guide and reader contract](deployment_packages_en.md).
 
 ---
@@ -864,7 +864,7 @@ in the unified replay list.
 
 The first Imitation tab checks the input, reconstructs trajectories when needed, extracts examples and splits the dataset. Validation uses distinct complete games from the same teachers by default. You can also hold out executors. Existing full captures can be used directly. Storage groups files by source and batch. [Expert sample interface](core_trajectories_en.md#3152-expert-samples-from-complete-verified-traces)
 
-Open **Optional WindBot Controlled Duel** in Arena to run native RuleBot/V4 opponents or WindBot mirrors. Each BO1 saves a raw capture with optional independent replay verification.
+Open **Optional WindBot Controlled Duel** in Arena to run native RuleBot/V4 opponents or WindBot mirrors. Each BO1 saves a raw capture with optional independent replay verification. This panel can save and apply a `windbot_arena` preset. Read the available executors on the receiving machine. Decks referenced by the native side can be imported as YDK attachments from the same GKG5 package. [Matching bundled decks](deployment_packages_en.md#matching-bundled-decks-to-local-sources)
 
 Read/refresh local executor and compatible-model lists, then select entries from dropdowns with immediate side-type updates. Native opponents may follow the Bot build or reuse weighted/physical/virtual/single-deck Arena sources; WindBot keeps its fixed build. Optional Holographic Replay records both sides and board events for the existing viewer, with optional native-model state-prediction curves. External/rule actions have no model confidence, and WindBot win-rate curves are not fabricated.
 

@@ -208,9 +208,10 @@ class OpponentStyleLearner:
         }
 
     def _loss_metrics(self, states, samples, positions, reference, *, predictor=None):
-        """按局等权计算误差与无观察基线，分时段各局至多一项"""
+        """在全部和每个阶段内分别按局等权计算预测与盲均值误差"""
         targets = samples['targets'][samples['target_indices'][positions]]
-        _, groups, counts = samples['episode'][positions].unique(return_inverse=True, return_counts=True)
+        episodes = samples['episode'][positions]
+        _, groups, counts = episodes.unique(return_inverse=True, return_counts=True)
         weights = counts[groups].float().reciprocal()
         device = next(self.head.parameters()).device
         predictor = self.head if predictor is None else predictor
@@ -231,7 +232,11 @@ class OpponentStyleLearner:
         for name, mask in scopes.items():
             metrics[f'{name}_Rows'] = rows = int(mask.sum())
             if rows:
-                w = weights[mask] if name in ('All', 'Nonmirror') else torch.ones(rows)
+                if name in ('All', 'Nonmirror'):
+                    w = weights[mask]
+                else:
+                    _, ids, sizes = episodes[mask].unique(return_inverse=True, return_counts=True)
+                    w = sizes[ids].float().reciprocal()
                 w = w / w.sum()
                 metrics[f'{name}_MSE'] = mse = torch.dot(w, measured[mask]).item()
                 if reference_error is not None:
@@ -285,8 +290,8 @@ class OpponentStyleLearner:
             if torch.isfinite(grad_norm):
                 self.optimizer.step()
                 self.update_steps += 1
-                games = samples['episode'][fit_positions].unique().tolist()
-                # 本轮局数超过窗口时等距取局，避免基线全来自最后合并的 Worker
+                # 盲基线仅来自原来按局等距抽到的拟合对局，额外补的稀有构筑不会改变基准
+                games = samples['reference_episodes'].tolist()
                 if len(games) > self.REFERENCE_GAMES:
                     games = [games[(2 * i + 1) * len(games) // (2 * self.REFERENCE_GAMES)]
                              for i in range(self.REFERENCE_GAMES)]
@@ -1355,7 +1360,7 @@ class PPOTrainer:
         self.writer.add_text('Opponent_Style_Details/Round', f'```json\n{payload}\n```', self.iteration)
 
     def _fit_opponent_style_round(self, total_steps):
-        """在 PPO 临时张量释放后固定当期参数，同时重算目标、基线和稀疏可见状态"""
+        """在 PPO 临时张量释放后固定当期参数，重算目标、基线与分阶段抽样的可见状态"""
         catalog = self.opponent_deck_catalog
         learner = self.opponent_style_learner
         model = getattr(self.agent.net, '_orig_mod', self.agent.net)
@@ -1370,19 +1375,21 @@ class PPOTrainer:
             'Registered_Rows': sum(end - start for start, end, _, _ in catalog.episodes),
             'Labeled_Rows': sum(end - start for start, end, _, i in catalog.episodes if i in labeled),
             'Unique_Decks': len(catalog.profiles), 'Labeled_Decks': len(labeled),
+            'Eligible_Games': sum(i in labeled for _, _, _, i in catalog.episodes),
             'Reference_Games': len(previous), 'Skipped_Nonfinite': 0, 'Skipped_No_PPO_Update': 0,
         }
         if len(labeled) > 1:
             # 每种本轮构筑等权，度量目标向量相对本轮中心的逐维均方距离
             current = torch.stack([targets[catalog.profiles[i].profile_id] for i in sorted(labeled)])
             metrics['Distinct_Deck_Dispersion'] = current.var(dim=0, unbiased=False).mean().item()
+        save_round = self.iteration % 10 == 0
         samples = catalog.style_samples(targets, self.deck_profile_catalog,
-                                       self.merged_memory.get('deck_profile_index'), iteration=self.iteration)
+                                       self.merged_memory.get('deck_profile_index'),
+                                       iteration=self.iteration, evaluate=save_round)
         rows = samples['rows']
-        metrics.update(Planned_States=len(rows), Observed_States=0, Fit_Games=0)
+        metrics.update(Planned_States=len(rows), Observed_States=0, Fit_Games=0, Fit_Decks=0)
         for name in OpponentStyleLearner.SCOPES:
             metrics[f'{name}_Rows'] = 0
-        save_round = self.iteration % 10 == 0
         film = getattr(model, 'opponent_policy_film', None)
         if film is not None:
             metrics.update(Policy_FiLM_Evaluated=0, Policy_FiLM_Published=0)
@@ -1394,18 +1401,13 @@ class PPOTrainer:
             if int(rows.min()) < 0 or int(rows.max()) >= total_steps:
                 raise ValueError('对手风格样本索引超出本轮实际接纳区间')
             states = self._current_style_states(model, rows)
-            games = samples['episode'].unique()
-            heldout = torch.zeros_like(rows, dtype=torch.bool)
-            if save_round and len(games) > 1:
-                count = max(1, len(games) // 5)
-                # 在合并序列上均匀留出整局，各时点一起进出，至少留一局用于拟合
-                indices = ((torch.arange(count) * len(games) // count + self.iteration // 10)
-                           % len(games))
-                heldout = torch.isin(samples['episode'], games[indices])
-                metrics['Heldout_Games'] = count
+            heldout = samples['heldout']
+            if save_round:
+                metrics['Heldout_Games'] = samples['episode'][heldout].unique().numel()
             if learner is None:
                 self.opponent_style_learner = learner = OpponentStyleLearner(model.d_model, self.device)
-            metrics.update(Observed_States=len(states), Fit_Games=len(games) - metrics.get('Heldout_Games', 0))
+            metrics.update(Observed_States=len(states), Fit_Games=samples['episode'][~heldout].unique().numel(),
+                           Fit_Decks=samples['target_indices'][~heldout].unique().numel())
             heldout_positions = heldout.nonzero().flatten()
             metrics.update(learner.fit(states, samples, (~heldout).nonzero().flatten(),
                                        heldout_positions, reference, catalog))

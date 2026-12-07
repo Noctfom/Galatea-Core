@@ -4,6 +4,14 @@
 
 ---
 
+## [v3.18.2] - 2026-12-07
+
+- The training WebUI enables effective sample quota scheduling by default. Training, Arena, WindBot controlled duels and deck pool controls can export JSON settings as GKG5 preset attachments. When a user applies a preset on its page, local named deck sources take priority. The same package’s import receipt can resolve bundled YDK files. [Sharing configuration presets](deployment_packages_en.md#sharing-configuration-presets)
+- Resource sync validates the downloaded CDB, skips identical databases and retries short-lived Windows file locks. A persistent lock keeps the previous database and reports the problem. Deck preflight lists missing Lua scripts, and normal deck selection reuses the script index
+- Style-head fitting draws from up to 512 episode segments and 3,072 decision states per iteration, with up to nine points per long episode. Additional segments prioritize coverage of opponent builds. Nonmirror holdout uses the original evaluation points. [Style-head metrics](tensorboard_metrics_en.md)
+- Arena recording batches passive frames by seat and reuses the acting seat’s policy forward pass. The replay player fixes the length and style plots and supports individual chart selection with up to two charts per row. Greedy playback can skip repeated backtracking while preserving access to each raw frame
+- Autoplay keeps the selected game when another replay arrives. Playback updates the player region and opens and closes the card database connection on its rendering thread
+
 ## [v3.18.1] - 2026-12-03
 
 - The acting seat’s estimate of opponent deck style can condition action intent. Held-out nonmirror error governs which predictor the next rollout uses and how much it can change the policy. Advanced training settings include a predictor-only control. See the [network architecture](architecture_en.md#predicting-opponent-deck-style-during-play)

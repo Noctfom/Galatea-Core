@@ -89,6 +89,7 @@ def replay_evaluation_summary(replay):
 
     points = []
     frames = get_replay_frames(replay)
+    default_frame_type = 'decision' if frames is replay.get('decisions') else None
     coverage = {side: {'valid': 0, 'missing': 0, 'invalid': 0,
                        'first_frame': None, 'last_frame': None} for side in ('P0', 'P1')}
     reasons = {}
@@ -96,6 +97,10 @@ def replay_evaluation_summary(replay):
         if not isinstance(frame, dict):
             continue
         entries = list(_frame_evaluations(frame))
+        # 旧录像也可能在双席事件快照上保存风格值，只展示可确认的本席模型出招
+        actor = frame.get('player')
+        is_model_decision = (frame.get('frame_type', default_frame_type) == 'decision'
+                             and frame.get('source') == 'model' and type(actor) is int)
         for player, evaluation in entries:
             side = f'P{player}' if type(player) is int and player in (0, 1) else None
             values, reason = _validated_prediction(evaluation, player)
@@ -112,7 +117,8 @@ def replay_evaluation_summary(replay):
                 'snapshot_source': evaluation.get('snapshot_source', 'legacy_decision'),
             }
             style_mse = evaluation.get('opponent_style_mse')
-            if type(style_mse) in (float, int) and 0 <= style_mse < math.inf:
+            if (is_model_decision and actor == player
+                    and type(style_mse) in (float, int) and 0 <= style_mse < math.inf):
                 point['opponent_style_mse'] = style_mse
             points.append(point)
             stats = coverage[side]

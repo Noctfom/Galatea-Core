@@ -422,7 +422,11 @@ After PPO updates the policy for the iteration, the trainer encodes each distinc
 
 #### Predicting opponent deck style during play
 
-The predictor takes the acting player’s state representation, including their own deck, visible cards, prompt, and chain. The trainer recomputes selected states with the same post-update backbone that generated the targets. It selects up to 256 games per iteration and samples the seat’s first committed decision, one available decision from 2–64, and one from 65 onward. The latter two positions rotate. Games carry equal total weight in the loss. Both the state and target are detached. Only the independent predictor takes an optimizer step, at most once per iteration.
+The predictor reads the acting seat’s visible state, including its own deck, visible cards, prompt and chain. After PPO, the trainer recomputes both opening deck targets and sampled visible states using the same backbone. The independent predictor receives at most one optimizer step per iteration, with both state and target detached.
+
+The trainer selects up to 256 games at evenly spaced positions among the accepted game segments with a usable opening deck target. Every tenth iteration, it sets aside about a fifth of this group as whole-game holdouts. It uses additional fitting slots first for opponent decklists missing from the fit, then for other evenly spaced games. Fitting and evaluation together use at most 512 games and 3,072 decision states per iteration. Only fitting games from the original evenly spaced group supply decklists for the next blind reference. [Game selection and budget](../deck_trajectory.py#L328)
+
+Each fitting game contributes the seat’s first committed decision, up to four from decisions 2–64 and up to four from decision 65 onward. The trainer divides each available range into intervals and rotates the sampled position within each interval. Short and truncated games contribute only decisions that occurred. The budget covers every available phase in each selected game before distributing extra points across games in turn. Each game has equal weight in the overall and per-phase errors. Holdout games retain the first decision and one rotating point in each available later phase. [Sampling](../deck_trajectory.py#L397) · [Error weighting](../trainer.py#L210)
 
 The PTH stores the predictor, its optimizer and up to 64 recent training decklists. Normal resumes restore them. BC carries the current predictor forward. A weights-only PPO branch starts fresh optimizers. On migration from a frozen target, the style head learns in the new coordinate system and the policy follows its existing checkpoint resume rules. The PTH and the usual runtime resources suffice.
 
@@ -432,7 +436,7 @@ Every ten iterations the Trainer scores whole held-out nonmirror games. Adjustin
 
 The absolute scale increment and shift are each bounded by 0.10 times strength. Migration from an older PTH starts with zero output weights and zero strength. Normal resumes restore projection weights, the deployed predictor, strength and the training switch. The WebUI **Opponent style in policy** setting inherits the checkpoint by default and enables the feature for new training. Select predictor-only or use `train --no-opponent-style-film` for a matched control. Arena and historical opponents use the policy saved in their respective artifacts.
 
-Arena prediction recording can score a PTH with a trained style head from each model seat’s perspective when the opponent’s initial deck is known. Lower coordinate-wise mean squared error means a closer estimate of that checkpoint’s encoding of the full list. See the [TensorBoard metric guide](tensorboard_metrics_en.md#12-predicting-opponent-deck-style) for baselines and slices.
+When Arena records predictions, a PTH with a trained style head estimates the opponent’s style from its seat’s visible state at its own decisions. When the opponent’s opening Main and Extra Deck are known, the recording compares the prediction with the same model’s encoding of those decks. A lower mean squared error indicates a closer match. See the [TensorBoard metric guide](tensorboard_metrics_en.md#12-predicting-opponent-deck-style) for baselines and slices.
 
 ### V4 Player and Categorical Global State
 

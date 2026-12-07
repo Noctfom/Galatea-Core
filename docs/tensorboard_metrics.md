@@ -28,7 +28,7 @@
 - 文件位于 `runs/<模型前缀>_<启动日期-时间>/events.out.tfevents.*`。每次启动创建新目录；恢复训练继承 iteration 和 train_step，不保证横轴从零开始。前缀相同不代表模型 UUID 相同。
 - WebUI：**训练流形图 → 启动 TensorBoard**。标量在 Scalars，规划分布在 Histograms / Distributions，启动参数在 Text 的 `Configuration/PPO`。
 - 单独启动可用 `python -m tensorboard.main --logdir ./runs`。多次恢复训练的文件应先按 run 分开核对，再比较连续步数。
-- 入口源码：[SummaryWriter 与配置文本](../trainer.py#L993)、[WebUI TensorBoard 模块](../app.py#L5282)。
+- 入口源码：[SummaryWriter 与配置文本](../trainer.py#L998)、[WebUI TensorBoard 模块](../app.py#L5323)。
 
 ### 频率与统计单位
 
@@ -73,7 +73,7 @@
 
 ## 2. League：训练内对局胜率
 
-记录入口：[trainer.py 的采集统计](../trainer.py#L2087)；计数来源：[worker.py 对局结算](../worker.py#L1684)。对应方案：[联盟训练机制](architecture.md#联盟训练机制)、[竞技场固定基准与推理模式](features.md#启动与监控中枢)。
+记录入口：[trainer.py 的采集统计](../trainer.py#L2089)；计数来源：[worker.py 对局结算](../worker.py#L1684)。对应方案：[联盟训练机制](architecture.md#联盟训练机制)、[竞技场固定基准与推理模式](features.md#启动与监控中枢)。
 
 以下纵轴均为 **胜局数 / 计入该组的对局数**，范围 0～1。训练方只统计本局 train_p_id 的结果；First/Second 是训练方的先/后手座位，不是当前决策者身份。平局与非终局截断不计为胜，计入对局时会压低该组胜率；异常局回滚后不提交。
 
@@ -94,7 +94,7 @@
 
 ## 3. Rollout：采集结果与终止情况
 
-记录：[trainer.py](../trainer.py#L2119)。生成：[Worker 奖励与 GAE](../worker.py#L129)。对应方案：[训练流程](architecture.md#训练流程)、[PPO 更新控制](quickstart.md#ppo-更新控制)。
+记录：[trainer.py](../trainer.py#L2121)。生成：[Worker 奖励与 GAE](../worker.py#L129)。对应方案：[训练流程](architecture.md#训练流程)、[PPO 更新控制](quickstart.md#ppo-更新控制)。
 
 | 图表 | 纵轴与记录方式 | 走向与限制 |
 |---|---|---|
@@ -115,7 +115,7 @@
 
 ## 4. Auxiliary_Targets：标签覆盖与事件分布
 
-记录：[trainer.py 标签审计](../trainer.py#L2123)；计算：[summarize_auxiliary_targets](../auxiliary_targets.py#L357)；原事件：[event_history.py](../event_history.py#L326)。相关功能：[事件与公开提示](public_observations.md)、[网络与辅助目标](architecture.md#开局构筑与卡组编码)。
+记录：[trainer.py 标签审计](../trainer.py#L2125)；计算：[summarize_auxiliary_targets](../auxiliary_targets.py#L357)；原事件：[event_history.py](../event_history.py#L326)。相关功能：[事件与公开提示](public_observations.md)、[网络与辅助目标](architecture.md#开局构筑与卡组编码)。
 
 前四项分母是本轮合并的训练样本行数；后五项分母是其中 **NEXT_DECISION 标签有效的样本行数**。纵轴都是 0～1 的比例，不是预测准确率，不直接参与奖励。
 
@@ -135,7 +135,7 @@
 
 ## 5. Auxiliary_Train：结构化预测学习
 
-记录：[trainer.py 联合 Loss 与诊断](../trainer.py#L2719)；计算：[auxiliary_heads.py](../auxiliary_heads.py#L233)。相关功能：[辅助头与梯度隔离](architecture.md#开局构筑与卡组编码)。
+记录：[trainer.py 联合 Loss 与诊断](../trainer.py#L2812)；计算：[auxiliary_heads.py](../auxiliary_heads.py#L233)。相关功能：[辅助头与梯度隔离](architecture.md#开局构筑与卡组编码)。
 
 这里衡量的是**后果预测**：选定一个动作后，会不会取消、出现何类消息、改变多少资源，以及最后是否获胜、多久结束。这不是评判该动作“符不符合某个人工最优规则”，也不会把预测准确率加进对局奖励。
 
@@ -165,7 +165,7 @@
 
 ## 6. Planning：目标隐变量与策略接入
 
-记录：[trainer.py 规划诊断](../trainer.py#L2871)；计算：[goal_planner.py](../goal_planner.py#L196)；接入：[galatea_net.py](../galatea_net.py#L1189)。相关功能：[规划路径与训练边界](architecture.md#开局构筑与卡组编码)。
+记录：[trainer.py 规划诊断](../trainer.py#L2846)；计算：[goal_planner.py](../goal_planner.py#L196)；接入：[galatea_net.py](../galatea_net.py#L1189)。相关功能：[规划路径与训练边界](architecture.md#开局构筑与卡组编码)。
 
 这里衡量的是**当前局面的未来摘要**。与辅助头先给定已执行动作不同，规划器不预先读取这次实际选了哪个动作；它从场面和卡组条件提取对未来资源、终局和剩余长度有预测力的向量。相邻决策的一致性反映这个摘要是否延续，跨样本差异反映不同场面是否被区分。
 
@@ -205,7 +205,7 @@ Histograms 的值轴是张量数值，桶高是该区间的元素计数，叠层
 
 ## 7. Train：当前小批的 PPO 联合更新
 
-记录与计算：[trainer.py](../trainer.py#L2719)；偏移计算：[ppo_control.py](../ppo_control.py#L20)。对应方案：[PPO 框架](architecture.md#ppo-训练框架)、[KL 提前停止](architecture.md#kl-提前停止如何解读)。
+记录与计算：[trainer.py](../trainer.py#L2790)；偏移计算：[ppo_control.py](../ppo_control.py#L20)。对应方案：[PPO 框架](architecture.md#ppo-训练框架)、[KL 提前停止](architecture.md#kl-提前停止如何解读)。
 
 **Policy** 是“各合法动作的选择概率”，**Value** 是“当前状态的预计训练回报”，并不是胜率。GAE advantage（优势）估计一个已采样动作相对价值基线好或坏多少；策略更新提高正优势动作的概率、降低负优势动作的概率。价值头拟合的是 GAE 构建的回报目标，目标包含后续奖励和价值估计，不只是真实终局的 ±1。参数解释见 [PPO 更新控制](quickstart.md#ppo-更新控制)。
 
@@ -230,7 +230,7 @@ KL 衡量策略改变的幅度，不衡量改变后的优劣；低 KL 可能表�
 
 ## 8. PPO_Update：整轮更新控制与实际复用
 
-统计定义：[PPOUpdateAudit](../ppo_control.py#L47)；触发顺序：[trainer.py](../trainer.py#L2735)。相关功能：[PPO 训练框架](architecture.md#ppo-训练框架)、[KL 功能解释](architecture.md#kl-提前停止如何解读)。
+统计定义：[PPOUpdateAudit](../ppo_control.py#L47)；触发顺序：[trainer.py](../trainer.py#L2728)。相关功能：[PPO 训练框架](architecture.md#ppo-训练框架)、[KL 功能解释](architecture.md#kl-提前停止如何解读)。
 
 | 图表 | 纵轴与记录方式 | 走向与限制 |
 |---|---|---|
@@ -262,7 +262,7 @@ KL 衡量策略改变的幅度，不衡量改变后的优劣；低 KL 可能表�
 
 ## 9. Performance 与 Configuration
 
-记录：[collect_rollouts](../trainer.py#L1689)、[run_training_loop](../trainer.py#L2920)、[配置文本](../trainer.py#L993)。对应方案：[CPU/CUDA 中央推理](architecture.md#中央批量推理服务)、[CUDA 语义聚合边界](architecture.md#cuda-语义直接聚合)。
+记录：[collect_rollouts](../trainer.py#L1691)、[run_training_loop](../trainer.py#L2922)、[配置文本](../trainer.py#L998)。对应方案：[CPU/CUDA 中央推理](architecture.md#中央批量推理服务)、[CUDA 语义聚合边界](architecture.md#cuda-语义直接聚合)。
 
 | 图表/文本 | 纵轴或内容 | 走向与限制 |
 |---|---|---|
@@ -329,7 +329,7 @@ WindBot 单局启动时间含准备资源、启动进程和握手，已计入 `C
 
 ## 11. WindBot主训练对手指标
 
-启用 WindBot 训练对手时，主 PPO 的事件文件每轮记录一次该来源的对局统计。镜像与常规池按每局实际抽中的模式分开。`Configuration/WindBot` 中的 `mirror_probability` 是开局抽样概率，50% 也可以得到不同的完成局数。混合选法在配置中记为 `mixed`，逐局 CSV 用 `mirror` 或 `training-pool` 标识实际模式，包括已抽取模式的启动失败局。[统计汇总](../trainer.py#L1489) · [Worker 对局结算](../worker.py)
+启用 WindBot 训练对手时，主 PPO 的事件文件每轮记录一次该来源的对局统计。镜像与常规池按每局实际抽中的模式分开。`Configuration/WindBot` 中的 `mirror_probability` 是开局抽样概率，50% 也可以得到不同的完成局数。混合选法在配置中记为 `mixed`，逐局 CSV 用 `mirror` 或 `training-pool` 标识实际模式，包括已抽取模式的启动失败局。[统计汇总](../trainer.py#L1491) · [Worker 对局结算](../worker.py)
 
 | 图表/文本 | 纵轴与记录方式 | 解释与限制 |
 |---|---|---|
@@ -379,7 +379,7 @@ WindBot 单局启动时间含准备资源、启动进程和握手，已计入 `C
 
 **策略何时开始采用预测。** 启用对手 FiLM 后，每逢第十轮且已完成有效 PPO 更新，在非镜像留出集上比较误差。需要至少 4 局、正且有限的留出构筑离散度和基线 MSE、有限的候选 MSE，并通过数值检查。首次只需候选 MSE 严格小于基线，相等时强度仍为零。已有生效预测器时，新头要同时优于旧头和基线才会替换。未达到评估条件时保留当前强度。
 
-在有效评估点，用候选与生效头中较低的 MSE 计算 `相对增益 = 1 − 较低 MSE / 基线 MSE`。目标强度限制在 0～1，实际强度每次最多向目标移动 0.125。假设初始强度为零、基线为 0.040、候选为 0.038，预测误差少 5%，下轮强度即为 0.05。每维缩放增量和平移的绝对上限均为 0.005，实际作用还取决于已学投影与样本的 FiLM 掩码。如果两种预测都落后于基线，已开启的强度会逐次回落。技术启用允许单次微弱正增益。要判断是否可重复，可看多个评估点和固定构筑留出测试。[评估与发布](../trainer.py#L244) · [策略调制](../galatea_net.py#L352)
+在有效评估点，用候选与生效头中较低的 MSE 计算 `相对增益 = 1 − 较低 MSE / 基线 MSE`。目标强度限制在 0～1，实际强度每次最多向目标移动 0.125。假设初始强度为零、基线为 0.040、候选为 0.038，预测误差少 5%，下轮强度即为 0.05。每维缩放增量和平移的绝对上限均为 0.005，实际作用还取决于已学投影与样本的 FiLM 掩码。如果两种预测都落后于基线，已开启的强度会逐次回落。技术启用允许单次微弱正增益。要判断是否可重复，可看多个评估点和固定构筑留出测试。[评估与发布](../trainer.py#L249) · [策略调制](../galatea_net.py#L352)
 
 | TensorBoard 标签 | 记录方式 |
 |---|---|
@@ -387,7 +387,7 @@ WindBot 单局启动时间含准备资源、启动进程和握手，已计入 `C
 | `Performance/Opponent_Style_Current_Target_Seconds` | 当前及参考开局牌表的编码秒数，在采集后记录 |
 | `Performance/Opponent_Style_Current_Fit_Seconds` | 抽样、重算状态、误差计算及拟合合计秒数，在采集后记录 |
 
-抽样只用于训练和验证预测头。启用调制后，每次策略前向都会用该席当前的可见状态计算风格估计，全局强度在两次评估之间固定。每局至多三个监督时点并不限制预测频率。长局有更多可能出现信息的时点，可结合 `*_Early_Rows`、`*_Middle_Rows`、`*_Late_Rows` 判断覆盖。[抽样位置](../deck_trajectory.py#L325) · [策略前向](../galatea_net.py#L1329)
+拟合与留出每轮合计最多 512 个对局片段、3,072 个状态。拟合可补入更多构筑，每局取首次已提交决策，并在中、晚段各取最多四点。留出局来自等距选取的最多 256 局，每局仍取首次决策及中、晚段各一点。盲基线的牌表也只取自等距队列中的拟合局。启用调制后，每次动作评分都从当时可见状态计算风格；强度在两次评估之间固定。[选局](../deck_trajectory.py#L328) · [取样](../deck_trajectory.py#L397) · [策略前向](../galatea_net.py#L1330)
 
 例如，若 `Heldout_Nonmirror_MSE_Gain` 从 −0.020 升到 −0.005，候选头正在缩小与盲均值的差距，首次启用仍需越过零线。如果只有晚段增益为正，先取同一批能打到晚段的对局比较早晚误差，以免把长局的构筑差异当成后期揭牌带来的改善。
 
@@ -397,19 +397,22 @@ Text 的逐轮 JSON 字段说明如下。
 |---|---|
 | `Registered_Rows`、`Labeled_Rows`、`Unique_Decks`、`Labeled_Decks` | 已接纳且有对手牌表引用的决策数、其中可编码的决策数，以及去重前述两组牌表得到的构筑数 |
 | `Distinct_Deck_Dispersion` | 本轮各独特构筑到均值的逐维均方差，各构筑等权，至少两副才有值。接近零表示这批牌表的目标聚集；对比各轮时还要核对抽到的卡组 |
-| `Planned_States`、`Observed_States`、`Fit_Games` | 计划抽取的状态数、已重算的状态数和分入拟合的对局数。每轮最多 256 局，每局最多三个时点 |
-| `<范围>_Rows`、`<范围>_MSE` | 拟合前的状态数和误差。范围包括全部、非镜像及两者各自的早中晚阶段。汇总多个时点时每局等权 |
+| `Eligible_Games`、`Fit_Games`、`Fit_Decks` | 有目标可抽样的对局片段数、实际拟合的片段数和其中不同对手构筑数。比较 `Fit_Decks / Labeled_Decks` 可看构筑覆盖；拟合局数增加但覆盖持平时，新增样本主要是已有构筑的其他对局 |
+| `Planned_States`、`Observed_States` | 拟合和留出计划抽取的状态数、实际重算的状态数。用 `All_Rows / Fit_Games` 查看每个拟合局平均用了几个时点 |
+| `<范围>_Rows`、`<范围>_MSE` | 拟合前的状态数和误差。范围包括全部、非镜像及两者各自的早中晚阶段。每个范围内先求各局平均误差，再在有样本的局之间等权平均 |
 | `Reference_Games`、`<范围>_Reference_MSE`、`<范围>_MSE_Gain` | 用以前各轮最多 64 局拟合牌表，在本轮重新编码并取均值，得到完全不看局面的预测。增益等于基线误差减去预测误差，正值表示胜过这个常量。没有历史牌表时不绘制基线和增益 |
-| `Heldout_Games`、`Heldout_<范围>_*` | 每 10 轮有至少两局时，分出约五分之一整局，用本轮更新后的风格头测试。留出只针对本轮风格头，其对局仍可供 PPO 使用，相同构筑也可能在其他对局出现 |
+| `Heldout_Games`、`Heldout_<范围>_*` | 每 10 轮从等距队列留出约五分之一整局；队列至少需两局。用本轮更新后的风格头测试。留出只针对本轮风格头，其对局仍可供 PPO 使用，相同构筑也可能在其他对局出现 |
 | `Heldout_Nonmirror_Games`、`Heldout_Nonmirror_Deck_Dispersion` | 用来评估策略调制的非镜像留出局数、不同对手构筑目标的逐维方差均值 |
 | `Policy_FiLM_Evaluated`、`Policy_FiLM_Published` | 1 分别表示本轮有足够数据比较预测误差、已替换策略使用的预测器。预测器可保持原样而强度发生变化 |
 | `Policy_FiLM_Deployed_MSE`、`Policy_FiLM_Relative_Gain` | 前者为原生效预测器在本次非镜像留出集上的误差，后者为两份可用预测中较优者相对参考均值的误差降幅。独立对局的棋力需另行评测 |
 | `Policy_FiLM_Strength` | 下一轮策略调制强度，0 表示关闭，1 对应每个缩放增量和平移的绝对上限 0.10 |
 | `Update_Steps`、`Skipped_Nonfinite`、`Skipped_No_PPO_Update` | 预测器累计成功更新次数、非有限数值跳过标记、本轮无有效 PPO 更新而跳过的标记 |
 
-`Early` 为该席第一次已提交决策，`Middle` 在第 2～64 次中取一点，`Late` 在第 65 次及以后取一点。后两个位置逐轮轮换。优先结合 `Heldout_Nonmirror_MSE_Gain` 和同组 `Rows` 判断对新对局状态的预测，并分别比较各阶段。牌表编码的尺度、对手分布、可见信息和存活到后段的对局都会变化。正增益可以来自己方构筑与匹配分布的关系；对手风格预测有助于出招与否，仍需要独立棋力评估。
+`Early` 是首次已提交决策，`Middle` 是第 2～64 次，`Late` 是第 65 次及以后。拟合时中段约每 16 次、晚段约每 32 次决策分一个区间，各阶段最多四个区间，全轮状态预算可减少区间数。每个区间轮换取一点。留出集的各阶段每局至多贡献一点，可结合 `Heldout_Nonmirror_MSE_Gain` 和同组 `Rows` 判断跨局预测。牌表编码的尺度、对手分布和存活到后段的对局都会变化。正增益也可能反映己方构筑与匹配分布的关系，对出招的帮助仍需独立棋力评估。
 
 ## 附录：跨版本读取已有事件
+
+- 仅有三点监督的旧事件缺少 `Eligible_Games` 和 `Fit_Decks`。扩大拟合抽样后，`All_MSE`、各阶段拟合误差和行数都受构筑与时点变化影响。非镜像留出增益沿用原选局、取点、盲均值抽样和按局平均的口径；跨运行比较时仍应核对构筑分布和局数。
 
 - 早于 3.16.8 的事件可能重复计入截断，并将 Worker 预算结束的长度记为 1500。早于 3.17.1 的平均长度与平均奖励按 Worker 均值汇总，且平均奖励排除零均值 Worker。跨越这些边界时应分段比较。
 - 早于 3.15.6 的 WindBot 执行器标签合并镜像与常规池，缺来源的旧卡池记录无法事后准确拆分。较早的配置文本也可能缺运行参数，读取时将缺项视为未知。

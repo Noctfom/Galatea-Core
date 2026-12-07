@@ -626,6 +626,7 @@ class AIThoughtLogger:
         self.decklists = {}
         self.is_active = False
         self.recording_metadata = {}
+        self.frame_evaluator = None
 
     def start_recording(self):
         """开始一局新录像并清空上一局缓存。"""
@@ -635,6 +636,7 @@ class AIThoughtLogger:
         self.decklists = {}
         self.is_active = True
         self.recording_metadata = {}
+        self.frame_evaluator = None
 
     def set_recording_metadata(self, metadata):
         """添加轻量策略/轨迹身份，不混入模型观测"""
@@ -845,6 +847,9 @@ class AIThoughtLogger:
         """保存完整录像；没有有效帧时不创建空文件。"""
         if not self.is_active:
             return None
+        if self.frame_evaluator is not None:
+            self.frame_evaluator.flush()
+            self.frame_evaluator = None
         self.is_active = False
         if not self.thoughts:
             return None

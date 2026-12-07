@@ -6,10 +6,13 @@ CardReader 模块
 
 import sqlite3
 import os
+import threading
+from contextlib import closing
+from pathlib import Path
 from card_announcement import AnnouncementCard
 
 class CardReader:
-    def __init__(self, db_path='cards.cdb'):
+    def __init__(self, db_path='cards.cdb', *, snapshot=False):
         self.db_path = db_path
         self.conn = None
         self.cursor = None
@@ -21,9 +24,18 @@ class CardReader:
         
         if os.path.exists(db_path):
             try:
-                self.conn = sqlite3.connect(db_path)
+                if snapshot:
+                    # Windows 不允许替换仍有 SQLite 句柄的文件，长期读者持有一致的内存副本
+                    with closing(sqlite3.connect(Path(db_path).resolve().as_uri() + '?mode=ro', uri=True)) as source:
+                        self.conn = sqlite3.connect(':memory:')
+                        source.backup(self.conn)
+                else:
+                    self.conn = sqlite3.connect(db_path)
                 self.cursor = self.conn.cursor()
-            except:
+            except sqlite3.Error:
+                if self.conn is not None:
+                    self.conn.close()
+                    self.conn = None
                 print("⚠️ 无法连接 cards.cdb")
         else:
             print("⚠️ 未找到 cards.cdb")
@@ -174,7 +186,11 @@ class CardReader:
             print(f"⚠️ get_full_stats 解析异常: {e} (code={code})")
             return safe_fallback
 
-# 单例始终绑定项目资产，避免从其他工作目录启动时误读 CDB。
-card_db = CardReader(
-    db_path=os.path.join(os.path.dirname(os.path.abspath(__file__)), "cards.cdb")
+class _ThreadCardReader(CardReader, threading.local):
+    """每个访问线程独立持有只读卡片数据和查询缓存"""
+
+
+card_db = _ThreadCardReader(
+    db_path=os.path.join(os.path.dirname(os.path.abspath(__file__)), "cards.cdb"),
+    snapshot=os.name == 'nt',
 )

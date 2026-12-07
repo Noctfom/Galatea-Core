@@ -28,8 +28,9 @@ def training_catalog(*, diagnostics=None):
         if database.conn is None:
             raise RuntimeError(f"WindBot执行器扫描无法读取卡库: {deck_utils.DEFAULT_CDB_PATH}")
         vocabulary = get_default_card_vocabulary(deck_utils.DEFAULT_CARD_VOCAB_PATH)
+        missing_scripts = deck_utils.missing_card_scripts(deck_utils.DEFAULT_CDB_PATH)
         for name, entry in entries.items():
-            reason, unsupported = None, []
+            reason, unsupported, missing = None, [], []
             if not entry['deck_available']:
                 reason = 'missing_deck'
             else:
@@ -37,11 +38,12 @@ def training_catalog(*, diagnostics=None):
                 try:
                     raw_deck = load_deck(path)
                     checked = deck_utils.load_deck(str(path.parent), path.stem,
-                        card_database=database, vocabulary=vocabulary)
+                        card_database=database, vocabulary=vocabulary, missing_scripts=missing_scripts)
                     if checked is None or not checked.main:
                         reason = 'empty_deck'
                     elif not deck_utils.is_deck_compatible(checked):
-                        reason, unsupported = 'unsupported_cards', list(checked.invalid_codes)
+                        unsupported, missing = checked.invalid_codes, checked.missing_script_codes
+                        reason = 'unsupported_cards' if unsupported else 'missing_scripts'
                     else:
                         result[name] = dict(entry, deck=raw_deck)
                 except (OSError, ValueError) as error:
@@ -49,7 +51,8 @@ def training_catalog(*, diagnostics=None):
                     report['skipped'].append({'executor': name, 'reason': reason, 'detail': str(error)})
                     continue
             if reason:
-                report['skipped'].append({'executor': name, 'reason': reason, 'unsupported_codes': unsupported})
+                report['skipped'].append({'executor': name, 'reason': reason,
+                    'unsupported_codes': unsupported, 'missing_scripts': [f'c{code}.lua' for code in missing]})
         report['compatible'] = len(result)
         if diagnostics is not None:
             diagnostics.update(report)

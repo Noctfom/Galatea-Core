@@ -552,6 +552,70 @@ def install_deployment_content(stage_dir, project_root='.', *, selected_paths=No
     return dict(plan, installed=len(created_files), reused=sum(row['status'] == 'present' for row in plan['files']))
 
 
+def remap_gkg_preset_sources(source, section, settings, *, project_root='.'):
+    """按同包安装收据解析卡组引用，本机已有来源优先"""
+    from deck_utils import discover_arena_deck_catalog
+
+    root = Path(project_root).resolve()
+    imported = root / 'deploy_packages' / 'imported'
+    preset = Path(source).resolve()
+    if section not in ('arena', 'windbot_arena', 'deck_pools') or not preset.is_relative_to(imported):
+        return settings
+    parts = preset.relative_to(imported).parts
+    if len(parts) < 3 or parts[1] != 'presets':
+        return settings
+    group = parts[0]
+    receipt = json.loads((imported / group / 'contents.json').read_text(encoding='utf-8'))
+    if (receipt.get('group') != group or not any(r.get('category') == 'presets'
+            and r.get('destination') == preset.relative_to(root).as_posix() for r in receipt['files'])):
+        raise ValueError('所选预设不在本包的安装清单中 / preset missing from package receipt')
+    physical = discover_arena_deck_catalog(root / 'decks')['physical_pools']
+    installed = {}
+    for row in receipt['files']:
+        if row['category'] != 'decks':
+            continue
+        rel = PurePosixPath(row['relative_path'])
+        dest = PurePosixPath(row['destination'])
+        if (len(dest.parts) == 3 and dest.parts[0] == 'decks'
+                and dest.parts[1].startswith(f'GKG_{group}__')
+                and dest.stem in physical.get(dest.parts[1], ())):
+            label = rel.parent.name or '.'
+            installed.setdefault(label, {}).setdefault(dest.parts[1], set()).add(rel.stem)
+
+    def resolve_pool(name, deck=None):
+        if name in physical and (deck is None or deck in physical[name]):
+            return name
+        matches = [pool for pool, decks in installed.get(name, {}).items() if deck is None or deck in decks]
+        if len(matches) > 1:
+            raise ValueError(f'同包有多个同名来源，请在本机选择 / ambiguous packaged deck pool: {name}')
+        return matches[0] if matches else name
+
+    if section in ('arena', 'windbot_arena'):
+        result = settings.copy()
+        for key in (('p0_source', 'p1_source') if section == 'arena' else ('native_source',)):
+            kind, _, value = settings[key].partition(':')
+            if kind == 'physical':
+                result[key] = 'physical:' + resolve_pool(value)
+            elif kind == 'deck':
+                pool, _, deck = value.partition('/')
+                result[key] = f'deck:{resolve_pool(pool, deck)}/{deck}'
+        return result
+
+    recipes = settings['virtual_pools']
+
+    def remap_weights(weights, keep=()):
+        result = {}
+        for name, weight in weights.items():
+            dest = name if name in keep else resolve_pool(name)
+            if dest in result:
+                raise ValueError(f'卡池权重引用重复 / duplicate mapped pool: {dest}')
+            result[dest] = weight
+        return result
+
+    return {'virtual_pools': {name: remap_weights(weights) for name, weights in recipes.items()},
+            'global_weights': remap_weights(settings['global_weights'], keep=recipes)}
+
+
 def model_artifact_stem(model_prefix, iteration, bc_epochs=None):
     """根据已校验前缀和轮次生成一组模型产物的公共文件名"""
     validate_model_prefix(model_prefix)

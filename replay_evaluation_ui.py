@@ -9,73 +9,125 @@ def build_prediction_chart(points, step, frame_count, field, translate):
     import altair as alt
 
     _ = translate
-    probability = field == 'win_probability'
     style = field == 'opponent_style_mse'
+    peak = max(point[field] for point in points)
     if style:
         title = _('对手构筑风格误差（MSE）', 'Opponent deck style error (MSE)')
-        upper = max(1e-6, max(point[field] for point in points) * 1.05)
-        axis_format = '.3~g'
-    elif probability:
+        upper, axis_format, value_format = max(1e-6, peak * 1.05), '.3~g', '.4~g'
+    elif field == 'win_probability':
         title = _('AI 预测胜利概率', 'AI-predicted win probability')
-        upper, axis_format = 1, '.0%'
+        upper, axis_format, value_format = 1, '.0%', '.1%'
+    elif field == 'draw_probability':
+        title = _('AI 预测平局概率', 'AI-predicted draw probability')
+        upper = min(1, peak * 1.05) if peak else 1
+        axis_format = value_format = '.2~p'
     else:
         title = _('预计剩余转移事件数', 'Estimated remaining transitions')
-        upper = max(1, max(point[field] for point in points) * 1.05)
-        axis_format = ',.0f'
+        upper, axis_format, value_format = max(1, peak * 1.05), ',.0f', ',.1f'
     sources = {'message_mirror': _('已消费消息的场面镜像', 'Consumed-message state mirror'),
                'decision_query': _('决策点查询校准', 'Query-corrected decision state'),
                'legacy_decision': _('旧决策记录', 'Legacy decision recording')}
-    values = [dict(point, step=point['frame'] - 1,
-                   observation_scope=sources.get(point.get('snapshot_source'), _('记录快照', 'Recorded snapshot')))
-              for point in points]
-    if style:
-        # 同一模型席只连接相邻录像帧，中途缺失风格预测的区间留白
-        last_step = {}
-        segment_start = {}
-        for point in values:
-            side, current_step = point['perspective'], point['step']
-            if last_step.get(side) != current_step - 1:
-                segment_start[side] = current_step
-            point['segment_start'] = segment_start[side]
-            last_step[side] = current_step
-    current_sources = {(point['frame'], point['perspective'])
-                       for point in latest_replay_evaluations(points, step + 1).values() if point}
-    current = [point for point in values if (point['frame'], point['perspective']) in current_sources]
-    x = alt.X('step:Q', title=_('回放步数（从 0 开始，包含事件帧）',
-                                'Replay step (zero-based, including events)'),
-              scale=alt.Scale(domain=[0, max(1, frame_count - 1)], nice=False))
-    y = alt.Y(f'{field}:Q', title=title, scale=alt.Scale(domain=[0, upper], nice=False),
-              axis=alt.Axis(format=axis_format))
+    unknown_source = _('记录快照', 'Recorded snapshot')
+    values, current, last_step, segment_start = [], {}, {}, {}
+    for point in points:
+        side, source_step = point['perspective'], point['frame'] - 1
+        row = {'step': source_step, 'perspective': side, field: point[field],
+               'observation_scope': sources.get(point.get('snapshot_source'), unknown_source)}
+        if style:
+            # 该席缺少风格值时断开曲线
+            if last_step.get(side) != source_step - 1:
+                segment_start[side] = source_step
+            row['segment_start'] = segment_start[side]
+            last_step[side] = source_step
+        values.append(row)
+        if source_step <= step and (side not in current or source_step > current[side]['step']):
+            current[side] = row
+    x = alt.X('step:Q', title=_('回放步数', 'Replay step'),
+              scale=alt.Scale(domain=[0, max(1, frame_count - 1)], nice=False),
+              axis=alt.Axis(tickCount=4, tickMinStep=1))
+    y = alt.Y(f'{field}:Q', title=None, scale=alt.Scale(domain=[0, upper], nice=False),
+              axis=alt.Axis(format=axis_format, tickCount=4))
     color = alt.Color('perspective:N', title=_('预测视角', 'Prediction perspective'),
                       scale=alt.Scale(domain=['P0', 'P1'], range=['#0072B2', '#E69F00']),
-                      legend=alt.Legend(orient='bottom'))
+                      legend=alt.Legend(orient='bottom', direction='horizontal', title=None))
     tooltip = [
         alt.Tooltip('step:Q', title=_('来源步数', 'Source step'), format=',.0f'),
         alt.Tooltip('perspective:N', title=_('预测视角', 'Prediction perspective')),
-        alt.Tooltip('win_probability:Q', title=_('预测胜利', 'Predicted win'), format='.1%'),
-        alt.Tooltip('draw_probability:Q', title=_('预测平局', 'Predicted draw'), format='.1%'),
-        alt.Tooltip('loss_probability:Q', title=_('预测失败', 'Predicted loss'), format='.1%'),
-        alt.Tooltip('remaining_events:Q', title=_('预计剩余事件', 'Estimated remaining events'), format=',.1f'),
+        alt.Tooltip(f'{field}:Q', title=title, format=value_format),
         alt.Tooltip('observation_scope:N', title=_('快照来源', 'Snapshot source')),
     ]
-    if style:
-        tooltip.append(alt.Tooltip(f'{field}:Q', title=title, format='.4~g'))
-    # 显式内联数据兼容超过 5,000 个预测点的长局，不修改 Altair 全局数据转换器
-    line = alt.Chart(alt.Data(values=values)).mark_line(point=alt.OverlayMarkDef(size=10)).encode(
+    line = alt.Chart().mark_line(point=alt.OverlayMarkDef(size=20 if style else 8)).encode(
         x=x, y=y, color=color, order=alt.Order('step:Q'), tooltip=tooltip)
     if style:
         line = line.encode(detail=alt.Detail('segment_start:N'))
-    highlights = alt.Chart(alt.Data(values=current)).mark_point(size=95, filled=True).encode(
+    highlights = alt.Chart(alt.Data(values=list(current.values()))).mark_point(size=65, filled=True).encode(
         x=x, y=y, color=color, tooltip=tooltip)
     cursor = alt.Chart(alt.Data(values=[{'step': step}])).mark_rule(
         color='#D55E00', strokeDash=[5, 4], strokeWidth=2).encode(
         x=x, tooltip=[alt.Tooltip('step:Q', title=_('当前播放步数', 'Current replay step'), format=',.0f')])
-    return (line + highlights + cursor).properties(height=210 if probability else 170)
+    # 只拟合宽度，图例和坐标文字在绘图区之外布局，避免短图的纵轴被压成零像素
+    return alt.layer(line, highlights, cursor, data=alt.Data(values=values)).properties(
+        title=alt.TitleParams(text=title, anchor='start'), height=148,
+        autosize=alt.AutoSizeParams(type='fit-x', contains='padding'),
+        usermeta={'embedOptions': {'renderer': 'canvas'}})
 
 
-def render_replay_evaluations(replay, step, translate):
-    """持续展示双方最近预测及来源，暂停、步进和事件帧不隐藏面板"""
+def _render_prediction_charts(summary, style_points, latest, latest_styles, step, translate):
+    """每份录像和语言只生成一份固定图表数据，播放时移动游标和双席来源点"""
     import inspect
+    import pyarrow as pa
+    import streamlit as st
+
+    fields = {
+        'win_probability': translate('胜利概率', 'Win probability'),
+        'draw_probability': translate('平局概率', 'Draw probability'),
+        'remaining_events': translate('剩余事件数', 'Remaining events'),
+    }
+    if style_points:
+        fields['opponent_style_mse'] = translate('对手风格误差', 'Opponent style error')
+    # 单独保存选择，切换到缺少风格数据的旧录像后仍能恢复偏好
+    preferences = st.session_state.setdefault('replay_curve_visibility', {})
+    visible = []
+    for (field, label), control in zip(fields.items(), st.columns(len(fields))):
+        preferences[field] = control.checkbox(label, value=preferences.get(field, True),
+                                              key=f'replay_show_curve_{field}')
+        if preferences[field]:
+            visible.append(field)
+
+    language = translate('zh', 'en')
+    cached = summary.get('_chart_cache')
+    if cached is None or cached[0] != language or not isinstance(cached[1], dict):
+        summary['_chart_cache'] = language, {}
+    charts = summary['_chart_cache'][1]
+    chart_api = inspect.signature(st.vega_lite_chart).parameters
+    size = {'width': 'stretch'} if 'width' in chart_api else {'use_container_width': True}
+    for start in range(0, len(visible), 2):
+        row = visible[start:start + 2]
+        for field, container in zip(row, st.columns(len(row))):
+            if field not in charts:
+                points = style_points if field == 'opponent_style_mse' else summary['points']
+                spec = build_prediction_chart(points, 0, summary['frame_count'], field, translate).to_dict()
+                data = pa.Table.from_pylist(spec.pop('data')['values'])
+                for name in ('perspective', 'observation_scope'):
+                    index = data.schema.get_field_index(name)
+                    data = data.set_column(index, name, data.column(index).dictionary_encode())
+                spec['layer'][1].pop('data')
+                charts[field] = data, spec
+            data, spec = charts[field]
+            current = latest_styles if field == 'opponent_style_mse' else latest
+            positions = [{'and': [{'field': 'perspective', 'equal': side},
+                                  {'field': 'step', 'equal': point['frame'] - 1}]}
+                         for side, point in current.items() if point is not None]
+            line, highlights, cursor = spec['layer']
+            layers = [line, dict(highlights, transform=[{'filter': {'or': positions} if positions else 'false'}]),
+                      dict(cursor, data={'values': [{'step': step}]})]
+            key = {'key': f'replay_prediction_{field}'} if 'key' in chart_api else {}
+            with container:
+                st.vega_lite_chart(data, spec=dict(spec, layer=layers), **size, **key)
+
+
+def render_replay_evaluations(replay, step, translate, *, summary=None):
+    """持续展示双方最近预测及来源，暂停、步进和事件帧不隐藏面板"""
     import streamlit as st
 
     _ = translate
@@ -85,34 +137,27 @@ def render_replay_evaluations(replay, step, translate):
                          '暂停或拖动时间轴不会关闭。圆点标出各方截至当前步的最近预测，虚线标出当前播放位置。',
                          'Stays open on pause or seek. Dots mark each side’s latest recorded prediction; the dashed line marks the current replay position.')):
         return
-    summary = replay_evaluation_summary(replay)
+    if summary is None:
+        summary = replay_evaluation_summary(replay)
     points = summary['points']
     style_points = [point for point in points if 'opponent_style_mse' in point]
+    style_sides = {point['perspective'] for point in style_points}
     metadata = replay.get('recording_metadata') or {}
     continuous = isinstance(metadata, dict) and metadata.get('evaluation_sampling') == 'recorded_frames'
     st.caption(_(
-        'P0/P1 各按自己的可见信息预测，不是互补胜率。新录像对每个已记录事件/决策快照分别评估模型侧；事件点只用已消费消息维护的场面，不提前查询后续Core状态，动态属性以最近校准为准。旧录像仍只显示原有预测。剩余长度是动作转移事件数，不是回合数。',
-        'P0/P1 use their own visible information, not complementary win rates. New recordings evaluate model sides on each recorded event/decision snapshot. Events use consumed-message mirrors without querying ahead; dynamic attributes retain the latest correction. Old replays retain their original predictions. Length counts action transitions, not turns.'))
+        '蓝色为 P0，橙色为 P1。每席根据自己的可见信息预测。横轴从第 0 步开始，包含事件帧；剩余长度以转移事件计。',
+        'Blue shows P0 and orange shows P1. Each seat predicts from its own visible information. The timeline starts at step 0 and includes events. Remaining length counts transitions.'))
+    latest = latest_replay_evaluations(points, step + 1)
+    latest_styles = latest_replay_evaluations(style_points, step + 1)
+    if style_points:
+        st.caption(_('风格误差只在该席模型实际出招时画点。两次出招之间，读数保留上次预测的步数。',
+                     'Style error is plotted at that seat’s model decisions. Between decisions, the reading shows the step of its last prediction.'))
     if points:
-        chart_args = {'width': 'stretch'} if 'width' in inspect.signature(st.altair_chart).parameters else {'use_container_width': True}
-        # 旧版 Streamlit 不支持图表 key；不为显示修补提高环境版本下限
-        keyed_charts = 'key' in inspect.signature(st.altair_chart).parameters
-        charts = [('win_probability', points), ('remaining_events', points)]
-        if style_points:
-            charts.append(('opponent_style_mse', style_points))
-        for field, chart_points in charts:
-            if field == 'opponent_style_mse':
-                st.caption(_('每个点比较该席根据当时可见局面预测的风格向量，与同一模型从对手完整开局主卡组和额外卡组算出的风格向量。纵轴为逐维平方误差的平均值，越低表示越接近该模型的开局表示。不同模型的表示空间可能不同。',
-                             'Each point compares the style predicted from this seat’s visible state with the same model’s encoding of the opponent’s opening Main and Extra Deck. Lower mean squared error means closer agreement within this model. Different models can have different representation spaces.'))
-            key_args = {'key': f'replay_prediction_{field}'} if keyed_charts else {}
-            st.altair_chart(build_prediction_chart(chart_points, step, summary['frame_count'], field, _),
-                            **chart_args, **key_args)
+        _render_prediction_charts(summary, style_points, latest, latest_styles, step, _)
     else:
         st.info(_('该录像没有有效状态预测。需在竞技场启用预测记录；旧录像不会自动补算。',
                   'No valid state predictions. Enable prediction recording in Arena; old replays are not retroactively evaluated.'))
 
-    latest = latest_replay_evaluations(points, step + 1)
-    latest_styles = latest_replay_evaluations(style_points, step + 1)
     frames = get_replay_frames(replay)
     models = metadata.get('models', {}) if isinstance(metadata, dict) else {}
     for side, point in latest.items():
@@ -129,18 +174,23 @@ def render_replay_evaluations(replay, step, translate):
             continue
         source_step = point['frame'] - 1
         age = step - source_step
-        st.caption(_(f'来源：第 {source_step} 步；' + ('当前步的预测。' if age == 0 else f'沿用此前预测，距当前 {age} 帧。'),
-                     f'Source: step {source_step}; ' + ('prediction at this step.' if age == 0 else f'previous prediction, {age} frames ago.')))
-        columns = st.columns(3)
+        st.caption(_(f'胜平负和长度预测来自第 {source_step} 步' + ('（当前步）' if age == 0 else f'（距当前 {age} 帧）'),
+                     f'Outcome and length predictions from step {source_step}' + (' (current step)' if age == 0 else f' ({age} frames ago)')))
+        columns = st.columns(4 if style_points else 3)
         columns[0].metric(f'{side} ' + _('AI 预测胜利概率', 'AI-predicted win probability'), f"{point['win_probability']:.1%}")
-        columns[1].metric(f'{side} ' + _('AI 预测平局概率', 'AI-predicted draw probability'), f"{point['draw_probability']:.1%}")
+        draw = point['draw_probability']
+        draw_text = f'{draw * 100:.2g}%' if 0 < draw < 0.0005 else f'{draw:.1%}'
+        columns[1].metric(f'{side} ' + _('AI 预测平局概率', 'AI-predicted draw probability'), draw_text)
         columns[2].metric(f'{side} ' + _('预计剩余转移事件', 'Estimated remaining transitions'), f"{point['remaining_events']:.1f}")
         style_point = latest_styles[side]
         if style_point:
             style_step = style_point['frame'] - 1
-            st.metric(f'{side} ' + _(f'对手构筑风格误差（第 {style_step} 步）',
-                                     f'Opponent style MSE (step {style_step})'),
-                      f"{style_point['opponent_style_mse']:.4g}")
+            source = (_(f'本步决策 · 第 {style_step} 步', f'current decision · step {style_step}')
+                      if style_step == step else _(f'上次预测于第 {style_step} 步', f'last predicted at step {style_step}'))
+            columns[3].metric(f'{side} ' + _(f'对手构筑风格误差（{source}）', f'Opponent style MSE ({source})'),
+                              f"{style_point['opponent_style_mse']:.4g}")
+        elif side in style_sides:
+            columns[3].metric(f'{side} ' + _('对手构筑风格误差（尚无本席预测）', 'Opponent style MSE (no prediction yet)'), '—')
         actual = replay_evaluation_actual(frames[source_step], int(side[1:]))
         if isinstance(actual, dict):
             outcome = actual.get('outcome')
@@ -150,6 +200,9 @@ def render_replay_evaluations(replay, step, translate):
                 f"{side} actual terminal reference (not a prediction): {result}; {actual.get('remaining_events', '?')} transitions remained from the source step."))
 
     with st.expander(_('ℹ️ 预测覆盖与曲线空白说明', 'ℹ️ Prediction coverage and gaps')):
+        if style_points:
+            st.caption(_('构筑误差比较该席在当前可见局面下的风格预测与同一模型编码的对手完整开局主卡组和额外卡组。逐维均方误差（MSE）越小，预测越接近该模型对实际构筑的表示。',
+                         'Deck style error compares the prediction from this seat’s visible state with the same model’s encoding of the opponent’s opening Main and Extra Deck. A smaller mean squared error (MSE) means a closer match.'))
         if continuous:
             st.caption(_('本录像逐帧记录模型侧状态预测，未记录数统计该模型侧应有但缺失的帧；RuleBot/WindBot 侧不计算。不会用未来值或终局答案补曲线。',
                          'This replay records model-side state predictions per frame. Missing counts refer to expected but absent model-side frame predictions, excluding RuleBot/WindBot. Future values and actual outcomes never fill gaps.'))

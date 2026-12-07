@@ -1,6 +1,6 @@
 # GKG packages: shared content and import contract
 
-> Applies to Galatea-Core v3.16.7. This is the user guide and public container contract for community tools and Link readers. Model Protocol V4, Checkpoint3 and the network are unchanged.
+> Applies to Galatea-Core v3.18.2. Community tools and Link readers can use the public container contract in this guide.
 
 ## Choosing a format
 
@@ -22,15 +22,35 @@ ONNX; use [ONNX maintenance in Resource Sync](code_semantics_en.md#onnx-engine-u
 
 1. Open Model Deployment and choose model files from one UUID pool
 2. Expand Optional Shared Content, enable the required categories and read a local source directory. Select directories or individual files; overlapping selections are deduplicated
-3. Include linked pages and images with documentation. Presets may use existing JSON, YAML, TOML and similar files; this release defines no preset parameter schema
+3. Include linked pages and images with documentation. Core pages export reusable JSON presets. YAML, TOML and other supported preset files can be shared as readable attachments
 4. Check the attachment count and GKG4/5 indicator, then generate the local package
 5. Unpack into staging and select models, semantic maintenance components and shared files independently. Attachments start unselected; choose entire categories or individual files
 
 Attachment-only import does not install models, vocabulary, runtime semantics or resumable sources.
 After import, Recently Imported Notes and Presets opens the existing document viewer. UTF-8 Markdown
-supports local links and images; other preset text is displayed verbatim. No training, Arena, league,
-temperature or pool parameters are applied. Imported Markdown does not execute embedded HTML.
+supports local links and images. Other preset text is displayed verbatim. Import saves the preset. Apply a Core configuration from the corresponding page as described below. Imported Markdown does not execute embedded HTML.
 Open PDFs and larger attachments locally; text preview is limited to 4 MiB.
+
+## Sharing configuration presets
+
+Open **Import / export these settings** on the training, Arena, WindBot controlled duel or deck pool page and click **Save current settings to preset library**. The JSON is saved under `presets/` in the project and can then be downloaded. The packager can then include it in a GKG5 package under the `presets` category.
+
+After importing the preset attachment, open its corresponding page, select the imported file and choose to apply it. A standalone Core JSON preset can also be uploaded there.
+
+| Page | JSON `section` | Effect of applying |
+|---|---|---|
+| Main training | `training` | Fills the training form for this session. Review local models, pools and parameters before starting the Trainer |
+| Arena | `arena` | Fills the Arena form for this session. Choose local resources and use the start button to begin the duel |
+| WindBot controlled BO1 | `windbot_arena` | Fills executor names, opponent type, native deck source, model decision policy, game count, seed and other duel options. Read the local executors, check the native model selection and start the duel |
+| Deck pool controls | `deck_pools` | Replaces the local global weights table and virtual pool recipes. Virtual pools keep their names. Physical pools referenced in a recipe are matched as described below. Share deck files through `decks` |
+
+The JSON uses `format: "galatea.core.config"`, `version: 1`, a `section`, and a `settings` object. Recipients choose models, external programs and machine-specific paths on their own system. Ordinary YAML, TOML, TXT and other supported preset files remain readable as text.
+
+### Matching bundled decks to local sources
+
+Suppose an Arena preset names `Albaz/Build.ydk`. An exact match for that pool and deck on the receiving machine takes priority. If the deck is missing, select the imported preset in Core. Its package receipt can map the original pool and filename to a unique installed path such as `decks/GKG_…/Build.ydk`. A preset that selects a whole physical pool uses the local pool of the same name first, then a unique pool installed from the same package. If the sender included only part of the pool, or the recipient imported only part, that installed pool offers just those decks.
+
+Arena reports unavailable or ambiguous sources. Pool control presets also match physical sources referenced by global weights and virtual recipes. A reference with no local pool or corresponding attachment can be kept for later installation. Standalone JSON uploads have no package receipt. Select the preset from the imported package to use its deck mappings.
 
 ## Import locations
 
@@ -45,13 +65,12 @@ These rules govern attachments; model, root-asset and attachment import is not o
 | `replays` | `content/replays/holographic/Game1.json` | `ai_thoughts/GKG_<group>_<path-id>_<name>.json`, joining the existing replay list |
 | `replays` | `content/replays/raw/link_captures/duel.core.jsonl.gz` | `replays/imported/<group>/link_captures/duel.core.jsonl.gz`, preserving original bytes |
 | `documents` | `content/documents/README.md` | `deploy_packages/imported/<group>/documents/README.md`, preserving relative document directories |
-| `presets` | `content/presets/deployment.yaml` | `deploy_packages/imported/<group>/presets/deployment.yaml`, stored and viewed only |
+| `presets` | `content/presets/deployment.yaml` | `deploy_packages/imported/<group>/presets/deployment.yaml`. Core JSON presets can be applied from their corresponding page |
 
 Deck import does not overwrite `global_weights.json` or `virtual_pools.json`. New physical pools follow
 existing default weight rules and may enter subsequent random sampling; adjust them in Asset Management.
 Imported YDK suffixes are normalized to lowercase for the existing loader; receipts retain original archive paths.
-Existing deck preflight still determines CDB/vocabulary compatibility. Carrying deck files does not expand
-model observations or independently teach new cards.
+The Asset Management preflight checks the local CDB, vocabulary and required Lua scripts.
 
 Storing raw recordings does not add parsers for every extension. The existing replay workflow still decides
 whether a recording is supported and complete enough for conversion or imitation. Import neither starts
@@ -143,5 +162,4 @@ through `optional_files`; the packager does not silently scan and include other 
 
 Link can use this ZIP/JSON contract to display and selectively import attachments without running Core
 training or semantic generation. Its reader must recognize GKG4/5, retain model identity checks and
-verify content records/bytes; its own local destinations may differ. This release adds no Link preset
-application or change to Link's real-server protocol.
+verify content records against their bytes. Readers choose their own destinations and may display Core configuration JSON as a regular attachment.

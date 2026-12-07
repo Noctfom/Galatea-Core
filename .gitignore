@@ -21,6 +21,7 @@ system_logs/
 web_data/
 crash_report.txts
 deploy_packages/
+/presets/
 debug.log
 semantic_lookup_v1.npz
 semantic_lookup_v1.json

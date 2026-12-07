@@ -983,6 +983,12 @@ class GalateaEncoder:
         return {name: torch.from_numpy(value).unsqueeze(0) for name, value in arrays.items()}
 
     def encode(self, snapshot: GameSnapshot, player_id: int) -> dict:
+        state = self.encode_state(snapshot, player_id)
+        state.update(self.encode_actions(snapshot.valid_actions, snapshot, player_id))
+        return state
+
+    def encode_state(self, snapshot: GameSnapshot, player_id: int) -> dict:
+        """只编码本席局面，逐帧评估无需构造空的动作张量"""
         g = snapshot.global_data
         global_vec = self._encode_global_vector(g, player_id)
         player_context = self._encode_player_context(g, player_id)
@@ -1239,8 +1245,6 @@ class GalateaEncoder:
         # ==========================================
         # 3. 最终打包 (直接包装为 Tensor)
         # ==========================================
-        act_dict = self.encode_actions(snapshot.valid_actions, snapshot, player_id)
-
         # 哨兵雷达：在强转和 clip 之前，进行深度数值自检，绝不静默隐藏 Bug
         has_nan = np.isnan(card_feats).any()
         has_inf = np.isinf(card_feats).any()
@@ -1337,7 +1341,6 @@ class GalateaEncoder:
         base_dict.update(self._encode_transition_history(snapshot, player_id))
         base_dict.update(self._encode_public_observation(snapshot, player_id))
         base_dict.update(self._encode_current_context(snapshot, player_id))
-        base_dict.update(act_dict)
         return base_dict
 
 if __name__ == "__main__":

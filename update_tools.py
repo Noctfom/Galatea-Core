@@ -4,7 +4,9 @@
 # ==================================================================================
 
 import os
+import filecmp
 import subprocess
+import time
 import urllib.request
 import shutil
 import tempfile
@@ -132,8 +134,18 @@ def _download_cdb_atomically(url, target_path="cards.cdb"):
                     raise ValueError("remote cards.cdb exceeds the 1 GiB safety limit")
                 stream.write(chunk)
         read_card_codes_from_cdb(temporary_path)
-        os.replace(temporary_path, target)
-        temporary_path = None
+        if os.path.isfile(target) and filecmp.cmp(temporary_path, target, shallow=False):
+            return False
+        for attempt in range(6):
+            try:
+                os.replace(temporary_path, target)
+                temporary_path = None
+                return True
+            except PermissionError as error:
+                if getattr(error, 'winerror', None) not in (5, 32) or attempt == 5:
+                    raise PermissionError(f"无法替换 {target}，请检查目录写入权限，以及是否有其他程序占用卡库") from error
+                # 正在结束的预检或回放查询可能短暂持有文件
+                time.sleep(0.1 * (attempt + 1))
     finally:
         if temporary_path and os.path.exists(temporary_path):
             os.remove(temporary_path)
@@ -322,10 +334,10 @@ def update_data_and_scripts(
     cdb_path = "cards.cdb"
     print(f"📥 正在从萌卡官方拉取最新中文数据库...")
     try:
-        _download_cdb_atomically(resolve_github_download_url(cdb_url, github_mirror), cdb_path)
-        print("✅ 萌卡官方中文卡库下载并替换完成！")
+        changed = _download_cdb_atomically(resolve_github_download_url(cdb_url, github_mirror), cdb_path)
+        print("✅ 中文卡库已更新" if changed else "✅ 中文卡库已是最新")
     except Exception as e:
-        print(f"❌ 卡库下载失败 (请检查网络): {e}")
+        print(f"❌ 卡库同步失败: {e}")
         sync_errors.append(f"CDB: {e}")
 
     try:

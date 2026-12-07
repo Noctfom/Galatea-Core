@@ -72,6 +72,7 @@ def validate_training_config(
     clip_eps,
     ppo_epochs=DEFAULT_PPO_EPOCHS,
     target_kl=DEFAULT_TARGET_KL,
+    bind_protocol=True,
 ):
     """统一拒绝会导致模型构建或 PPO 训练失效的非法配置"""
     if not isinstance(net_config, dict):
@@ -82,7 +83,8 @@ def validate_training_config(
             raise ValueError(f"net_config is missing required key: {key}")
         _require_positive_integer(f"net_config.{key}", net_config[key])
 
-    apply_current_protocol_metadata(net_config)
+    if bind_protocol:
+        apply_current_protocol_metadata(net_config)
 
     if net_config["d_model"] % net_config["n_heads"] != 0:
         raise ValueError("net_config.d_model must be divisible by net_config.n_heads")

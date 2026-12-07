@@ -69,6 +69,20 @@ bash setup.sh --python /path/to/python --install-only
 
 ---
 
+### Refresh the WebUI after updating a running cloud machine
+
+Verify that the project directory contains a complete copy of the same source version. For a `cannot import name` error, try the exact import in a new terminal using the WebUI’s Python environment. For example, test the replay module with `python -c "from replay_utils import adjacent_replay_step; print(adjacent_replay_step.__module__)"`. If that also fails, check the uploaded directory, file versions and Python environment.
+
+Choose **Rerun** in the upper-right page menu or press `R` on the page. The project sets `server.fileWatcherType = "none"` in `.streamlit/config.toml` to avoid watching the entire resource tree. Python modules already imported by the WebUI process can remain in memory after a page rerun or browser refresh.
+
+If the import works in a new interpreter but the page still fails, open another terminal in the same project, activate the same environment and start a separate interface on a free port.
+
+```bash
+python -m streamlit run app.py --server.port 8502
+```
+
+Open port 8502 through your existing SSH tunnel or cloud provider’s port forwarding and check the running session in **Control & Logs**. This command starts only a WebUI process. The existing Trainer continues its current task. If you also replaced training source files, newly spawned workers may load the new code. Prepare upgrades in a separate directory when the entire training run must use one revision. [Streamlit page controls](https://docs.streamlit.io/develop/concepts/architecture/app-chrome)
+
 ## Sync Resources & Card DB
 
 Go to **🔄 Resource Sync Hub**:
@@ -293,7 +307,7 @@ The adjacent **Live Collection Config** tab adjusts allocation mode, league prop
 2. The current iteration keeps its settings. Refresh applied status to see the effective iteration or rejection reason
 3. A 100% mirror probability uses the bot's fixed deck; 0% uses the regular training pool; intermediate values mix per game. This does not alter WindBot's league probability
 
-**Allocate by valid sample quotas** is unchecked by default. Select it in Start Training or Live Collection Config; changes apply before the next collection:
+**Allocate by valid sample quotas** is checked by default in Start Training. Live Collection Config displays the running job’s allocation mode. Changes take effect at the next collection.
 
 - **Unchecked**: each worker retains its drawn opponent; league proportions are worker assignment probabilities
 - **Checked**: proportions target valid model-action rows. Workers are assigned by remaining quotas and observed samples per second, switching sources only between complete games. Rates start with equal estimates and are smoothed from game results

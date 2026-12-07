@@ -64,6 +64,20 @@ bash setup.sh --python /path/to/python --install-only
 `--python`或`GALATEA_PYTHON`可指定解释器，默认优先选择当前 PATH 中的 `python`，不会绕过已激活的环境改用系统 Python。若没有 Torch，默认沿 `requirements.txt` 和现有 pip 源安装；需要特定构建时优先手动安装，也可用 `GALATEA_TORCH_INDEX_URL=<目标wheel源> bash setup.sh --install-only`，该源只用于首次安装 Torch。已有 Torch 损坏或依赖与其版本冲突时停止，不自动覆盖。系统 Python 若受发行版保护，请先激活可写环境；脚本不会使用 `--break-system-packages`。缺少卡库／脚本时，安装模式沿用 `main.py update --data` 补齐，只读模式仅报告缺失。
 
 
+### 云端更新后刷新 WebUI
+
+先在项目根目录确认使用同一版本的完整源码。若页面提示 `cannot import name`，可用 WebUI 所用的 Python 在新终端中单独验证报错里的模块和名称。例如，回放模块的检查命令是 `python -c "from replay_utils import adjacent_replay_step; print(adjacent_replay_step.__module__)"`。若新解释器也报错，请核对上传目录、文件版本和当前 Python 环境。
+
+在页面右上角菜单选择 **Rerun**，或在页面上按 `R`，可重新执行页面。项目默认在 `.streamlit/config.toml` 中设置 `server.fileWatcherType = "none"`，避免监听整个资源目录。已载入的 Python 模块可能继续保存在 WebUI 进程内，即使浏览器已刷新。
+
+若新解释器能正常导入，而页面重跑后仍报错，在另一终端进入同一个项目目录、激活相同环境，然后启动独立界面：
+
+```bash
+python -m streamlit run app.py --server.port 8502
+```
+
+将云机的 8502 端口通过已有的 SSH 转发或云平台端口入口打开，在 **启动与监控中枢** 查看当前训练状态。这条命令只启动 WebUI，正在运行的 Trainer 可以继续工作。如果还覆盖了训练源码，后续新建的 Worker 可能载入新代码。需保持整次训练版本一致时，应在另一个目录准备升级。[Streamlit 页面控制](https://docs.streamlit.io/develop/concepts/architecture/app-chrome)
+
 ## 同步资源与卡库
 
 点击侧边栏进入 **🔄 资源同步中枢**：
@@ -283,7 +297,7 @@ WebUI 默认勾选“CUDA 图加速中央推理”，CLI 需显式追加
 2. 当前轮次继续使用原配置；下一轮采集前应用新值。点击“刷新生效状态”查看具体生效轮次或拒绝原因
 3. WindBot镜像100%使用对手的固定构筑，0%从常规训练池抽取，中间值逐局混合；此概率只作用于WindBot局，不改变联盟中WindBot的比例
 
-“按有效样本配额调度”默认不勾选，可在启动页或动态采集配置中选择，下一轮生效：
+训练启动页默认勾选「按有效样本配额调度」。动态采集配置显示当前运行的调度方式，对运行中任务的调整从下一轮采集生效。
 
 - **不勾选**：沿用每个Worker固定对手的概率抽选，联盟比例表示Worker抽选概率
 - **勾选**：联盟比例表示目标有效样本占比。根据剩余配额和观测到的每秒样本数分配Worker，完整对局结束后可换来源；没有历史吞吐时先用相同估计，随后逐局平滑更新

@@ -10,6 +10,7 @@ import time
 import random
 import sys
 import weakref
+from functools import cached_property
 
 from core_query import PUBLIC_CARD_QUERY_FLAGS, parse_legacy_card_query
 from selection_protocol import build_core_response_buffer
@@ -100,7 +101,6 @@ class GalateaEnv:
                 print(f"[galatea_env]⚠️ 无法添加 DLL 目录: {e}")
         
         self.lib = ctypes.cdll.LoadLibrary(self.dll_path)
-        self.cdb = sqlite3.connect(self.cdb_path)
         self.pduel = None
         self.query_card_success_count = 0
         self.query_card_error_count = 0
@@ -121,6 +121,11 @@ class GalateaEnv:
         self.query_buf = (ctypes.c_byte * 8192)()
         
         self.install_callbacks()
+
+    @cached_property
+    def cdb(self):
+        # 内核回调使用内存中的卡库，只有显式查询 SQLite 的调用方需要连接
+        return sqlite3.connect(self.cdb_path)
 
     def install_callbacks(self):
         """注册公开 Core 回调并以弱引用记录绑定，不保留额外环境"""

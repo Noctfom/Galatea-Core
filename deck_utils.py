@@ -6,6 +6,12 @@ import os
 import json
 import time
 import math
+import sqlite3
+from contextlib import closing
+from functools import lru_cache
+import tempfile
+import threading
+from pathlib import Path
 from dataclasses import dataclass
 from card_reader import card_db
 from card_vocab import get_default_card_vocabulary
@@ -15,6 +21,7 @@ _last_io_check = {'global': 0, 'virtual': 0}
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_CDB_PATH = os.path.join(PROJECT_ROOT, "cards.cdb")
 DEFAULT_CARD_VOCAB_PATH = os.path.join(PROJECT_ROOT, "card_vocab.json")
+DEFAULT_SCRIPT_DIR = os.path.join(PROJECT_ROOT, "script")
 
 class Deck:
     def __init__(self, name="Unknown"):
@@ -24,6 +31,8 @@ class Deck:
         self.side = []
         self.invalid_codes = []
         self.invalid_side_codes = []
+        self.missing_script_codes = []
+        self.missing_side_script_codes = []
 
     def to_spec(self, source=""):
         """转换为包含 Side Deck 的稳定外部卡组协议对象。"""
@@ -118,6 +127,98 @@ def _safe_weight(value):
     except (TypeError, ValueError):
         return 0.0
     return weight if math.isfinite(weight) and weight > 0.0 else 0.0
+
+
+_POOL_CONFIG_KEYS = ("virtual_pools", "global_weights")
+_pool_preset_lock = threading.RLock()
+
+
+def validate_deck_pool_preset(payload):
+    """核对采集实际读取的两张配置表，允许保留尚未安装的卡池名称"""
+    if not isinstance(payload, dict) or set(payload) != set(_POOL_CONFIG_KEYS):
+        raise ValueError("卡池预设需要 global_weights 和 virtual_pools 两张表")
+
+    def pool_name(name):
+        if not isinstance(name, str) or not name.strip() or "\x00" in name:
+            raise ValueError("卡池名称必须为非空文本")
+        return name
+
+    def weights(table):
+        if not isinstance(table, dict):
+            raise ValueError("卡池权重必须为名称和数值组成的表")
+        result = {}
+        for name, value in table.items():
+            if type(value) not in (int, float) or not 0 <= value <= 10:
+                raise ValueError(f"卡池 {name} 的权重必须在 0 到 10 之间")
+            result[pool_name(name)] = float(value)
+        return result
+
+    recipes = payload["virtual_pools"]
+    if not isinstance(recipes, dict):
+        raise ValueError("虚拟卡池配方必须为名称和配方组成的表")
+    return {"virtual_pools": {pool_name(name): weights(table) for name, table in recipes.items()},
+            "global_weights": weights(payload["global_weights"])}
+
+
+def _read_pool_config_files(deck_root):
+    files = {}
+    for key in _POOL_CONFIG_KEYS:
+        path = Path(deck_root) / f"{key}.json"
+        if path.is_symlink():
+            raise ValueError(f"卡池配置不能指向符号链接：{path.name}")
+        try:
+            files[key] = path.read_bytes()
+        except FileNotFoundError:
+            files[key] = None
+    return files
+
+
+def export_deck_pool_preset(deck_root):
+    """导出已保存的全局权重与虚拟池配方"""
+    with _pool_preset_lock:
+        files = _read_pool_config_files(deck_root)
+        return validate_deck_pool_preset({
+            key: json.loads(data.decode("utf-8-sig")) if data is not None else {}
+            for key, data in files.items()})
+
+
+def _replace_pool_config(path, data):
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as stream:
+            temp = Path(stream.name)
+            stream.write(data)
+        os.replace(temp, path)
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+
+
+def apply_deck_pool_preset(deck_root, payload):
+    """应用完整配置快照，写入失败时恢复已经替换的文件"""
+    config = validate_deck_pool_preset(payload)
+    root = Path(deck_root)
+    root.mkdir(parents=True, exist_ok=True)
+    with _pool_preset_lock:
+        original = _read_pool_config_files(root)
+        changed = {}
+        try:
+            for key in _POOL_CONFIG_KEYS:
+                data = (json.dumps(config[key], ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+                if original[key] == data:
+                    continue
+                target = root / f"{key}.json"
+                _replace_pool_config(target, data)
+                changed[key] = data
+        except OSError:
+            for key, data in reversed(changed.items()):
+                target = root / f"{key}.json"
+                if target.read_bytes() == data:
+                    if original[key] is None:
+                        target.unlink()
+                    else:
+                        _replace_pool_config(target, original[key])
+            raise
 
 
 def discover_arena_deck_catalog(ydk_dir="./decks"):
@@ -250,8 +351,8 @@ def _load_arena_deck_pick(catalog, pool_name, deck_name, range_kind, range_name)
         raise ValueError(f"竞技场卡组加载失败: {pool_name}/{deck_name}")
     if not is_deck_compatible(deck):
         raise DeckCompatibilityError(
-            f"竞技场卡组含未支持卡密: {pool_name}/{deck_name} -> "
-            f"{deck.invalid_codes[:8]}"
+            f"竞技场卡组不可用: {pool_name}/{deck_name}，未支持卡密 {deck.invalid_codes[:8]}，"
+            f"缺少脚本 {deck.missing_script_codes[:8]}"
         )
     return ArenaDeckPick(
         range_kind=range_kind,
@@ -336,6 +437,8 @@ def select_arena_deck(
         copied_deck.side = list(p0_pick.deck.side)
         copied_deck.invalid_codes = list(p0_pick.deck.invalid_codes)
         copied_deck.invalid_side_codes = list(p0_pick.deck.invalid_side_codes)
+        copied_deck.missing_script_codes = list(p0_pick.deck.missing_script_codes)
+        copied_deck.missing_side_script_codes = list(p0_pick.deck.missing_side_script_codes)
         return ArenaDeckPick(
             range_kind=p0_pick.range_kind,
             range_name=p0_pick.range_name,
@@ -406,7 +509,43 @@ def select_arena_deck_pair(
     )
     return ArenaDeckPair(p0=p0_pick, p1=p1_pick)
 
-def load_deck(base_dir, deck_name, *, card_database=None, vocabulary=None):
+def missing_card_scripts(cdb_path=DEFAULT_CDB_PATH, script_dir=DEFAULT_SCRIPT_DIR):
+    """按卡库和 Core 实际加载的两个脚本目录更新索引"""
+    cdb, scripts = Path(cdb_path).resolve(), Path(script_dir).resolve()
+    signature = []
+    for path in (cdb, scripts, scripts / 'official'):
+        try:
+            info = path.stat()
+            signature.append((info.st_ino, info.st_size, info.st_mtime_ns))
+        except FileNotFoundError:
+            signature.append(None)
+    return _missing_card_scripts(cdb, scripts, tuple(signature))
+
+
+@lru_cache(maxsize=4)
+def _missing_card_scripts(cdb, scripts, signature):
+    """按内核的原卡号与类型判定，为每张缺脚本的卡记录实际请求的脚本号"""
+    with closing(sqlite3.connect(cdb.as_uri() + '?mode=ro', uri=True)) as connection:
+        metadata = {code: (alias, card_type) for code, alias, card_type in
+                    connection.execute('SELECT id, alias, type FROM datas')}
+    available = set()
+    for directory in (scripts, scripts / 'official'):
+        if directory.is_dir():
+            with os.scandir(directory) as entries:
+                available.update(entry.name for entry in entries
+                                 if entry.name.endswith('.lua') and entry.is_file())
+    missing = {}
+    for code, (alias, _) in metadata.items():
+        # card_data::get_original_code 仅为相近异画号换名，混沌战士通常版是例外
+        original = alias if alias and abs(code - alias) < 20 and code != 5405695 else code
+        card_type = metadata.get(original, (0, 0))[1] or 0
+        if original and (not card_type & 0x10 or card_type & 0x1000000):
+            if f'c{original}.lua' not in available:
+                missing[code] = original
+    return missing
+
+
+def load_deck(base_dir, deck_name, *, card_database=None, vocabulary=None, missing_scripts=None):
     """根据名字加载卡组"""
     filepath = os.path.join(base_dir, f"{deck_name}.ydk")
     d = Deck(name=deck_name)
@@ -419,6 +558,8 @@ def load_deck(base_dir, deck_name, *, card_database=None, vocabulary=None):
     active_vocabulary = vocabulary or get_default_card_vocabulary(
         DEFAULT_CARD_VOCAB_PATH
     )
+    if missing_scripts is None:
+        missing_scripts = missing_card_scripts() if card_database is None else {}
 
     # 使用 errors='ignore' 防止因为奇怪字符导致崩溃
     with open(filepath, 'r', encoding='utf-8-sig', errors='ignore') as f:
@@ -452,6 +593,11 @@ def load_deck(base_dir, deck_name, *, card_database=None, vocabulary=None):
                         d.invalid_side_codes.append(raw_code)
                     else:
                         d.invalid_codes.append(raw_code)
+                scripts = d.missing_side_script_codes if current_section == 'side' else d.missing_script_codes
+                if raw_code in missing_scripts:
+                    scripts.append(missing_scripts[raw_code])
+                if code != raw_code and code in missing_scripts:
+                    scripts.append(missing_scripts[code])
                 if current_section == 'main': d.main.append(code)
                 elif current_section == 'extra': d.extra.append(code)
                 elif current_section == 'side': d.side.append(code)
@@ -460,14 +606,16 @@ def load_deck(base_dir, deck_name, *, card_database=None, vocabulary=None):
             
     d.invalid_codes = sorted(set(d.invalid_codes))
     d.invalid_side_codes = sorted(set(d.invalid_side_codes))
+    d.missing_script_codes = sorted(set(d.missing_script_codes))
+    d.missing_side_script_codes = sorted(set(d.missing_side_script_codes))
     return d
 
 
 def is_deck_compatible(deck, *, include_side=False):
     """判断所需卡组分区是否可用；BO1 默认不因未使用的 Side Deck 阻断"""
-    if not isinstance(deck, Deck) or deck.invalid_codes:
+    if not isinstance(deck, Deck) or deck.invalid_codes or deck.missing_script_codes:
         return False
-    return not include_side or not deck.invalid_side_codes
+    return not include_side or not (deck.invalid_side_codes or deck.missing_side_script_codes)
 
 
 def _load_random_compatible_deck(base_dir, names, rng=random):
@@ -490,6 +638,7 @@ def audit_deck_directory(
     *,
     cdb_path=DEFAULT_CDB_PATH,
     vocabulary_path=DEFAULT_CARD_VOCAB_PATH,
+    script_dir=DEFAULT_SCRIPT_DIR,
 ):
     """扫描全部物理卡组，为 WebUI 返回新卡兼容性报告"""
     from card_reader import CardReader
@@ -498,6 +647,7 @@ def audit_deck_directory(
     records = []
     if not os.path.isdir(root):
         return records
+    missing_scripts = missing_card_scripts(cdb_path, script_dir)
     audit_database = CardReader(db_path=os.path.abspath(cdb_path))
     audit_vocabulary = get_default_card_vocabulary(vocabulary_path)
     try:
@@ -520,6 +670,7 @@ def audit_deck_directory(
                     deck_name,
                     card_database=audit_database,
                     vocabulary=audit_vocabulary,
+                    missing_scripts=missing_scripts,
                 )
                 records.append(
                     {
@@ -532,6 +683,8 @@ def audit_deck_directory(
                         "full_valid": is_deck_compatible(deck, include_side=True),
                         "unsupported_codes": list(deck.invalid_codes),
                         "unsupported_side_codes": list(deck.invalid_side_codes),
+                        "missing_script_codes": deck.missing_script_codes,
+                        "missing_side_script_codes": deck.missing_side_script_codes,
                     }
                 )
     finally:

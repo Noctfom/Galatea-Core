@@ -7578,7 +7578,101 @@
       "7428507_E4",
       "9484285_E1",
       "96205925_E1",
-      "96205925_E2"
+      "96205925_E2",
+      "10000100_E1",
+      "10177359_E1",
+      "10177359_E2",
+      "12845564_E1",
+      "12845564_E3",
+      "12845564_E4",
+      "13450581_E3",
+      "17993053_E1",
+      "19832229_E1",
+      "19832229_E3",
+      "19832229_E4",
+      "19954877_E2",
+      "23133136_E1",
+      "24672129_E1",
+      "24780790_E1",
+      "26311506_E2",
+      "26311506_E4",
+      "27533198_E1",
+      "27533198_E2",
+      "27533198_E3",
+      "27855495_E1",
+      "28395288_E1",
+      "28395288_E2",
+      "29711214_E3",
+      "30316053_E3",
+      "31878592_E2",
+      "38578076_E1",
+      "38578076_E2",
+      "4040906_E2",
+      "4104784_E1",
+      "4104784_E2",
+      "42443968_E1",
+      "42443968_E2",
+      "42443968_E3",
+      "43382198_E1",
+      "43596329_E1",
+      "44504746_E1",
+      "44504746_E2",
+      "50071178_E2",
+      "50284408_E5",
+      "5059914_E3",
+      "51193716_E2",
+      "52123534_E2",
+      "52123534_E3",
+      "52915304_E3",
+      "52915304_E4",
+      "53038955_E1",
+      "53038955_E2",
+      "53038955_E3",
+      "5383983_E1",
+      "5383983_E2",
+      "5383983_E3",
+      "54083371_E1",
+      "54083371_E2",
+      "54261783_E1",
+      "56349876_E1",
+      "5837376_E1",
+      "58683667_E2",
+      "59128241_E1",
+      "59128241_E3",
+      "60344723_E1",
+      "63250533_E2",
+      "63928793_E2",
+      "63928793_E3",
+      "64740385_E1",
+      "64740385_E2",
+      "65116919_E1",
+      "65276253_E1",
+      "66701162_E2",
+      "6771402_E1",
+      "70777807_E4",
+      "79654215_E3",
+      "81839663_E2",
+      "82833574_E1",
+      "82833574_E2",
+      "85121747_E3",
+      "85804398_E1",
+      "88288421_E1",
+      "90249148_E1",
+      "90917401_E1",
+      "90917401_E3",
+      "91461780_E1",
+      "91461780_E2",
+      "91461780_E3",
+      "91488070_E1",
+      "92600528_E1",
+      "92990170_E1",
+      "92990170_E2",
+      "93545757_E3",
+      "95627840_E1",
+      "96749437_E1",
+      "99522650_E1",
+      "99522650_E3",
+      "99630221_E1"
     ],
     "sample_code": ""
   },
@@ -7757,7 +7851,8 @@
       "74631897_E1",
       "91002901_E4",
       "7894706_E1",
-      "54641720_E1"
+      "54641720_E1",
+      "26311506_E1"
     ],
     "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)Duel.RegisterFlagEffect(<PLAYER>,id,RESET_PHASE+<CONST>,<NUM>,<NUM>)end"
   },
@@ -7886,7 +7981,8 @@
       "94388754_E1",
       "96561011_E2",
       "99913726_E1",
-      "54725177_E1"
+      "54725177_E1",
+      "99522650_E2"
     ],
     "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>,<VAR>)=<VAR>:GetLabelObject()Duel.Release(<VAR>,REASON_SPSUMMON)end"
   },
@@ -8017,7 +8113,8 @@
       "94933468_E2",
       "96631852_E2",
       "97077563_E4",
-      "98273947_E3"
+      "98273947_E3",
+      "70777807_E2"
     ],
     "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)Duel.Destroy(<CARD>,REASON_EFFECT)end"
   },
@@ -8128,7 +8225,6 @@
       "32761286_E1",
       "33282498_E2",
       "33438666_E2",
-      "34294855_E1",
       "39049051_E2",
       "39699564_E2",
       "42741437_E1",
@@ -8704,7 +8800,8 @@
   },
   "CUSTOM_HASH_1340C55F": {
     "cards": [
-      "1295111_E2"
+      "1295111_E2",
+      "19832229_E2"
     ],
     "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>,<VAR>,og,lmat,min,max)=Duel.SelectMatchingCard(<PLAYER>,<FUNC>,<PLAYER>,<CONST>,<NUM>,<NUM>,<NUM>,nil,<VAR>,<PLAYER>,og,lmat)<VAR>:SetMaterial(mg)Duel.SendtoGrave(mg,REASON_MATERIAL+REASON_LINK)end"
   },
@@ -9057,7 +9154,9 @@
       "97648103_E2",
       "97795930_E3",
       "98153934_E3",
-      "45151304_E2"
+      "45151304_E2",
+      "31439641_E2",
+      "6771402_E4"
     ],
     "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)Duel.Remove(<CARD>,<CONST>,REASON_EFFECT)end"
   },
@@ -10385,12 +10484,6 @@
     ],
     "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)=Duel.GetFirstTarget()if<VAR>:IsFaceup()and<VAR>:IsRelateToEffect(<VAR>)then=Effect.CreateEffect(<CARD>)e1:SetType(EFFECT_<CONST>)e1:SetCode(EFFECT_CHANGE_LEVEL)e1:SetValue(<VAR>:GetLabel())e1:SetReset(RESET_EVENT+RESETS_STANDARD+RESET_PHASE+<CONST>)<VAR>:RegisterEffect(e1)end=Effect.CreateEffect(<CARD>)e2:SetType(EFFECT_<CONST>)e2:SetCode(EFFECT_CANNOT_SPECIAL_SUMMON)e2:SetProperty(EFFECT_FLAG_PLAYER_TARGET)e2:SetTargetRange(<NUM>,<NUM>)e2:SetTarget(<FUNC>)e2:SetReset(RESET_PHASE+<CONST>)Duel.RegisterEffect(e2,<PLAYER>)end"
   },
-  "CUSTOM_HASH_342D2B78": {
-    "cards": [
-      "19827717_E1"
-    ],
-    "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)=Duel.GetTurnCount()Duel.Hint(HINT_SELECTMSG,<PLAYER>,HINTMSG_ATOHAND)=Duel.SelectMatchingCard(<PLAYER>,aux.NecroValleyFilter(<FUNC>),<PLAYER>,<CONST>,<NUM>,<NUM>,<NUM>,nil,tid)if<VAR>:GetCount()thenDuel.SendtoHand(<VAR>,nil,REASON_EFFECT)Duel.ConfirmCards(<OPPO>,<VAR>)endend"
-  },
   "CUSTOM_HASH_EFB13B05": {
     "cards": [
       "19891310_E1"
@@ -10975,15 +11068,19 @@
       "76666602_E4",
       "95589901_E2",
       "95718355_E3",
-      "96540807_E3"
+      "96540807_E3",
+      "27855495_E3"
     ],
     "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)=<CARD><VAR>:RegisterFlagEffect(id,RESET_EVENT+RESETS_STANDARD+RESET_PHASE+<CONST>,<NUM>,<NUM>)end"
   },
-  "CUSTOM_HASH_34925643": {
+  "CUSTOM_HASH_9E46D8CA": {
     "cards": [
-      "2295831_E1"
+      "2295831_E1",
+      "35906693_E1",
+      "57734012_E1",
+      "97769122_E1"
     ],
-    "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)=<CARD>ifDuel.SelectYesNo(<PLAYER>,aux.Stringid(<NUM>,<NUM>))then=Effect.CreateEffect(<VAR>)e1:SetType(EFFECT_<CONST>)e1:SetCode(EFFECT_PUBLIC)e1:SetReset(RESET_EVENT+RESETS_STANDARD+RESET_PHASE+<CONST>1)<VAR>:RegisterEffect(e1)<VAR>:RegisterFlagEffect(<NUM>,RESET_PHASE+<CONST>1,EFFECT_FLAG_CLIENT_HINT,<NUM>,<NUM>,<NUM>)endend"
+    "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)=<CARD>ifDuel.SelectYesNo(<PLAYER>,aux.Stringid(<NUM>,<NUM>))then=Effect.CreateEffect(<VAR>)e1:SetType(EFFECT_<CONST>)e1:SetCode(EFFECT_PUBLIC)e1:SetReset(RESET_EVENT+RESETS_STANDARD+RESET_PHASE+<CONST>1)<VAR>:RegisterEffect(e1)<VAR>:RegisterFlagEffect(<NUM>,RESET_EVENT+RESETS_STANDARD+RESET_PHASE+<CONST>1,EFFECT_FLAG_CLIENT_HINT,<NUM>,<NUM>,<NUM>)endend"
   },
   "CUSTOM_HASH_FD06BCBD": {
     "cards": [
@@ -12255,7 +12352,8 @@
   "CUSTOM_HASH_A327F9E7": {
     "cards": [
       "30680659_E3",
-      "87498729_E1"
+      "87498729_E1",
+      "83566162_E2"
     ],
     "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)Duel.Hint(HINT_SELECTMSG,<PLAYER>,HINTMSG_TOFIELD)=Duel.SelectMatchingCard(<PLAYER>,<FUNC>,<PLAYER>,<CONST>,<NUM>,<NUM>,<NUM>,nil,<PLAYER>):GetFirst()if<VAR>then=Duel.GetFieldCard(<PLAYER>,<CONST>,<NUM>)iffcthenDuel.SendtoGrave(fc,REASON_RULE)Duel.BreakEffect()endDuel.MoveToField(<VAR>,<PLAYER>,<PLAYER>,<CONST>,<CONST>,<BOOL>)endend"
   },
@@ -12911,6 +13009,12 @@
     ],
     "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)=<CARD>if<VAR>:IsRelateToEffect(<VAR>)and<VAR>:IsFaceup()then=Effect.CreateEffect(<VAR>)e1:SetType(EFFECT_<CONST>)e1:SetCode(EFFECT_SET_ATTACK_FINAL)e1:SetValue(math.ceil(<VAR>:GetAttack()/<NUM>))e1:SetReset(RESET_EVENT+RESETS_STANDARD)<VAR>:RegisterEffect(e1)=Effect.CreateEffect(<VAR>)e2:SetType(EFFECT_<CONST>)e2:SetCode(EFFECT_DIRECT_ATTACK)e2:SetReset(RESET_EVENT+RESETS_STANDARD+RESET_PHASE+<CONST>)<VAR>:RegisterEffect(e2)endend"
   },
+  "CUSTOM_HASH_CBD18846": {
+    "cards": [
+      "34294855_E2"
+    ],
+    "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)=<CARD><VAR>:ResetFlagEffect(<NUM>)Duel.SpecialSummon(<VAR>,SUMMON_VALUE_SELF,<PLAYER>,<PLAYER>,<BOOL>,<BOOL>,<CONST>)end"
+  },
   "CUSTOM_HASH_B290A99B": {
     "cards": [
       "34302287_E3"
@@ -13273,14 +13377,6 @@
       "35884610_E5"
     ],
     "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)=<CARD>=<CARD>:GetEquipTarget()=Effect.CreateEffect(<VAR>)e1:SetType(EFFECT_<CONST>)e1:SetProperty(EFFECT_FLAG_CANNOT_DISABLE)e1:SetCode(EFFECT_EXTRA_ATTACK)e1:SetValue(<NUM>)e1:SetReset(RESET_EVENT+RESETS_STANDARD+RESET_PHASE+<CONST>)<VAR>:RegisterEffect(e1)end"
-  },
-  "CUSTOM_HASH_9E46D8CA": {
-    "cards": [
-      "35906693_E1",
-      "57734012_E1",
-      "97769122_E1"
-    ],
-    "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)=<CARD>ifDuel.SelectYesNo(<PLAYER>,aux.Stringid(<NUM>,<NUM>))then=Effect.CreateEffect(<VAR>)e1:SetType(EFFECT_<CONST>)e1:SetCode(EFFECT_PUBLIC)e1:SetReset(RESET_EVENT+RESETS_STANDARD+RESET_PHASE+<CONST>1)<VAR>:RegisterEffect(e1)<VAR>:RegisterFlagEffect(<NUM>,RESET_EVENT+RESETS_STANDARD+RESET_PHASE+<CONST>1,EFFECT_FLAG_CLIENT_HINT,<NUM>,<NUM>,<NUM>)endend"
   },
   "CUSTOM_HASH_1023D73F": {
     "cards": [
@@ -13801,7 +13897,8 @@
       "39341885_E3",
       "4909946_E3",
       "69873498_E2",
-      "98684220_E3"
+      "98684220_E3",
+      "4328355_E2"
     ],
     "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)ifDuel.GetLocationCount(<PLAYER>,<CONST>)<=<NUM>thenreturnendDuel.Hint(HINT_SELECTMSG,<PLAYER>,HINTMSG_TOFIELD)=Duel.SelectMatchingCard(<PLAYER>,aux.NecroValleyFilter(<FUNC>),<PLAYER>,<CONST>+<CONST>,<NUM>,<NUM>,<NUM>,nil,<PLAYER>):GetFirst()if<VAR>thenDuel.MoveToField(<VAR>,<PLAYER>,<PLAYER>,<CONST>,<CONST>,<BOOL>)endend"
   },
@@ -14025,11 +14122,11 @@
     ],
     "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)=<CARD>=<VAR>:GetBattleTarget()<VAR>:RegisterFlagEffect(id,RESET_EVENT+RESETS_STANDARD+RESET_PHASE+<CONST>,<NUM>,<NUM>)Duel.AdjustInstantly(<VAR>)end"
   },
-  "CUSTOM_HASH_B438E72A": {
+  "CUSTOM_HASH_06646954": {
     "cards": [
       "40555959_E1"
     ],
-    "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)=Duel.GetMatchingGroup(Card.IsAbleToRemove,<PLAYER>,<CONST>,<NUM>,nil,<PLAYER>,<CONST>)if<VAR>:GetCount()thenDuel.Remove(<VAR>,<CONST>,REASON_EFFECT)=Effect.CreateEffect(<CARD>)e1:SetType(EFFECT_<CONST>+EFFECT_<CONST>)e1:SetCode(EVENT_PHASE+<CONST>)e1:SetReset(RESET_PHASE+<CONST>+RESET_SELF_TURN,<NUM>)e1:SetCountLimit(<NUM>)e1:SetLabel(<FUNC>)e1:SetCondition(<FUNC>)e1:SetOperation(<FUNC>)e1:SetLabelObject(<VAR>)Duel.RegisterEffect(e1,<PLAYER>)<VAR>:KeepAlive()=<VAR>:GetFirst()while<VAR>do<VAR>:RegisterFlagEffect(<NUM>,RESET_EVENT+RESETS_STANDARD,<NUM>,<NUM>)<VAR>=<VAR>:GetNext()endendendfunction<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)=<VAR>:GetLabelObject()=<VAR>:Filter(<FUNC>,nil)<VAR>:DeleteGroup()ifsg:GetCount()thenDuel.SendtoHand(sg,nil,REASON_EFFECT)endend"
+    "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)=Duel.GetMatchingGroup(Card.IsAbleToRemove,<PLAYER>,<CONST>,<NUM>,nil,<PLAYER>,<CONST>)if<VAR>:GetCount()thenDuel.Remove(<VAR>,<CONST>,REASON_EFFECT)=Effect.CreateEffect(<CARD>)e1:SetType(EFFECT_<CONST>+EFFECT_<CONST>)e1:SetCode(EVENT_PHASE+<CONST>)e1:SetReset(RESET_PHASE+<CONST>+RESET_SELF_TURN,<NUM>)e1:SetCountLimit(<NUM>)e1:SetCondition(<FUNC>)e1:SetOperation(<FUNC>)e1:SetLabelObject(<VAR>)Duel.RegisterEffect(e1,<PLAYER>)<VAR>:KeepAlive()=<VAR>:GetFirst()while<VAR>do<VAR>:RegisterFlagEffect(<NUM>,RESET_EVENT+RESETS_STANDARD,<NUM>,<NUM>)<VAR>=<VAR>:GetNext()endendendfunction<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)=<VAR>:GetLabelObject()=<VAR>:Filter(<FUNC>,nil)<VAR>:DeleteGroup()ifsg:GetCount()thenDuel.SendtoHand(sg,nil,REASON_EFFECT)endend"
   },
   "CUSTOM_HASH_64F9EEE7": {
     "cards": [
@@ -19058,11 +19155,11 @@
     ],
     "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)=<VAR>:FilterCount(<FUNC>,nil,<PLAYER>)ifctthenDuel.Damage(<PLAYER>,<NUM>*ct,REASON_EFFECT)endct=<VAR>:FilterCount(<FUNC>,nil,<OPPO>)ifctthenDuel.Damage(<OPPO>,<NUM>*ct,REASON_EFFECT)endend"
   },
-  "CUSTOM_HASH_974056E0": {
+  "CUSTOM_HASH_3D41F49F": {
     "cards": [
       "77967790_E3"
     ],
-    "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)=<CARD>=Duel.GetFirstTarget()if<VAR>:IsRelateToEffect(<VAR>)then=<VAR>:GetFieldID()Duel.RegisterFlagEffect(<PLAYER>,<NUM>,RESET_PHASE+<CONST>,<NUM>,<NUM>)<VAR>:RegisterFlagEffect(<NUM>,RESET_PHASE+<CONST>+RESET_EVENT+RESETS_STANDARD,<NUM>,<NUM>,fid)=Effect.CreateEffect(<VAR>)e1:SetType(EFFECT_<CONST>)e1:SetCode(EFFECT_CANNOT_ATTACK)e1:SetTargetRange(<NUM>,<CONST>)e1:SetLabel(fid)e1:SetLabelObject(<VAR>)e1:SetCondition(<FUNC>)e1:SetTarget(<FUNC>)e1:SetReset(RESET_PHASE+<CONST>)Duel.RegisterEffect(e1,<PLAYER>)=Effect.CreateEffect(<VAR>)e3:SetType(EFFECT_<CONST>+EFFECT_<CONST>)e3:SetProperty(EFFECT_FLAG_CANNOT_DISABLE)e3:SetCode(EVENT_ATTACK_ANNOUNCE)e3:SetOperation(<FUNC>)e3:SetReset(RESET_PHASE+<CONST>+RESET_EVENT+RESETS_STANDARD)<VAR>:RegisterEffect(e3,<BOOL>)=Effect.CreateEffect(<VAR>)e2:SetDescription(aux.Stringid(<NUM>,<NUM>))e2:SetType(EFFECT_<CONST>+EFFECT_<CONST>)e2:SetCode(EVENT_PHASE+<CONST>)e2:SetCountLimit(<NUM>)e2:SetLabel(fid)e2:SetLabelObject(<VAR>)e2:SetCondition(<FUNC>)e2:SetOperation(<FUNC>)e2:SetReset(RESET_PHASE+<CONST>)Duel.RegisterEffect(e2,<PLAYER>)endendfunction<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)<CARD>:RegisterFlagEffect(<NUM>,RESET_PHASE+<CONST>,<NUM>,<NUM>)endfunction<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)=<VAR>:GetLabelObject()Duel.Hint(HINT_CARD,<NUM>,<NUM>)Duel.Destroy(<VAR>,REASON_EFFECT)end"
+    "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)=<CARD>=Duel.GetFirstTarget()if<VAR>:IsRelateToEffect(<VAR>)then=<VAR>:GetFieldID()Duel.RegisterFlagEffect(<PLAYER>,<NUM>,RESET_PHASE+<CONST>,<NUM>,<NUM>)<VAR>:RegisterFlagEffect(<NUM>,RESET_PHASE+<CONST>+RESET_EVENT+RESETS_STANDARD,<NUM>,<NUM>,fid)=Effect.CreateEffect(<VAR>)e1:SetType(EFFECT_<CONST>)e1:SetCode(EFFECT_CANNOT_ATTACK)e1:SetProperty(EFFECT_FLAG_IGNORE_IMMUNE)e1:SetTargetRange(<NUM>,<CONST>)e1:SetLabel(fid)e1:SetLabelObject(<VAR>)e1:SetCondition(<FUNC>)e1:SetTarget(<FUNC>)e1:SetReset(RESET_PHASE+<CONST>)Duel.RegisterEffect(e1,<PLAYER>)=Effect.CreateEffect(<VAR>)e3:SetType(EFFECT_<CONST>+EFFECT_<CONST>)e3:SetProperty(EFFECT_FLAG_CANNOT_DISABLE)e3:SetCode(EVENT_ATTACK_ANNOUNCE)e3:SetOperation(<FUNC>)e3:SetReset(RESET_PHASE+<CONST>+RESET_EVENT+RESETS_STANDARD)<VAR>:RegisterEffect(e3,<BOOL>)=Effect.CreateEffect(<VAR>)e2:SetDescription(aux.Stringid(<NUM>,<NUM>))e2:SetType(EFFECT_<CONST>+EFFECT_<CONST>)e2:SetCode(EVENT_PHASE+<CONST>)e2:SetCountLimit(<NUM>)e2:SetLabel(fid)e2:SetLabelObject(<VAR>)e2:SetCondition(<FUNC>)e2:SetOperation(<FUNC>)e2:SetReset(RESET_PHASE+<CONST>)Duel.RegisterEffect(e2,<PLAYER>)endendfunction<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)<CARD>:RegisterFlagEffect(<NUM>,RESET_PHASE+<CONST>,<NUM>,<NUM>)endfunction<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)=<VAR>:GetLabelObject()Duel.Hint(HINT_CARD,<NUM>,<NUM>)Duel.Destroy(<VAR>,REASON_EFFECT)end"
   },
   "CUSTOM_HASH_1A45134E": {
     "cards": [
@@ -21863,14 +21960,16 @@
   "CUSTOM_HASH_A30B35CC": {
     "cards": [
       "42410161_E2",
-      "55393975_E2"
+      "55393975_E2",
+      "50284408_E2"
     ],
     "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)=<CARD>ifnot<VAR>:IsLocation(<CONST>)or<VAR>:GetType()~=<CONST>+<CONST>thenreturnendifDuel.GetCurrentChain()then<VAR>:RegisterFlagEffect(id+o,RESET_EVENT+RESETS_STANDARD+RESET_CHAIN,<NUM>,<NUM>)elseDuel.RaiseSingleEvent(<VAR>,EVENT_CUSTOM+id,<VAR>,<NUM>,<PLAYER>,<PLAYER>,<NUM>)endend"
   },
   "CUSTOM_HASH_79D32561": {
     "cards": [
       "42410161_E3",
-      "55393975_E3"
+      "55393975_E3",
+      "50284408_E3"
     ],
     "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)=<CARD>if<VAR>:GetType()~=<CONST>+<CONST>thenreturnendif<VAR>:GetFlagEffect(id+o)~=<NUM>thenDuel.RaiseSingleEvent(<VAR>,EVENT_CUSTOM+id,<VAR>,<NUM>,<PLAYER>,<PLAYER>,<NUM>)endend"
   },
@@ -21939,5 +22038,150 @@
       "9484285_E6"
     ],
     "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)=<CARD>=Duel.GetDecktopGroup(<OPPO>,<NUM>)if<VAR>:IsRelateToChain()and<VAR>:GetCount()==<NUM>then=<VAR>:GetFirst()Duel.DisableShuffleCheck()if<VAR>:IsCanOverlay()thenDuel.Overlay(<VAR>,<VAR>)elseDuel.SendtoGrave(<VAR>,REASON_RULE)endendend"
+  },
+  "CUSTOM_HASH_A343C039": {
+    "cards": [
+      "25799717_E1"
+    ],
+    "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>,<VAR>)=<VAR>:GetLabelObject()Duel.ConfirmCards(<OPPO>,<VAR>)Duel.ShuffleHand(<PLAYER>)<VAR>:DeleteGroup()end"
+  },
+  "CUSTOM_HASH_889BF182": {
+    "cards": [
+      "26633847_E1"
+    ],
+    "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>,<VAR>)=<VAR>:GetLabelObject()Duel.Release(<VAR>,REASON_SPSUMMON)if<VAR>:IsExists(<FUNC>,<NUM>,nil,<PLAYER>)then<VAR>:RegisterFlagEffect(id,RESET_EVENT+<HEX>,<NUM>,<NUM>,<NUM>)else<VAR>:RegisterFlagEffect(id,RESET_EVENT+<HEX>,<NUM>,<NUM>,<NUM>)end<VAR>:DeleteGroup()end"
+  },
+  "CUSTOM_HASH_C72C3324": {
+    "cards": [
+      "26633847_E2"
+    ],
+    "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)if<CARD>:GetFlagEffectLabel(id)==<NUM>thenDuel.SetChainLimitTillChainEnd(<FUNC>)endend"
+  },
+  "CUSTOM_HASH_BFC78FB4": {
+    "cards": [
+      "28095622_E1"
+    ],
+    "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)forp=<NUM>,<NUM>doif<VAR>:IsExists(<FUNC>,<NUM>,nil,p)then=Effect.CreateEffect(<CARD>)e1:SetType(EFFECT_<CONST>)e1:SetCode(EFFECT_CANNOT_SPECIAL_SUMMON)e1:SetProperty(EFFECT_FLAG_PLAYER_TARGET)e1:SetTargetRange(<NUM>,<NUM>)e1:SetTarget(<FUNC>)e1:SetReset(RESET_PHASE+<CONST>)Duel.RegisterEffect(e1,p)endendend"
+  },
+  "CUSTOM_HASH_3F9F92D6": {
+    "cards": [
+      "42373771_E1"
+    ],
+    "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>,<VAR>)Duel.Hint(HINT_SELECTMSG,<PLAYER>,HINTMSG_TODECK)=Duel.SelectMatchingCard(<PLAYER>,<FUNC>,<PLAYER>,<CONST>+<CONST>,<NUM>,<NUM>,<NUM>,nil,<PLAYER>)Duel.HintSelection(<VAR>)Duel.SendtoDeck(<VAR>,nil,SEQ_DECKBOTTOM,REASON_SPSUMMON)end"
+  },
+  "CUSTOM_HASH_953100EC": {
+    "cards": [
+      "42651293_E2"
+    ],
+    "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)=<CARD>=Duel.GetFirstTarget()if<VAR>:IsFaceup()and<VAR>:IsType(<CONST>)and<VAR>:IsRelateToChain()then=<NUM>if<VAR>:IsLevelBelow(<NUM>)thenop=<NUM>elseop=aux.SelectFromOptions(<PLAYER>,{<BOOL>,aux.Stringid(id,<NUM>),<NUM>},{<BOOL>,aux.Stringid(id,<NUM>),-<NUM>})end=Effect.CreateEffect(<VAR>)e1:SetType(EFFECT_<CONST>)e1:SetCode(EFFECT_UPDATE_LEVEL)e1:SetProperty(EFFECT_FLAG_CANNOT_DISABLE)e1:SetReset(RESET_EVENT+RESETS_STANDARD)e1:SetValue(op)<VAR>:RegisterEffect(e1)endend"
+  },
+  "CUSTOM_HASH_160DEC18": {
+    "cards": [
+      "44618916_E3"
+    ],
+    "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)=<CARD>=Duel.GetAttacker()=a:GetBattleTarget()ifdanda:IsRelateToBattle()andd:IsRelateToBattle()then=Group.FromCards(a,d)for<VAR>inaux.Next(<VAR>)do=Effect.CreateEffect(<VAR>)e2:SetType(EFFECT_<CONST>)e2:SetCode(EFFECT_INDESTRUCTABLE_BATTLE)e2:SetValue(<NUM>)e2:SetReset(RESET_PHASE+<CONST>)<VAR>:RegisterEffect(e2)endend=Effect.CreateEffect(<VAR>)e3:SetType(EFFECT_<CONST>)e3:SetCode(EFFECT_AVOID_BATTLE_DAMAGE)e3:SetProperty(EFFECT_FLAG_PLAYER_TARGET)e3:SetTargetRange(<NUM>,<NUM>)e3:SetReset(RESET_PHASE+<CONST>)Duel.RegisterEffect(e3,<PLAYER>)end"
+  },
+  "CUSTOM_HASH_4944A1BD": {
+    "cards": [
+      "51307986_E1"
+    ],
+    "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)=<CARD>ifDuel.GetLocationCount(<PLAYER>,<CONST>)==<NUM>ornot<VAR>:IsRelateToChain()ornot<VAR>:IsFaceup()thenreturnendDuel.Hint(HINT_SELECTMSG,<PLAYER>,HINTMSG_EQUIP)=Duel.SelectMatchingCard(<PLAYER>,aux.NecroValleyFilter(<FUNC>),<PLAYER>,<CONST>+<CONST>,<CONST>+<CONST>,<NUM>,<NUM>,nil,<PLAYER>)=<VAR>:GetFirst()ifnot<VAR>ornotDuel.Equip(<PLAYER>,<VAR>,<VAR>)thenreturnend=Effect.CreateEffect(<VAR>)e1:SetType(EFFECT_<CONST>)e1:SetProperty(EFFECT_FLAG_OWNER_RELATE)e1:SetCode(EFFECT_EQUIP_LIMIT)e1:SetValue(<FUNC>)e1:SetReset(RESET_EVENT+RESETS_STANDARD)<VAR>:RegisterEffect(e1)=Effect.CreateEffect(<VAR>)e2:SetType(EFFECT_<CONST>)e2:SetCode(EFFECT_UPDATE_ATTACK)e2:SetValue(<NUM>)e2:SetReset(RESET_EVENT+RESETS_STANDARD)<VAR>:RegisterEffect(e2)=e2:Clone()e3:SetCode(EFFECT_UPDATE_DEFENSE)<VAR>:RegisterEffect(e3)end"
+  },
+  "CUSTOM_HASH_B180D0E7": {
+    "cards": [
+      "52123534_E1"
+    ],
+    "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)=<CARD>ifnot<VAR>:IsRelateToChain()thenreturnend=<VAR>:GetLabelObject()ifnotct:IsRelateToChain()thenct=nilendDuel.Hint(HINT_SELECTMSG,<PLAYER>,HINTMSG_XMATERIAL)=Duel.SelectMatchingCard(<PLAYER>,aux.NecroValleyFilter(<FUNC>),<PLAYER>,<CONST>+<CONST>+<CONST>,<NUM>,<NUM>,<NUM>,ct)if#mg==<NUM>thenreturnendDuel.Overlay(<VAR>,mg)end"
+  },
+  "CUSTOM_HASH_66F028B2": {
+    "cards": [
+      "53038955_E5"
+    ],
+    "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)=<VAR>:GetFirst()=<BOOL>while<VAR>doif<VAR>:IsLocation(<CONST>)and(<VAR>:GetReasonCard()==<CARD>or(<VAR>:IsReason(REASON_EFFECT)and<VAR><CARD>==<CARD>))and<VAR>:IsReason(REASON_DESTROY)then=Effect.CreateEffect(<CARD>)e1:SetDescription(aux.Stringid(id,<NUM>))e1:SetType(EFFECT_<CONST>)e1:SetProperty(EFFECT_FLAG_CLIENT_HINT)e1:SetCode(EFFECT_CANNOT_TRIGGER)e1:SetReset(RESET_EVENT+RESETS_STANDARD)<VAR>:RegisterEffect(e1,<BOOL>)res=<BOOL>end<VAR>=<VAR>:GetNext()endifresthenDuel.Hint(HINT_CARD,<NUM>,id)endend"
+  },
+  "CUSTOM_HASH_F53B9C48": {
+    "cards": [
+      "54261783_E2"
+    ],
+    "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)=<VAR>:Filter(Card.IsControler,nil,<OPPO>)Duel.Hint(HINT_CARD,<NUM>,id)for<VAR>inaux.Next(<VAR>)do=Effect.CreateEffect(<CARD>)e1:SetDescription(aux.Stringid(id,<NUM>))e1:SetType(EFFECT_<CONST>)e1:SetCode(EFFECT_CANNOT_TRIGGER)e1:SetProperty(EFFECT_FLAG_IGNORE_IMMUNE+EFFECT_FLAG_CANNOT_DISABLE+EFFECT_FLAG_CLIENT_HINT)e1:SetReset(RESET_EVENT+RESETS_STANDARD+RESET_PHASE+<CONST>,<NUM>)<VAR>:RegisterEffect(e1)endend"
+  },
+  "CUSTOM_HASH_923F891A": {
+    "cards": [
+      "58683667_E3"
+    ],
+    "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)Duel.SetChainLimit(<FUNC>(<PLAYER>))end"
+  },
+  "CUSTOM_HASH_28DA918C": {
+    "cards": [
+      "64740385_E3"
+    ],
+    "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>,<VAR>)<CARD>:RegisterFlagEffect(id,RESET_EVENT+RESETS_STANDARD-RESET_TOFIELD+RESET_PHASE+<CONST>,<NUM>,<NUM>)=<VAR>:GetLabelObject()<VAR>:SetMaterial(<VAR>)Duel.SendtoGrave(<VAR>,REASON_SPSUMMON)<VAR>:DeleteGroup()=Effect.CreateEffect(<VAR>)e1:SetType(EFFECT_<CONST>)e1:SetProperty(EFFECT_FLAG_PLAYER_TARGET+EFFECT_FLAG_OATH)e1:SetCode(EFFECT_CANNOT_SPECIAL_SUMMON)e1:SetTargetRange(<NUM>,<NUM>)e1:SetLabel(<FUNC>(<PLAYER>))e1:SetTarget(<FUNC>)e1:SetReset(RESET_PHASE+<CONST>)Duel.RegisterEffect(e1,<PLAYER>)=Effect.CreateEffect(<VAR>)e2:SetType(EFFECT_<CONST>)e2:SetCode(EFFECT_LEFT_SPSUMMON_COUNT)e2:SetProperty(EFFECT_FLAG_PLAYER_TARGET+EFFECT_FLAG_OATH)e2:SetTargetRange(<NUM>,<NUM>)e2:SetLabel(<FUNC>(<PLAYER>))e2:SetValue(<FUNC>)e2:SetReset(RESET_PHASE+<CONST>)Duel.RegisterEffect(e2,<PLAYER>)end"
+  },
+  "CUSTOM_HASH_1E6BE12C": {
+    "cards": [
+      "64740385_E4"
+    ],
+    "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)Duel.RegisterFlagEffect(<CARD>:GetSummonPlayer(),id,RESET_PHASE+<CONST>,<NUM>,<NUM>)end"
+  },
+  "CUSTOM_HASH_7827205A": {
+    "cards": [
+      "65276253_E3",
+      "68272637_E3"
+    ],
+    "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)=<CARD>ifDuel.GetCurrentChain()==<NUM>andnotDuel.CheckEvent(EVENT_CHAIN_END)thenDuel.RaiseEvent(<VAR>,EVENT_CUSTOM+id,<VAR>,<VAR>,<PLAYER>,<PLAYER>,<VAR>)elseif<VAR>:GetFlagEffect(id)==<NUM>then<VAR>:RegisterFlagEffect(id,RESET_EVENT+RESETS_STANDARD,<NUM>,<NUM>)=Effect.CreateEffect(<VAR>)e1:SetType(EFFECT_<CONST>+EFFECT_<CONST>)e1:SetCode(EVENT_CHAIN_END)e1:SetLabelObject(<VAR>)e1:SetOperation(<FUNC>)Duel.RegisterEffect(e1,<PLAYER>)endendfunction<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)=<VAR>:GetLabelObject()if<VAR>:GetFlagEffect(id)then<VAR>:ResetFlagEffect(id)Duel.RaiseEvent(<VAR>,EVENT_CUSTOM+id,<VAR>,<VAR>,<PLAYER>,<PLAYER>,<VAR>)end<VAR>:Reset()end"
+  },
+  "CUSTOM_HASH_1115ABCA": {
+    "cards": [
+      "6771402_E2"
+    ],
+    "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)=<CARD>=Duel.GetMatchingGroupCount(aux.TRUE,<OPPO>,<CONST>,<NUM>,nil)ifctthen<VAR>:AddCounter(<HEX>,ct)endend"
+  },
+  "CUSTOM_HASH_3E925E43": {
+    "cards": [
+      "6771402_E3"
+    ],
+    "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)Duel.Hint(HINT_SELECTMSG,<PLAYER>,HINTMSG_TOFIELD)=Duel.SelectMatchingCard(<PLAYER>,aux.NecroValleyFilter(<FUNC>),<PLAYER>,<CONST>+<CONST>+<CONST>,<NUM>,<NUM>,<NUM>,nil,<PLAYER>):GetFirst()if<VAR>then=Duel.GetFieldCard(<PLAYER>,<CONST>,<NUM>)=<NUM>iffctheniffc==<CARD>andfc:GetCounter(<HEX>)thenct=fc:GetCounter(<HEX>)endDuel.SendtoGrave(fc,REASON_RULE)Duel.BreakEffect()endDuel.MoveToField(<VAR>,<PLAYER>,<PLAYER>,<CONST>,<CONST>,<BOOL>)ifctand<VAR>:IsCanAddCounter(<HEX>,ct)then<VAR>:AddCounter(<HEX>,ct)endendend"
+  },
+  "CUSTOM_HASH_72C9D15B": {
+    "cards": [
+      "78432667_E2"
+    ],
+    "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)Duel.Hint(HINT_CARD,<NUM>,id)=<CARD>Duel.HintSelection(Group.FromCards(<VAR>))Duel.SendtoDeck(<VAR>,nil,SEQ_DECKBOTTOM,REASON_EFFECT)end"
+  },
+  "CUSTOM_HASH_86EA72C2": {
+    "cards": [
+      "88300002_E1"
+    ],
+    "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>,<VAR>)=<VAR>:GetLabelObject()Duel.ConfirmCards(<OPPO>,sg)Duel.ShuffleHand(<PLAYER>)sg:DeleteGroup()end"
+  },
+  "CUSTOM_HASH_977E4761": {
+    "cards": [
+      "90917401_E5"
+    ],
+    "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)=<CARD>if<VAR>:IsRelateToChain()and<VAR>:IsLocation(<CONST>)thenDuel.MoveToField(<VAR>,<PLAYER>,<PLAYER>,<CONST>,<CONST>,<BOOL>)endend"
+  },
+  "CUSTOM_HASH_0DF26D8B": {
+    "cards": [
+      "91488070_E4"
+    ],
+    "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)=<CARD>ifDuel.GetCurrentChain()==<NUM>andnotDuel.CheckEvent(EVENT_CHAIN_END)thenDuel.RaiseEvent(<VAR>,EVENT_CUSTOM+id,<VAR>,<VAR>,<PLAYER>,<PLAYER>,<VAR>)elseif<VAR>:GetFlagEffect(id)==<NUM>then<VAR>:RegisterFlagEffect(id,RESET_EVENT+RESETS_STANDARD,<NUM>,<NUM>)--registeredtotheplayersoitstillrunsifthiscardisnegatedduringthechain=Effect.CreateEffect(<VAR>)e1:SetType(EFFECT_<CONST>+EFFECT_<CONST>)e1:SetCode(EVENT_CHAIN_END)e1:SetLabelObject(<VAR>)e1:SetOperation(<FUNC>)Duel.RegisterEffect(e1,<PLAYER>)endendfunction<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)=<VAR>:GetLabelObject()if<VAR>:GetFlagEffect(id)then<VAR>:ResetFlagEffect(id)Duel.RaiseEvent(<VAR>,EVENT_CUSTOM+id,<VAR>,<VAR>,<PLAYER>,<PLAYER>,<VAR>)end<VAR>:Reset()end"
+  },
+  "CUSTOM_HASH_A85FE3C7": {
+    "cards": [
+      "91583378_E2"
+    ],
+    "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)=Effect.CreateEffect(<CARD>)e1:SetType(EFFECT_<CONST>)e1:SetProperty(EFFECT_FLAG_PLAYER_TARGET)e1:SetCode(EFFECT_CANNOT_ACTIVATE)e1:SetTargetRange(<NUM>,<NUM>)e1:SetValue(<FUNC>)e1:SetReset(RESET_PHASE+<CONST>)Duel.RegisterEffect(e1,<PLAYER>)=Effect.CreateEffect(<CARD>)e2:SetType(EFFECT_<CONST>)e2:SetProperty(EFFECT_FLAG_PLAYER_TARGET)e2:SetCode(EFFECT_CANNOT_SPECIAL_SUMMON)e2:SetReset(RESET_PHASE+<CONST>)e2:SetTargetRange(<NUM>,<NUM>)Duel.RegisterEffect(e2,<PLAYER>)=Effect.CreateEffect(<CARD>)e3:SetType(EFFECT_<CONST>)e3:SetProperty(EFFECT_FLAG_PLAYER_TARGET)e3:SetCode(EFFECT_CANNOT_SUMMON)e3:SetReset(RESET_PHASE+<CONST>)e3:SetTargetRange(<NUM>,<NUM>)Duel.RegisterEffect(e3,<PLAYER>)end"
+  },
+  "CUSTOM_HASH_C602A234": {
+    "cards": [
+      "99522650_E4"
+    ],
+    "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)if<FUNC>~=<VAR>then<FUNC>=<VAR><FUNC>()endif<PLAYER>==<PLAYER>thenreturnend<FUNC>(<CARD>,<FUNC>(<PLAYER>,<VAR>,<VAR>,<PLAYER>))endfunction<FUNC>()ifDuel.GetCurrentChain()==<NUM>then<FUNC>=<FUNC>+<NUM><FUNC>=<FUNC>elseifDuel.GetFlagEffect(<NUM>,id)==<NUM>thenDuel.RegisterFlagEffect(<NUM>,id,RESET_CHAIN,<NUM>,<NUM>)<FUNC>=<FUNC>+<NUM>endend"
+  },
+  "CUSTOM_HASH_BD88991E": {
+    "cards": [
+      "99630221_E2"
+    ],
+    "sample_code": "function<FUNC>(<VAR>,<PLAYER>,<VAR>,<PLAYER>,<VAR>,<VAR>,<VAR>,<PLAYER>)=<CARD>:GetFirstCardTarget()if<VAR>and<VAR>:IsOnField()thenDuel.Destroy(<VAR>,REASON_EFFECT)endend"
   }
 }

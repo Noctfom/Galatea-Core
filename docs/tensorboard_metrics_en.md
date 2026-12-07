@@ -28,7 +28,7 @@ Jump to: [logging rules](#1-storage-axes-and-reading-rules) · [win rates](#2-le
 - Events are stored in `runs/<model_prefix>_<launch_date-time>/events.out.tfevents.*`. Each launch creates a run directory; resuming inherits iteration and train_step, so axes need not restart at zero. Matching prefixes do not establish matching model UUIDs.
 - WebUI: **TensorBoard → Start TensorBoard**. Scalars shows scalar metrics, Histograms / Distributions shows planning distributions, and Text contains `Configuration/PPO`.
 - Standalone launch: `python -m tensorboard.main --logdir ./runs`. Inspect resumed runs separately before comparing continuous steps.
-- Sources: [SummaryWriter and configuration](../trainer.py#L993), [WebUI TensorBoard module](../app.py#L5282).
+- Sources: [SummaryWriter and configuration](../trainer.py#L998), [WebUI TensorBoard module](../app.py#L5323).
 
 ### Frequency and statistical unit
 
@@ -73,7 +73,7 @@ For example, `coverage_terminal=0.8` means 80% of training rows have terminal la
 
 ## 2. League: training game win rates
 
-Logging: [trainer.py collection statistics](../trainer.py#L2087). Counters: [worker.py game settlement](../worker.py#L1684). Related design: [league training](architecture_en.md#league-training-mechanism), [Arena benchmarks and policy modes](features_en.md#launch--monitor-hub).
+Logging: [trainer.py collection statistics](../trainer.py#L2089). Counters: [worker.py game settlement](../worker.py#L1684). Related design: [league training](architecture_en.md#league-training-mechanism), [Arena benchmarks and policy modes](features_en.md#launch--monitor-hub).
 
 All values below are **wins / games counted in the group**, in [0,1]. Results are counted for train_p_id. First/Second identifies the training player's first/second seat, not the current decision actor. Draws and nonterminal truncations do not count as wins and lower the rate when included in the denominator. Aborted games roll back and are not submitted.
 
@@ -94,7 +94,7 @@ All values below are **wins / games counted in the group**, in [0,1]. Results ar
 
 ## 3. Rollout: collection outcomes and termination
 
-Logging: [trainer.py](../trainer.py#L2119). Generation: [Worker rewards and GAE](../worker.py#L129). Related design: [training loop](architecture_en.md#training-loop), [PPO controls](quickstart_en.md).
+Logging: [trainer.py](../trainer.py#L2121). Generation: [Worker rewards and GAE](../worker.py#L129). Related design: [training loop](architecture_en.md#training-loop), [PPO controls](quickstart_en.md).
 
 | Chart | Y-axis and aggregation | Interpretation and limits |
 |---|---|---|
@@ -115,7 +115,7 @@ Self and historical matches include both model seats’ decisions in `ep_steps`.
 
 ## 4. Auxiliary_Targets: coverage and event distribution
 
-Logging: [trainer.py label audit](../trainer.py#L2123). Computation: [summarize_auxiliary_targets](../auxiliary_targets.py#L357). Events: [event_history.py](../event_history.py#L326). Related functionality: [events and public hints](public_observations_en.md), [network and auxiliary targets](architecture_en.md#opening-decks-and-deck-encoding).
+Logging: [trainer.py label audit](../trainer.py#L2125). Computation: [summarize_auxiliary_targets](../auxiliary_targets.py#L357). Events: [event_history.py](../event_history.py#L326). Related functionality: [events and public hints](public_observations_en.md), [network and auxiliary targets](architecture_en.md#opening-decks-and-deck-encoding).
 
 The first four denominators are merged training-row counts. The last five denominators are **rows with valid NEXT_DECISION labels**. All values are proportions in [0,1], not prediction accuracy or reward.
 
@@ -135,7 +135,7 @@ Bits can coexist and need not sum to 1. coverage_terminal=0.9663 means about 96.
 
 ## 5. Auxiliary_Train: structured predictive learning
 
-Logging: [trainer.py joint loss and diagnostics](../trainer.py#L2719). Computation: [auxiliary_heads.py](../auxiliary_heads.py#L233). Related functionality: [auxiliary heads and gradient boundaries](architecture_en.md#opening-decks-and-deck-encoding).
+Logging: [trainer.py joint loss and diagnostics](../trainer.py#L2812). Computation: [auxiliary_heads.py](../auxiliary_heads.py#L233). Related functionality: [auxiliary heads and gradient boundaries](architecture_en.md#opening-decks-and-deck-encoding).
 
 These charts measure **consequence prediction**: after a specified action, will cancellation occur, which messages appear, how do resources change, and how and when does the game end? They do not score agreement with a hand-written optimal strategy or convert prediction accuracy into game reward.
 
@@ -165,7 +165,7 @@ Continuous targets are actor-relative: LP delta/8000 and zone-count delta/5, bot
 
 ## 6. Planning: latent goals and policy integration
 
-Logging: [trainer.py](../trainer.py#L2871). Computation: [goal_planner.py](../goal_planner.py#L196). Integration: [galatea_net.py](../galatea_net.py#L1189). Related functionality: [planning paths and training boundaries](architecture_en.md#opening-decks-and-deck-encoding).
+Logging: [trainer.py](../trainer.py#L2846). Computation: [goal_planner.py](../goal_planner.py#L196). Integration: [galatea_net.py](../galatea_net.py#L1189). Related functionality: [planning paths and training boundaries](architecture_en.md#opening-decks-and-deck-encoding).
 
 These charts measure a **future-oriented summary of the current position**. Unlike the action-conditioned auxiliary heads, the planner does not read which action was actually selected. State and deck context produce a vector informative about future resources, outcomes, and remaining length. Neighbouring-pair consistency measures continuity; cross-sample variation measures whether different positions remain distinguishable.
 
@@ -205,7 +205,7 @@ Histogram value axes contain tensor values, bucket heights count elements, and s
 
 ## 7. Train: current mini-batch PPO joint update
 
-Logging/computation: [trainer.py](../trainer.py#L2719). Policy shift: [ppo_control.py](../ppo_control.py#L20). Related design: [PPO framework](architecture_en.md#ppo-training-framework), [KL early stopping](architecture_en.md#interpreting-kl-early-stopping).
+Logging/computation: [trainer.py](../trainer.py#L2790). Policy shift: [ppo_control.py](../ppo_control.py#L20). Related design: [PPO framework](architecture_en.md#ppo-training-framework), [KL early stopping](architecture_en.md#interpreting-kl-early-stopping).
 
 **Policy** is the probability distribution over legal actions; **Value** is expected training return, not win probability. GAE advantage estimates whether a sampled action was better or worse than the value baseline. Policy updates increase positive-advantage action probabilities and decrease negative-advantage probabilities. Value fits GAE return targets combining later rewards and estimated values, not just terminal ±1 outcomes. See [PPO controls](quickstart_en.md#ppo-update-controls).
 
@@ -230,7 +230,7 @@ High explained variance is not “95% terminal prediction accuracy”: GAE targe
 
 ## 8. PPO_Update: iteration controls and actual reuse
 
-Definitions: [PPOUpdateAudit](../ppo_control.py#L47). Ordering: [trainer.py](../trainer.py#L2735). Related functionality: [PPO framework](architecture_en.md#ppo-training-framework), [KL explanation](architecture_en.md#interpreting-kl-early-stopping).
+Definitions: [PPOUpdateAudit](../ppo_control.py#L47). Ordering: [trainer.py](../trainer.py#L2728). Related functionality: [PPO framework](architecture_en.md#ppo-training-framework), [KL explanation](architecture_en.md#interpreting-kl-early-stopping).
 
 | Chart | Y-axis and aggregation | Interpretation and limits |
 |---|---|---|
@@ -262,7 +262,7 @@ For example, an iteration with Effective_Epochs≈1.05, Completed=1, Started=2 c
 
 ## 9. Performance and Configuration
 
-Sources: [collect_rollouts](../trainer.py#L1689), [run_training_loop](../trainer.py#L2920), [configuration text](../trainer.py#L993). Related design: [central inference](architecture_en.md#central-batched-inference-service), [CUDA semantic allocation boundaries](architecture_en.md#direct-cuda-semantic-aggregation).
+Sources: [collect_rollouts](../trainer.py#L1691), [run_training_loop](../trainer.py#L2922), [configuration text](../trainer.py#L998). Related design: [central inference](architecture_en.md#central-batched-inference-service), [CUDA semantic allocation boundaries](architecture_en.md#direct-cuda-semantic-aggregation).
 
 | Chart/text | Y-axis or contents | Interpretation and limits |
 |---|---|---|
@@ -330,7 +330,7 @@ cannot be replaced by action accuracy. See [explicit workflow and cache usage](c
 
 ## 11. WindBot main-training opponent metrics
 
-Enabling WindBot opponents records match statistics in the main PPO event file at each rollout merge. Each game contributes to its actual mirror or regular-pool mode. `Configuration/WindBot` records `mirror_probability` at game start. A value of 50% can yield different completed-game counts. Mixed selection uses `mixed` in the run configuration and `mirror` or `training-pool` in each game’s CSV row, including startup failures after mode selection. [Trainer aggregation](../trainer.py#L1489) · [Worker settlement](../worker.py)
+Enabling WindBot opponents records match statistics in the main PPO event file at each rollout merge. Each game contributes to its actual mirror or regular-pool mode. `Configuration/WindBot` records `mirror_probability` at game start. A value of 50% can yield different completed-game counts. Mixed selection uses `mixed` in the run configuration and `mirror` or `training-pool` in each game’s CSV row, including startup failures after mode selection. [Trainer aggregation](../trainer.py#L1491) · [Worker settlement](../worker.py)
 
 | Chart/text | Vertical axis or recording | Interpretation and limits |
 |---|---|---|
@@ -380,7 +380,7 @@ Ordinary `Deck_WinRates` groups decisive games by deck name and may combine same
 
 **When the policy starts using a prediction.** With opponent FiLM enabled, the trainer assesses the head every tenth iteration after a successful PPO update. It needs at least four nonmirror holdout games, positive finite holdout target dispersion and baseline MSE, a finite candidate MSE and a passing numerical check. For first deployment the candidate must score strictly below the baseline. A tie keeps strength at zero. To replace an active predictor, the candidate must beat both it and the baseline. An ineligible assessment leaves strength unchanged.
 
-On an eligible assessment the trainer computes `relative gain = 1 − lower MSE / baseline MSE` using the better of the candidate and active predictor. It bounds the target strength to [0, 1] and moves toward it by at most 0.125 per assessment. Starting from zero, a baseline MSE of 0.040 and a candidate MSE of 0.038 yield a 5% gain and a strength of 0.05. The absolute limit on each scale increment and shift is then 0.005. The learned projection and the sample’s FiLM mask determine the actual effect. If both predictors trail the baseline, active strength steps back toward zero. One small positive gain can enable conditioning. Judge repeatability across assessments and separately held-out fixed decks. [Assessment and publication](../trainer.py#L244) · [Policy conditioning](../galatea_net.py#L352)
+On an eligible assessment the trainer computes `relative gain = 1 − lower MSE / baseline MSE` using the better of the candidate and active predictor. It bounds the target strength to [0, 1] and moves toward it by at most 0.125 per assessment. Starting from zero, a baseline MSE of 0.040 and a candidate MSE of 0.038 yield a 5% gain and a strength of 0.05. The absolute limit on each scale increment and shift is then 0.005. The learned projection and the sample’s FiLM mask determine the actual effect. If both predictors trail the baseline, active strength steps back toward zero. One small positive gain can enable conditioning. Judge repeatability across assessments and separately held-out fixed decks. [Assessment and publication](../trainer.py#L249) · [Policy conditioning](../galatea_net.py#L352)
 
 | TensorBoard tag | What is recorded |
 |---|---|
@@ -388,7 +388,7 @@ On an eligible assessment the trainer computes `relative gain = 1 − lower MSE 
 | `Performance/Opponent_Style_Current_Target_Seconds` | Seconds spent encoding current and reference opening lists after collection |
 | `Performance/Opponent_Style_Current_Fit_Seconds` | Combined seconds spent sampling, rebuilding visible states, scoring and fitting after collection |
 
-Sampling applies to fitting and assessing the head. Once conditioning is enabled, each policy forward pass estimates style from the acting seat’s current visible state. The global strength stays fixed between assessments. A long game has more opportunities to reveal information. Check the early, middle and late row counts to see which stages were represented. [Sampling positions](../deck_trajectory.py#L325) · [Policy forward pass](../galatea_net.py#L1329)
+Fitting and evaluation share a budget of 512 game segments and 3,072 states per iteration. Fitting can cover additional decklists and uses the first committed decision plus up to four points in each of the middle and late phases. Holdouts come from an evenly spaced group of up to 256 games and retain the first decision plus one point per available later phase. Blind reference decklists also come only from fitting games in that evenly spaced group. Once conditioning is enabled, each action-scoring forward pass estimates style from the seat’s currently visible state. Strength stays fixed between assessments. [Game selection](../deck_trajectory.py#L328) · [Sampling positions](../deck_trajectory.py#L397) · [Policy forward pass](../galatea_net.py#L1330)
 
 For example, if `Heldout_Nonmirror_MSE_Gain` rises from −0.020 to −0.005, the candidate is closing the gap with the blind mean. First deployment still requires it to cross zero. If only late observations show a positive gain, compare early and late errors on the same games that reached the late stage. The decks that play longer games may themselves be easier to identify.
 
@@ -398,19 +398,22 @@ The per-iteration JSON record in Text contains the following diagnostic fields.
 |---|---|
 | `Registered_Rows`, `Labeled_Rows`, `Unique_Decks`, `Labeled_Decks` | Accepted decision rows with an opponent deck reference, rows with encodable targets, and distinct deck counts for each group |
 | `Distinct_Deck_Dispersion` | Population variance across distinct deck targets, averaged across coordinates. Each list has equal weight. This needs at least two decks. Values close to zero mean those particular targets cluster together; deck mix affects comparisons across iterations |
-| `Planned_States`, `Observed_States`, `Fit_Games` | Number of selected states, states actually evaluated, and games allocated to fitting. The cap is 256 games with up to three states per game |
-| `<scope>_Rows`, `<scope>_MSE` | State count and pre-fit error for all games, nonmirror games, and each group’s early, middle and late states. Aggregates across stages weight games equally |
+| `Eligible_Games`, `Fit_Games`, `Fit_Decks` | Game segments with an encodable target, segments used for fitting and distinct opponent decklists in those fitting segments. Read `Fit_Decks / Labeled_Decks` for deck coverage. More fitting games with flat coverage means more deals from decks already represented |
+| `Planned_States`, `Observed_States` | Number of selected states and states actually recomputed, including holdouts. Divide `All_Rows` by `Fit_Games` for the average number of fitted states per fitting game |
+| `<scope>_Rows`, `<scope>_MSE` | Pre-fit state count and error for all games, nonmirror games and each group’s early, middle and late phases. Each scope averages the error within each represented game and gives those games equal weight |
 | `Reference_Games`, `<scope>_Reference_MSE`, `<scope>_MSE_Gain` | The observation-free baseline averages this iteration’s re-encodings of up to 64 prior fitting decklists. Gain is baseline MSE minus predictor MSE. Positive values beat that constant. The baseline and gain require prior lists |
-| `Heldout_Games`, `Heldout_<scope>_*` | Every tenth iteration with at least two games, about one fifth of whole games are reserved for evaluation with the updated head. These games can participate in PPO. The same decklists may occur in other games |
+| `Heldout_Games`, `Heldout_<scope>_*` | Every tenth iteration with at least two games in the evenly spaced group, about one fifth of that group is held out as whole games for evaluation with the updated head. These games can participate in PPO. The same decklists may occur in other games |
 | `Heldout_Nonmirror_Games`, `Heldout_Nonmirror_Deck_Dispersion` | Count of nonmirror games available to assess policy conditioning and mean coordinate variance of their distinct opponent targets |
 | `Policy_FiLM_Evaluated`, `Policy_FiLM_Published` | A value of one marks a completed assessment or replacement of the deployed predictor respectively. Strength can change while the same predictor stays deployed |
 | `Policy_FiLM_Deployed_MSE`, `Policy_FiLM_Relative_Gain` | MSE of the previously active predictor on the current nonmirror holdout, and fractional MSE improvement of the better available predictor over the reference mean. Playing strength requires independent games |
 | `Policy_FiLM_Strength` | Policy conditioning strength for the next iteration. Zero disables it. At one, the per-feature scale increment and shift each have absolute limit 0.10 |
 | `Update_Steps`, `Skipped_Nonfinite`, `Skipped_No_PPO_Update` | Successful predictor updates, nonfinite-value skip indicator, and the skip indicator for a round without an effective PPO update |
 
-`Early` is the seat’s first committed decision. `Middle` and `Late` each sample one available decision from 2–64 and 65 onward respectively, with rotating offsets. Read `Heldout_Nonmirror_MSE_Gain` alongside its row count and compare phases separately. Encoding scale, opponent mix, visibility and which games reach later phases all affect the scores. Matching correlations with the player’s own deck can help the predictor. Any benefit to playing strength requires a separate policy evaluation.
+`Early` is the first committed decision, `Middle` covers decisions 2–64 and `Late` starts at 65. For fitting, the middle phase gets about one interval per 16 decisions and the late phase one per 32, up to four intervals per phase as the iteration budget allows. The sampled position rotates within each interval. Each holdout game contributes at most one point per phase. Read `Heldout_Nonmirror_MSE_Gain` alongside its row count when evaluating predictions on other games. Encoding scale, opponent mix and which games reach the late phase all affect the scores. Correlations with the player’s own deck can also help the predictor. Playing strength requires a separate evaluation.
 
 ## Appendix: comparing older event files
+
+- Events recorded with the three-point fitting sampler omit `Eligible_Games` and `Fit_Decks`. Fitting a wider range of decks and states changes the population behind `All_MSE`, phase fitting errors and row counts. The nonmirror holdout gain retains the same game selection, sampled positions, blind reference sampling and game weighting. Check deck mix and game count when comparing runs.
 
 - Before 3.16.8, a truncation could be counted twice and a worker-budget exit could be logged as 1,500 steps. Before 3.17.1, average length and reward were means of worker means, and workers with a mean reward of zero were excluded from the reward average. Compare trends separately across these boundaries.
 - Before 3.15.6, per-executor WindBot tags combined mirror and regular-pool games. Old pool records without provenance cannot be reliably separated. Treat missing runtime configuration fields in older events as unknown.

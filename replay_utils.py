@@ -1,6 +1,9 @@
 '''全息回放辅助工具：统一录像帧、时间轴游标、箭头和协议语义展示。'''
 
 from collections import Counter
+from bisect import bisect_left, bisect_right
+from itertools import groupby
+import json
 
 
 def get_replay_frames(replay_data):
@@ -10,6 +13,85 @@ def get_replay_frames(replay_data):
         return frames
     decisions = replay_data.get("decisions", [])
     return decisions if isinstance(decisions, list) else []
+
+
+def greedy_replay_retry_spans(replay):
+    """在同一席连续决策中查找已取消或撤选、且完整原样重复的闭合路径"""
+    metadata = replay.get("recording_metadata")
+    if (not isinstance(metadata, dict) or metadata.get("policy_mode") != "greedy"
+            or not isinstance(replay.get("states"), list) or not replay["states"]):
+        return {}
+    from data_types import ActionOperation
+
+    frames = get_replay_frames(replay)
+    spans = {}
+
+    def segment(frame):
+        if (isinstance(frame, dict) and frame.get("frame_type") == "decision"
+                and frame.get("source") == "model" and frame.get("player") in (0, 1)
+                and isinstance(frame.get("msg_type"), int) and isinstance(frame.get("options"), list)
+                and isinstance(frame.get("state_id"), int)
+                and 0 <= frame["state_id"] < len(replay["states"])):
+            return frame["player"], frame.get("turn"), frame.get("phase_id")
+        return None
+
+    for identity, group in groupby(enumerate(frames), key=lambda item: segment(item[1])):
+        if identity is None:
+            continue
+        group = list(group)
+        if len(group) < 3:
+            continue
+        actions = []
+        menus = []
+        backtracks = []
+        for raw_step, frame in group:
+            # 旧录像的候选按概率展示，回退后概率和候选排列都可能变化
+            choices, selected = [], []
+            operation = None
+            for option in frame.get("options") or ():
+                if not isinstance(option, dict):
+                    continue
+                signature = json.dumps({k: v for k, v in option.items()
+                                        if k not in ("confidence", "is_chosen")},
+                                       sort_keys=True, separators=(",", ":"))
+                choices.append(signature)
+                if option.get("is_chosen"):
+                    selected.append(signature)
+                    semantic = option.get("semantic")
+                    operation = semantic.get("operation_id") if isinstance(semantic, dict) else None
+            menu = (frame["state_id"], frame.get("msg_type"), tuple(sorted(choices)))
+            menus.append(menu)
+            complete = len(selected) == 1 and len(choices) == len(frame["options"])
+            actions.append((menu, selected[0]) if complete else (raw_step,))
+            backtracks.append(operation in (ActionOperation.CANCEL, ActionOperation.UNSELECT))
+        start = 0
+        while start + 2 < len(group):
+            # 保留第一次完整尝试和最后返回的真实菜单，改选的分支逐步播放
+            for size in range(1, min(256, (len(group) - start - 1) // 2) + 1):
+                repeat = start + size
+                if not backtracks[repeat - 1] or actions[repeat] != actions[start]:
+                    continue
+                path = actions[start:repeat]
+                end = repeat
+                while (end + size < len(group) and menus[end + size] == menus[start]
+                       and actions[end:end + size] == path):
+                    end += size
+                if end > repeat:
+                    spans[group[repeat - 1][0]] = (group[end][0], (end - repeat) // size)
+                    start = end
+                    break
+            else:
+                start += 1
+    return spans
+
+
+def adjacent_replay_step(current, direction, max_steps, visible_steps=()):
+    """按播放方向跳过已折叠的重复步骤，时间轴仍使用原始帧号"""
+    if not visible_steps:
+        return min(max(current + direction, 0), max_steps)
+    if direction > 0:
+        return visible_steps[min(bisect_right(visible_steps, current), len(visible_steps) - 1)]
+    return visible_steps[max(0, bisect_left(visible_steps, current) - 1)]
 
 
 def get_replay_frame_state(replay_data, frame):
