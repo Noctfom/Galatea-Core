@@ -58,7 +58,7 @@ V4 observations + exact vocabulary + compiled semantic tables
 | `gamestate.py` | Environment | Game state parsing (core!) |
 | `deck_protocol.py` | Protocol | Full construction, single-duel deck image, and BO3 upper-layer boundary |
 | `deck_trajectory.py` | Trajectory | Worker deck-profile catalogs, index remapping and lossless static-field reconstruction |
-| `deck_encoder.py` | Cognition | Unordered Main/Extra encoding, opening-deck style targets, and an opponent-style predictor for visible game states |
+| `deck_encoder.py` | Cognition | Opening and current profiles, plus an independent opponent opening style estimate from visible cards |
 | `goal_planner.py` | Cognition | Per-decision planning latent, policy/value gates and target decoder |
 | `auxiliary_heads.py` / `auxiliary_targets.py` | Learning | Training-only prediction heads and actual-outcome posterior labels |
 | `ppo_control.py` | Learning | GAE/PPO defaults, KL protection and actual-update auditing |
@@ -84,7 +84,8 @@ Semantics: exact tokens → static Lua slots/384D code vectors → trainable pro
 Backbone: numeric/categorical/public relations → Transformer (layered FiLM + SwiGLU)
 Context: 12 chain entries, 8 recent activations, 16 transitions, public hints/known deck positions
 Deck: 8 shared queries → self_opening_style and self_current_style → FiLM / shared state / planner
-Opponent style: acting seat’s visible state → deployed predictor → strength-limited policy FiLM
+Opponent opening estimate: cards visible to the observer → three groups of card features → predictor → training metrics / replay
+Legacy opponent conditioning: visible shared state → deployed snapshot → bounded policy FiLM
 Outputs: action-matching policy + value; 128D plan_latent through independent bounded gates
 Training-only: action-conditioned auxiliary heads + goal decoder (not standard ONNX outputs)
 ```
@@ -418,21 +419,35 @@ After PPO updates the policy for the iteration, the trainer encodes each distinc
 
 #### Predicting opponent deck style during play
 
-The predictor reads the acting seat’s visible state, including its own deck, visible cards, prompt and chain. After PPO, the trainer recomputes both opening deck targets and sampled visible states using the same backbone. The independent predictor receives at most one optimizer step per iteration, with both state and target detached.
+Each observer estimates the opponent’s opening style from three groups of cards.
 
-The trainer selects up to 256 games at evenly spaced positions among the accepted game segments with a usable opening deck target. Every tenth iteration, it sets aside about a fifth of this group as whole-game holdouts. It uses additional fitting slots first for opponent decklists missing from the fit, then for other evenly spaced games. Fitting and evaluation together use at most 512 games and 3,072 decision states per iteration. Only fitting games from the original evenly spaced group supply decklists for the next blind reference. [Game selection and budget](../deck_trajectory.py#L328)
+| Source | Inclusion rule |
+|---|---|
+| Visible cards originally owned by the opponent | The observer can identify the card and its original owner. Changes of control preserve attribution. An unknown owner requires confirmation. |
+| Cards the opponent is known to hold | Known cards in the opponent’s deck and hand memory with a positive lower bound |
+| Cards the opponent might still hold | Public hand memory with no confirmed copy remaining |
 
-Each fitting game contributes the seat’s first committed decision, up to four from decisions 2–64 and up to four from decision 65 onward. The trainer divides each available range into intervals and rotates the sampled position within each interval. Short and truncated games contribute only decisions that occurred. The budget covers every available phase in each selected game before distributing extra points across games in turn. Each game has equal weight in the overall and per-phase errors. Holdout games retain the first decision and one rotating point in each available later phase. [Sampling](../deck_trajectory.py#L397) · [Error weighting](../trainer.py#L210)
+Possession gives no exact opening count. For example, a public search followed by a concealed set can leave a card in the third group. Each group uses distinct model card IDs and excludes reserved IDs, generated tokens and missing static entries. The same card can appear in different groups. After a move the original owner may be unavailable until the next query. Chain and prompt entries can fill the context before hand memory fits. Only the current observation supplies evidence.
 
-The PTH stores the predictor, its optimizer and up to 64 recent training decklists. Normal resumes restore them. BC carries the current predictor forward. A weights-only PPO branch starts fresh optimizers. On migration from a frozen target, the style head learns in the new coordinate system and the policy follows its existing checkpoint resume rules. The PTH and the usual runtime resources suffice.
+The predictor reuses the current model’s card ID, race, attribute, set codes and Lua features. It concatenates three group means (zero for empty groups) and three log-transformed counts of distinct IDs, using `log(1 + count)`. At model width 512 the resulting 1,539 features pass through a 128-unit hidden layer with SiLU and a 512-unit output layer. Empty input leaves only the learned prior. The predictor excludes the decision maker, prompts, the observer’s decklist, candidates, play history and shared state. [Extraction and encoding](../deck_encoder.py#L290)
 
-Opponent FiLM conditions the actor. At each action decision a deployed predictor estimates style from the acting seat's visible state. A low-rank projection supplies scale and shift immediately before the action intent projection. PPO learns the projection from action advantages, while the independent predictor learns from complete opening lists after collection. The player's own style still conditions the Transformer layers. Opponent FiLM acts once and shares the per-game own-deck FiLM mask. The critic and style predictor both read the state before opponent conditioning.
+After PPO, the trainer uses the same weights to encode card features and opening targets. The independent predictor receives at most one optimizer step per iteration, with both features and targets detached. Complete opponent decklists supply targets, grouping and comparisons only.
 
-Every ten iterations the Trainer scores whole held-out nonmirror games. Adjusting policy requires the feature to be enabled, at least four such games, positive variation across distinct deck targets, positive reference-mean MSE and finite scores. A first candidate qualifies if its MSE is **strictly lower** than the reference mean’s MSE. If a predictor is active, the candidate must also improve on that predictor on the same states. Set `g = 1 − lowest eligible predictor MSE / reference MSE`. Strength moves toward `g` clamped to `[0, 1]` by at most 1/8 per assessment. For example, reference MSE 0.050 and first candidate MSE 0.049 can enable strength 0.02. If both lag the reference, strength falls. Insufficient evidence leaves the snapshot and strength intact.
+The trainer selects up to 256 games at evenly spaced positions among the accepted game segments with a usable opening deck target. Every tenth iteration, it sets aside about a fifth of this group as whole-game holdouts. It uses additional fitting slots first for opponent decklists missing from the fit, then for other evenly spaced games. Fitting and evaluation together use at most 512 games and 3,072 decision states per iteration. Only fitting games from the original evenly spaced group supply decklists for the next blind reference. [Game selection and budget](../deck_trajectory.py#L314)
 
-The absolute scale increment and shift are each bounded by 0.10 times strength. Migration from an older PTH starts with zero output weights and zero strength. Normal resumes restore projection weights, the deployed predictor, strength and the training switch. The WebUI **Opponent style in policy** setting inherits the checkpoint by default and enables the feature for new training. Select predictor-only or use `train --no-opponent-style-film` for a matched control. Arena and historical opponents use the policy saved in their respective artifacts.
+Each fitting game contributes the seat’s first committed decision, up to four from decisions 2–64 and up to four from decision 65 onward. The trainer divides each available range into intervals and rotates the sampled position within each interval. Short and truncated games contribute only decisions that occurred. The budget covers every available phase in each selected game before distributing extra points across games in turn. Each game has equal weight in the overall and per-phase errors. Holdout games retain the first decision and one rotating point in each available later phase. [Sampling](../deck_trajectory.py#L383) · [Error weighting](../trainer.py#L212)
 
-When Arena records predictions, a PTH with a trained style head estimates the opponent’s style from its seat’s visible state at its own decisions. When the opponent’s opening Main and Extra Deck are known, the recording compares the prediction with the same model’s encoding of those decks. A lower mean squared error indicates a closer match. See the [TensorBoard metric guide](tensorboard_metrics_en.md#12-predicting-opponent-deck-style) for baselines and slices.
+The PTH entry `opponent_style_predictor` stores `target_mode=current_opening_public_v2`, `input_mode=visible_cards_v1`, predictor weights, the separate optimizer and up to 64 recent reference decklists. Matching records resume training. The old shared-state predictor used different inputs, so migration starts this predictor afresh. Policy and PPO optimizer restoration follow their existing rules. BC carries the predictor forward. Initializing PPO from weights resets optimizer state.
+
+**Interaction with policy conditioning**
+
+Training and replay use the card predictor independently. Evaluation scores cannot replace the deployed policy snapshot or change conditioning strength. The observer’s opening and current profiles still feed layered FiLM, the shared state and the planner.
+
+Checkpoints with active legacy conditioning still apply their deployed predictor to the shared state before action intent projection. Each scale increment and shift is bounded by 0.10 times strength. The snapshot and strength stay fixed. PPO can still train the downstream projection when enabled. The WebUI inherits the checkpoint setting by default. Use `train --no-opponent-style-film` to disable it. New models and checkpoints with zero strength stay inactive.
+
+**Arena replay**
+
+With prediction recording enabled and the opposing opening Main and Extra lists available, a PTH with the card predictor evaluates every recorded event and decision from its own seat. Each observer encodes the actual opposing opening list once for scoring. The replay plots mean squared error across vector coordinates. The estimate can remain unchanged through a decision handoff if the evidence stays the same. Shared-state predictors record errors only on their own decisions. Different models may have different representation spaces, so comparisons across seats cannot establish playing strength. [Metrics and baselines](tensorboard_metrics_en.md#12-predicting-opponent-deck-style)
 
 ### V4 Player and Categorical Global State
 

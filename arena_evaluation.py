@@ -5,7 +5,7 @@ import math
 
 import torch
 
-from decision_evaluation import serialize_state_evaluation
+from decision_evaluation import OPPONENT_EVIDENCE_MODE, serialize_state_evaluation
 
 
 class ArenaStateEvaluator:
@@ -21,6 +21,7 @@ class ArenaStateEvaluator:
         self.style_targets = {}
         self.style_status = {}
         self.pending = [[], []]
+        self.pending_styles = [[], []]
         self.batch_limits = [self.BATCH_SIZE, self.BATCH_SIZE]
         for player, bot in enumerate(self.bots):
             if bot is None:
@@ -58,10 +59,10 @@ class ArenaStateEvaluator:
 
     @torch.no_grad()
     def serialize_prediction(self, player, sequence_id, value, state_repr, predictions):
-        """只对实际模型决策的行动席记录风格误差，复用出招时的同一份可见状态"""
+        """旧预测头仅在本席出招时读取共享状态，公开牌预测走逐帧批处理"""
         evaluation = self._serialize(player, sequence_id, value, predictions)
         target = self.style_targets.get(player)
-        if target is not None:
+        if target is not None and getattr(self.bots[player], 'opponent_style_input_mode', None) is None:
             try:
                 estimate = self.bots[player].opponent_style_predictor(state_repr)
                 if target.ndim != 1 or estimate.shape != (1, target.numel()):
@@ -74,10 +75,11 @@ class ArenaStateEvaluator:
                 self._record_failure(f'opponent_style_P{player}', f'⚠️ [Arena] P{player} 构筑预测对照不可用：{error}')
         return evaluation
 
-    def queue_frame(self, snapshot, sequence_id, *, existing=None, snapshot_source='message_mirror'):
+    def queue_frame(self, snapshot, sequence_id, *, existing=None, observations=None, snapshot_source='message_mirror'):
         """立即编码当时的单席可见状态，只暂存有界数量的张量，不持有可变场面"""
         result = {}
         existing = existing or {}
+        observations = observations or {}
         # 被动观测不借用当前行动者候选，避免隐藏候选泄露与伪造本方决策
         state_snapshot = replace(snapshot, valid_actions=[])
         for player, bot in enumerate(self.bots):
@@ -86,15 +88,64 @@ class ArenaStateEvaluator:
             try:
                 evaluation = existing.get(player)
                 if evaluation is not None:
-                    result[str(player)] = dict(evaluation, snapshot_source=snapshot_source)
-                    continue
-                observation = bot.encoder.encode_state(state_snapshot, player_id=player)
-                self.pending[player].append((observation, result, sequence_id, snapshot_source))
-                if len(self.pending[player]) >= self.batch_limits[player]:
-                    self._flush_player(player)
+                    entry = dict(evaluation, snapshot_source=snapshot_source)
+                    result[str(player)] = entry
+                    observation = observations.get(player)
+                else:
+                    entry = {'snapshot_source': snapshot_source}
+                    observation = bot.encoder.encode_state(state_snapshot, player_id=player)
+                    self.pending[player].append((observation, result, sequence_id, entry))
+                    if len(self.pending[player]) >= self.batch_limits[player]:
+                        self._flush_player(player)
             except Exception as error:
                 self._record_failure(str(player), f'⚠️ [Arena] P{player} 状态预测不可用：{error}')
+                continue
+            if (player in self.style_targets
+                    and getattr(bot, 'opponent_style_input_mode', None) == OPPONENT_EVIDENCE_MODE):
+                try:
+                    from deck_encoder import OPPONENT_EVIDENCE_KEYS
+                    # 行动席复用出招前的 CPU 观测，其他帧复用本席状态观测，队列只保留公开牌所需字段
+                    if observation is None:
+                        observation = bot.encoder.encode_state(state_snapshot, player_id=player)
+                    evidence = {key: observation[key] for key in OPPONENT_EVIDENCE_KEYS}
+                    self.pending_styles[player].append((evidence, entry))
+                    if len(self.pending_styles[player]) >= self.BATCH_SIZE:
+                        self._flush_styles(player)
+                except Exception as error:
+                    self._record_failure(f'opponent_style_P{player}', f'⚠️ [Arena] P{player} 构筑预测对照不可用：{error}')
         return result
+
+    def _flush_styles(self, player):
+        rows, self.pending_styles[player] = self.pending_styles[player], []
+        if rows:
+            self._score_styles(player, rows)
+
+    @torch.no_grad()
+    def _score_styles(self, player, rows):
+        """两席各自合批，目标只用于误差计算，结果仅写入录像副本"""
+        bot = self.bots[player]
+        try:
+            from deck_encoder import encode_opponent_evidence
+            batch = {key: torch.cat([row[0][key] for row in rows]) for key in rows[0][0]}
+            estimate = bot.opponent_style_predictor(encode_opponent_evidence(bot.net, batch))
+            target = self.style_targets[player]
+            if target.ndim != 1 or estimate.shape != (len(rows), target.numel()):
+                raise ValueError('构筑预测与当前开局目标维度不匹配')
+            errors = (estimate - target).square().mean(dim=1).cpu().tolist()
+        except Exception as error:
+            if len(rows) == 1:
+                self._record_failure(f'opponent_style_P{player}', f'⚠️ [Arena] P{player} 构筑预测对照不可用：{error}')
+                return
+        else:
+            for (_, entry), mse in zip(rows, errors):
+                if math.isfinite(mse):
+                    entry.update(opponent_style_input_mode=OPPONENT_EVIDENCE_MODE, opponent_style_mse=mse)
+                else:
+                    self._record_failure(f'opponent_style_P{player}', f'⚠️ [Arena] P{player} 构筑预测误差非有限')
+            return
+        mid = len(rows) // 2
+        self._score_styles(player, rows[:mid])
+        self._score_styles(player, rows[mid:])
 
     def _flush_player(self, player):
         rows, self.pending[player] = self.pending[player], []
@@ -119,11 +170,12 @@ class ArenaStateEvaluator:
             if isinstance(error, torch.OutOfMemoryError):
                 self.batch_limits[player] = min(self.batch_limits[player], max(1, len(rows) // 2))
         else:
-            for i, (_, result, sequence_id, source) in enumerate(rows):
+            for i, (_, result, sequence_id, entry) in enumerate(rows):
                 try:
                     prediction = {key: t[i:i + 1] for key, t in predictions.items()}
                     measured = self._serialize(player, sequence_id, value[i:i + 1], prediction)
-                    result[str(player)] = dict(measured, snapshot_source=source)
+                    entry.update(measured)
+                    result[str(player)] = entry
                 except Exception as error:
                     self._record_failure(str(player), f'⚠️ [Arena] P{player} 状态预测不可用：{error}')
             return
@@ -135,20 +187,22 @@ class ArenaStateEvaluator:
     def flush(self):
         for player in (0, 1):
             self._flush_player(player)
+            self._flush_styles(player)
 
-    def evaluate(self, snapshot, sequence_id, *, existing=None, snapshot_source='message_mirror'):
+    def evaluate(self, snapshot, sequence_id, *, existing=None, observations=None, snapshot_source='message_mirror'):
         """同步读取单帧，录像路径可在保存前合批补齐同一席的多帧"""
-        result = self.queue_frame(snapshot, sequence_id, existing=existing, snapshot_source=snapshot_source)
+        result = self.queue_frame(snapshot, sequence_id, existing=existing, observations=observations,
+                                  snapshot_source=snapshot_source)
         self.flush()
         return result
 
 
 def record_frame_evaluations(logger, evaluator, snapshot, sequence_id, *,
-                             previous_frame_count, existing=None, snapshot_source='message_mirror'):
+                             previous_frame_count, existing=None, observations=None, snapshot_source='message_mirror'):
     """只向刚刚成功记录的帧附加预测，不增删帧、不调用引擎或修改决策"""
     if evaluator is None or not logger.is_active or len(logger.thoughts) != previous_frame_count + 1:
         return
     logger.thoughts[-1]['evaluations'] = evaluator.queue_frame(
-        snapshot, sequence_id, existing=existing, snapshot_source=snapshot_source)
+        snapshot, sequence_id, existing=existing, observations=observations, snapshot_source=snapshot_source)
     logger.frame_evaluator = evaluator
     logger.recording_metadata['evaluation_failures'] = evaluator.failures

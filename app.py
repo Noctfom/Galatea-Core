@@ -326,7 +326,7 @@ def render_arena_deck_source(prefix, catalog, allow_follow=False):
 # ==========================================
 # 🚀 全局版本控制与智能探测器
 # ==========================================
-LOCAL_VERSION = "3.19.3"  # 当前本地版本号
+LOCAL_VERSION = "3.19.4"  # 当前本地版本号
 REMOTE_VERSION_URL = "https://raw.githubusercontent.com/Noctfom/Galatea-Core/main/version.txt"
 
 @st.cache_data(ttl=10800, show_spinner=False) # 缓存 3 小时，绝不拖慢用户启动速度
@@ -756,7 +756,8 @@ def render_training_runtime():
                 'Gamma / GAE lambda': f"{config.get('gamma')} / {config.get('gae_lambda')}",
                 'Entropy / Clip': f"{config.get('entropy')} / {config.get('clip_eps')}",
                 'PPO epochs / Target KL': f"{config.get('ppo_epochs')} / {config.get('target_kl')}",
-                _('对手风格参与出招', 'Opponent style in policy'): config.get('opponent_style_film', '—'),
+                _('允许使用旧版对手调制', 'Allow legacy opponent conditioning'): config.get('opponent_style_film', '—'),
+                _('旧版对手调制实际强度（0 为关闭）', 'Legacy conditioning strength (0 = off)'): config.get('opponent_style_film_strength', '—'),
                 'ONNX / compile / CUDA Graph': f"{config.get('onnx')} / {config.get('compile')} / {config.get('inference_cuda_graph')}",
                 _('中央搬运布局', 'Central transfer layout'): config.get('inference_transport'),
                 _('卡组目录', 'Deck directory'): config.get('deck_dir'), _('保存目录', 'Save directory'): config.get('save_dir'),
@@ -1591,14 +1592,14 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
                 )
         
             style_modes = {
-                'inherit': _('沿用检查点（新训练启用）', 'Inherit from checkpoint (enabled for new training)'),
-                'enable': _('按预测表现逐步启用', 'Enable gradually with held-out prediction gains'),
-                'disable': _('仅学习预测，关闭出招调制', 'Train the predictor with policy conditioning off'),
+                'inherit': _('沿用检查点开关（新模型无调制）', 'Inherit checkpoint setting (new models start at zero)'),
+                'enable': _('允许使用检查点已有的调制', 'Allow conditioning saved in the checkpoint'),
+                'disable': _('关闭旧版对手调制', 'Disable legacy opponent conditioning'),
             }
-            style_mode = st.selectbox(_('对手风格参与出招', 'Opponent style in policy'), list(style_modes),
+            style_mode = st.selectbox(_('旧版对手风格调制', 'Legacy opponent style conditioning'), list(style_modes),
                 format_func=style_modes.get, key='training_opponent_style_film',
-                help=_('启用后，训练器每 10 轮检查非镜像留出局，用优于参考均值的预测逐步调节动作评分。仅学习预测适合做同起点棋力对照。',
-                       'When enabled, the trainer reviews held-out nonmirror games every 10 iterations. Predictions that beat the reference mean can gradually influence action scores. Use predictor-only for a matched policy comparison.'))
+                help=_('新预测头独立学习，只用于评估和回放。若检查点已保存旧版预测器和非零调制强度，沿用它们可保留原有出招方式。训练期间暂停自动替换预测器和调整强度。新模型或强度为 0 的模型即使允许也不会启用调制。',
+                       'The new predictor learns independently for evaluation and replay. Allow conditioning to keep a checkpoint’s deployed predictor and nonzero strength. Both stay fixed during training. This setting has no effect on new models or checkpoints with zero strength.'))
 
         # --- 高级开关 ---
         st.write(_("⚡ 高级开关", "⚡ Advanced Toggles"))
@@ -2069,8 +2070,8 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
             d_record_evaluations = st.checkbox(
                 _("记录 AI 预测曲线（仅录像局）", "Record AI prediction curves (logged games only)"),
                 key="arena_record_evaluations", value=False,
-                help=_("逐事件和决策记录各模型席的胜平负与预计剩余转移事件数。带有已训练风格头的模型只在本席实际出招时记录对手构筑风格误差。启用后会增加录像局的推理时间和文件体积。",
-                       "Records each model seat’s outcome and remaining-transition predictions on events and decisions. A trained style head records opponent deck style error at that seat’s own decisions. Recording adds inference time and increases replay size."),
+                help=_("逐事件和决策记录各模型席的胜平负与预计剩余转移事件数。新风格头根据本席可见的卡片逐帧预测对手开局构筑，旧风格头只在本席出招时记录误差。启用后会增加录像局的推理时间和文件体积。",
+                       "Records each model seat’s outcome and remaining-transition predictions on events and decisions. New style heads estimate the opponent’s opening deck from cards visible to each seat on every frame. Legacy heads record errors only at that seat’s decisions. Recording adds inference time and increases replay size."),
             )
             d_protocol_audit = st.checkbox(
                 _("V3 观测审计 (--protocol-audit)", "V3 Observation Audit (--protocol-audit)"),
@@ -2248,7 +2249,7 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
                 wb_evaluations = False
                 if wb_record and wb_other == 'model':
                     wb_evaluations = st.checkbox(_("记录原生模型侧状态预测曲线", "Record Native Model State-Prediction Curves"),
-                        value=False, key='wb_evaluations', help=_("逐帧记录模型席的胜平负和预计剩余事件数。带有已训练风格头的模型只在本席实际出招时记录对手构筑风格误差。额外的 CPU 推理会增加对局耗时。", "Records outcome and remaining-event predictions for the model seat on each replay frame. A trained style head records opponent deck style error at that seat’s own decisions. Additional CPU inference increases game duration."))
+                        value=False, key='wb_evaluations', help=_("逐帧记录模型席的胜平负和预计剩余事件数。新风格头根据本席可见的卡片逐帧预测对手开局构筑，旧风格头只在本席出招时记录误差。额外的 CPU 推理会增加对局耗时。", "Records outcome and remaining-event predictions for the model seat on each replay frame. New style heads estimate the opponent’s opening deck from cards visible to each seat on every frame. Legacy heads record errors only at that seat’s decisions. Additional CPU inference increases game duration."))
                 st.caption(_("原始 Core 捕获始终开启；全息录像和终局重放校验是两个独立选项。", "Raw Core capture is always enabled; Holographic Replay and terminal replay verification are separate options."))
                 wb_verify = st.checkbox(_("终局后独立转换与重放", "Convert and Independently Replay After Terminal"), value=True,
                     key='wb_verify',
@@ -2671,8 +2672,8 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
             im_eval_predictions = False
             if im_eval_replay:
                 im_eval_predictions = st.checkbox(_("记录模型侧AI预测曲线", "Record Model AI Prediction Curves"), value=True,
-                    key='imitation_eval_predictions', help=_("逐帧记录模型席的胜平负和预计剩余事件数。带有已训练风格头的模型只在本席实际出招时记录对手构筑风格误差。BC 监督动作，共享表示的变化也会影响预测。启用后增加 CPU 推理耗时。",
-                        "Records model-side outcome and remaining-event predictions on each frame. A trained style head records opponent deck style error at that seat’s own decisions. BC supervises actions, and changes to shared features can shift predictions. Recording adds CPU inference time."))
+                    key='imitation_eval_predictions', help=_("逐帧记录模型席的胜平负和预计剩余事件数。新风格头根据本席可见的卡片逐帧预测对手开局构筑，旧风格头只在本席出招时记录误差。BC 监督动作，共享表示的变化也会影响预测。启用后增加 CPU 推理耗时。",
+                        "Records model-side outcome and remaining-event predictions on each frame. New style heads estimate the opponent’s opening deck from cards visible to each seat on every frame. Legacy heads record errors only at that seat’s decisions. BC supervises actions, and changes to shared features can shift predictions. Recording adds CPU inference time."))
             if st.button(_("启动对局评测（不学习）", "Run Playing Evaluation (No Learning)"), key='imitation_eval_start',
                 disabled=not im_eval_dataset or not im_eval_model or im_eval_model == 'None' or (im_eval_role == 'regression' and not im_eval_executors),
                 help=_("候选和基线分别运行同一计划，输出胜负、异常与描述性区间。不会修改权重或回流示范训练。", "Runs the shared schedule for candidate/baseline, reporting outcomes, aborts and descriptive intervals. No weight updates or demonstration ingestion.")):

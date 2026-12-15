@@ -1,11 +1,14 @@
 # 本文件实现可复用、对卡片排列不敏感的卡组关系编码器
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import NamedTuple, Optional
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+from deck_protocol import OPPONENT_EVIDENCE_MODE
 
 
 DECK_LATENT_COUNT = 8
@@ -284,26 +287,118 @@ class DeckCardFeatures:
         )
 
 
-class OpponentStylePredictor(nn.Module):
-    """从决策席已有的场面表示预测对手开局风格向量"""
+OPPONENT_EVIDENCE_KEYS = (
+    'padding_mask', 'card_owner_role', 'card_idx',
+    'known_deck_flags', 'known_deck_idx',
+    'current_context_mask', 'current_context_kind', 'current_context_subtype', 'current_context_code',
+)
 
-    def __init__(self, width: int) -> None:
+
+def opponent_evidence_groups(batch):
+    """只从本席已投影的观测取三组卡名，组内不保留位置、重复次数或揭示顺序"""
+    from card_vocab import FIRST_CARD_TOKEN_ID
+    from public_observation import HAND_MEMORY_KIND
+
+    data = {key: batch[key].detach().cpu().numpy() for key in OPPONENT_EVIDENCE_KEYS}
+    # 原所有者与当前控制者分离，所有者不明时不推断归属
+    owned = data['padding_mask'].astype(bool) & (data['card_owner_role'] == 2)
+    deck = (data['known_deck_flags'][:, 1] & 1) != 0
+    memory = data['current_context_mask'].astype(bool) & (data['current_context_kind'] == HAND_MEMORY_KIND)
+    confirmed = memory & (data['current_context_subtype'] == 1)
+    possible = memory & (data['current_context_subtype'] == 2)
+
+    def distinct(*groups):
+        return tuple(sorted({idx for group in groups for idx in group.tolist() if idx >= FIRST_CARD_TOKEN_ID}))
+
+    result = []
+    for i, mask in enumerate(owned):
+        codes = data['current_context_code'][i]
+        result.append((
+            distinct(data['card_idx'][i, mask]),
+            distinct(data['known_deck_idx'][i, 1, deck[i]], codes[confirmed[i]]),
+            distinct(codes[possible[i]]),
+        ))
+    return result
+
+
+@lru_cache(maxsize=2)
+def _evidence_card_codes(vocabulary):
+    """精确词表按编号连续排列，仅缓存反查表，不缓存任何模型特征"""
+    from card_vocab import FIRST_CARD_TOKEN_ID
+    return (0,) * FIRST_CARD_TOKEN_ID + tuple(vocabulary.cards)
+
+
+@torch.no_grad()
+@torch.autocast('cpu', enabled=False)
+@torch.autocast('cuda', enabled=False)
+def encode_opponent_evidence(model, batch):
+    """按来源汇聚当前模型的逐卡静态特征，空组输出零向量与零种数"""
+    from card_reader import card_db, read_deck_card_metadata
+    from card_vocab import get_default_card_vocabulary
+    from game_constants import CardType
+
+    model = getattr(model, '_orig_mod', model)
+    vocabulary = get_default_card_vocabulary()
+    if model.card_vocab_hash != vocabulary.vocabulary_hash:
+        raise ValueError('当前模型与对手可见卡片的精确词表不匹配')
+    codes = _evidence_card_codes(vocabulary)
+    rows = opponent_evidence_groups(batch)
+    device = model.card_embed.weight.device
+    # 同一批的同种卡只编码一次，排除衍生物与缺失的静态条目
+    groups = [group for row in rows for group in row]
+    tokens = sorted({idx for group in groups for idx in group if idx < len(codes)})
+    records = []
+    indices = {}
+    for idx in tokens:
+        code = codes[idx]
+        card_type = card_db.get_full_stats(code)[0]
+        if not card_type or card_type & CardType.TOKEN:
+            continue
+        race, attr, families = read_deck_card_metadata(code)
+        indices[idx] = len(records)
+        records.append((idx, race, attr, *families))
+    if not records:
+        return torch.zeros((len(rows), 3 * model.d_model + 3), dtype=torch.float32, device=device)
+
+    cards = torch.tensor(records, dtype=torch.long, device=device)
+    features = model.deck_card_features(cards[:, 0], cards[:, 1], cards[:, 2], cards[:, 3:]).float()
+    offsets, flat = [0], []
+    for group in groups:
+        flat.extend(indices[idx] for idx in group if idx in indices)
+        offsets.append(len(flat))
+    offsets = torch.tensor(offsets, dtype=torch.long, device=device)
+    pooled = F.embedding_bag(
+        torch.tensor(flat, dtype=torch.long, device=device), features, offsets,
+        mode='mean', include_last_offset=True,
+    )
+    counts = offsets.diff().view(len(rows), 3).float().log1p()
+    return torch.cat((pooled.view(len(rows), -1), counts), dim=1)
+
+
+class OpponentStylePredictor(nn.Module):
+    """独立预测对手开局风格，保留旧策略快照所用的场面输入形状"""
+
+    def __init__(self, width: int, *, input_mode=None) -> None:
         super().__init__()
+        if input_mode not in (None, OPPONENT_EVIDENCE_MODE):
+            raise ValueError('未知的对手构筑预测输入')
+        self.input_mode = input_mode
+        input_width = 3 * width + 3 if input_mode == OPPONENT_EVIDENCE_MODE else width
         hidden = min(width, 128)
         # 固定独立的 CPU 初始化，接续旧检查点时不改变策略和采样器的随机序列
         with torch.random.fork_rng(devices=[]):
             torch.default_generator.manual_seed(0)
             self.layers = nn.Sequential(
-                nn.Linear(width, hidden, device='cpu', dtype=torch.float32),
+                nn.Linear(input_width, hidden, device='cpu', dtype=torch.float32),
                 nn.SiLU(),
                 nn.Linear(hidden, width, device='cpu', dtype=torch.float32),
             )
 
     @torch.autocast('cpu', enabled=False)
     @torch.autocast('cuda', enabled=False)
-    def forward(self, state_repr: torch.Tensor) -> torch.Tensor:
-        """从行动方已编码的可见状态预测当前模型的 FP32 开局风格"""
-        return self.layers(state_repr.detach().float())
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        """预测头的梯度始终止于输入"""
+        return self.layers(features.detach().float())
 
 
 @torch.no_grad()

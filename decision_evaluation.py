@@ -2,6 +2,8 @@
 
 import math
 
+from deck_protocol import OPPONENT_EVIDENCE_MODE
+
 EVALUATION_FORMAT_VERSION = 1
 MAX_DISPLAY_EVENTS = 1_000_000
 
@@ -97,7 +99,7 @@ def replay_evaluation_summary(replay):
         if not isinstance(frame, dict):
             continue
         entries = list(_frame_evaluations(frame))
-        # 旧录像也可能在双席事件快照上保存风格值，只展示可确认的本席模型出招
+        # 旧头只认本席出招，新头逐席标识，允许一局内两个模型各用自己的预测方式
         actor = frame.get('player')
         is_model_decision = (frame.get('frame_type', default_frame_type) == 'decision'
                              and frame.get('source') == 'model' and type(actor) is int)
@@ -117,9 +119,12 @@ def replay_evaluation_summary(replay):
                 'snapshot_source': evaluation.get('snapshot_source', 'legacy_decision'),
             }
             style_mse = evaluation.get('opponent_style_mse')
-            if (is_model_decision and actor == player
+            mode = evaluation.get('opponent_style_input_mode')
+            if ((mode == OPPONENT_EVIDENCE_MODE or (mode is None and is_model_decision and actor == player))
                     and type(style_mse) in (float, int) and 0 <= style_mse < math.inf):
                 point['opponent_style_mse'] = style_mse
+                if mode == OPPONENT_EVIDENCE_MODE:
+                    point['opponent_style_input_mode'] = mode
             points.append(point)
             stats = coverage[side]
             stats['valid'] += 1

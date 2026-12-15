@@ -63,6 +63,7 @@ class AiBot:
             restore_model_state_strict(self.net, checkpoint)
             self.net.eval()
             self.opponent_style_predictor = None
+            self.opponent_style_input_mode = None
             self.opponent_style_load_error = False
             if record_evaluations:
                 from checkpoint_utils import current_opponent_style_predictor
@@ -70,9 +71,10 @@ class AiBot:
                 try:
                     saved = current_opponent_style_predictor(checkpoint)
                     if saved is not None and saved['update_steps'] > 0:
-                        head = OpponentStylePredictor(self.net.d_model)
+                        head = OpponentStylePredictor(self.net.d_model, input_mode=saved.get('input_mode'))
                         head.load_state_dict(saved['model_state_dict'], strict=True)
                         self.opponent_style_predictor = head.to(self.device).eval()
+                        self.opponent_style_input_mode = saved.get('input_mode')
                 except (TypeError, ValueError, RuntimeError) as error:
                     self.opponent_style_load_error = True
                     print(f'⚠️ [Arena] 无法读取录像用构筑预测头：{error}')

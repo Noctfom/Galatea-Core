@@ -419,6 +419,8 @@ class OpponentPolicyFiLM(nn.Module):
     @torch.no_grad()
     def publish(self, predictor, strength):
         """在采集轮之间更新预测器和调制强度，保留图捕获的张量地址"""
+        if predictor.input_mode != self.predictor.input_mode:
+            raise ValueError('对手风格预测头与策略调制的输入不一致')
         strength = float(strength)
         if not 0.0 <= strength <= 1.0:
             raise ValueError('对手风格调制强度须在 0 到 1 之间')

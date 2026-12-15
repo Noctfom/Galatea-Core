@@ -1,6 +1,7 @@
 """全息预测展示：本地化双视角曲线、持久显示开关、播放游标及预测覆盖诊断"""
 
-from decision_evaluation import latest_replay_evaluations, replay_evaluation_summary, replay_evaluation_actual
+from decision_evaluation import (OPPONENT_EVIDENCE_MODE, latest_replay_evaluations,
+                                 replay_evaluation_summary, replay_evaluation_actual)
 from replay_utils import get_replay_frames
 
 
@@ -149,9 +150,14 @@ def render_replay_evaluations(replay, step, translate, *, summary=None):
         'Blue shows P0 and orange shows P1. Each seat predicts from its own visible information. The timeline starts at step 0 and includes events. Remaining length counts transitions.'))
     latest = latest_replay_evaluations(points, step + 1)
     latest_styles = latest_replay_evaluations(style_points, step + 1)
-    if style_points:
-        st.caption(_('风格误差只在该席模型实际出招时画点。两次出招之间，读数保留上次预测的步数。',
-                     'Style error is plotted at that seat’s model decisions. Between decisions, the reading shows the step of its last prediction.'))
+    evidence_sides = {p['perspective'] for p in style_points if p.get('opponent_style_input_mode') == OPPONENT_EVIDENCE_MODE}
+    if evidence_sides:
+        st.caption(_(f"{'、'.join(sorted(evidence_sides))} 根据本席可见的对手卡牌逐帧预测开局构筑。可见证据相同时，误差可保持不变。",
+                     f"Per-frame predictions for {' and '.join(sorted(evidence_sides))} use visible opponent cards to infer the opening deck. Unchanged evidence can yield the same error."))
+    decision_sides = sorted(style_sides - evidence_sides)
+    if decision_sides:
+        st.caption(_(f"{'、'.join(decision_sides)} 使用旧版预测头，仅在该席模型实际出招时记录风格误差。两次出招之间显示上次预测的步数。",
+                     f"Legacy predictions for {' and '.join(decision_sides)} are recorded only at each seat’s own decisions. Between decisions, the reading shows the step of the last prediction."))
     if points:
         _render_prediction_charts(summary, style_points, latest, latest_styles, step, _)
     else:
@@ -185,8 +191,12 @@ def render_replay_evaluations(replay, step, translate, *, summary=None):
         style_point = latest_styles[side]
         if style_point:
             style_step = style_point['frame'] - 1
-            source = (_(f'本步决策 · 第 {style_step} 步', f'current decision · step {style_step}')
-                      if style_step == step else _(f'上次预测于第 {style_step} 步', f'last predicted at step {style_step}'))
+            if style_step != step:
+                source = _(f'上次预测于第 {style_step} 步', f'last predicted at step {style_step}')
+            elif style_point.get('opponent_style_input_mode') == OPPONENT_EVIDENCE_MODE:
+                source = _(f'当前帧 · 第 {style_step} 步', f'current frame · step {style_step}')
+            else:
+                source = _(f'本步决策 · 第 {style_step} 步', f'current decision · step {style_step}')
             columns[3].metric(f'{side} ' + _(f'对手构筑风格误差（{source}）', f'Opponent style MSE ({source})'),
                               f"{style_point['opponent_style_mse']:.4g}")
         elif side in style_sides:

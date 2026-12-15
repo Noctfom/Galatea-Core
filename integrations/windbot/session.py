@@ -308,6 +308,7 @@ def run_controlled_duel(*, executor, runtime=None, mono=None, opponent_executor=
                                 record_frame_evaluations(logger, evaluator, replay_snapshot,
                                     interpreter.brain.transition_recorder.next_sequence_id,
                                     previous_frame_count=previous_frames, snapshot_source='decision_query',
+                                    observations={actor: observation} if selected is not None else None,
                                     existing={actor: evaluation} if evaluation is not None else None)
                             interpreter.brain.begin_transition_event(actor, kind, raw_response)
                             result['decisions'] += 1

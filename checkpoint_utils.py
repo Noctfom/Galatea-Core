@@ -10,6 +10,7 @@ from pathlib import Path
 
 import torch
 
+from deck_protocol import OPPONENT_EVIDENCE_MODE
 from protocol_schema import (
     CANDIDATE_CONTEXT_VERSION,
     OPPONENT_FILM_VERSION,
@@ -29,6 +30,7 @@ from training_validation import validate_model_prefix
 # 仅表示训练检查点数据协议，必须独立于 app.py 中的框架版本维护
 CHECKPOINT_FORMAT_VERSION = 3
 OPPONENT_STYLE_TARGET_MODE = 'current_opening_v1'
+OPPONENT_EVIDENCE_TARGET_MODE = 'current_opening_public_v2'
 DEFAULT_MODEL_PREFIX = "galatea"
 MAX_CHECKPOINT_FILE_BYTES = 32 * 1024 * 1024 * 1024
 LEGACY_CARD_EMBEDDING_LAYOUT = 'modulo_v1'
@@ -641,13 +643,21 @@ def canonical_model_state_dict(model, *, to_cpu=False):
 
 
 def current_opponent_style_predictor(checkpoint):
-    """只读取按当期完整开局牌表监督的风格头，旧坐标的权重与动量不参与迁移"""
+    """按记录的输入协议读取开局预测头，调用方据此选择共享状态或公开证据"""
     saved = checkpoint.get('opponent_style_predictor')
     if saved is None:
         return None
     if not isinstance(saved, dict):
         raise ValueError('检查点中的对手风格预测器记录不是字典')
-    if saved.get('target_mode') != OPPONENT_STYLE_TARGET_MODE:
+    # 先按输入协议区分独立预测头与旧场面头，避免旧读取器把新头接回策略
+    mode = saved.get('target_mode')
+    if mode == OPPONENT_EVIDENCE_TARGET_MODE:
+        if saved.get('input_mode') != OPPONENT_EVIDENCE_MODE:
+            raise ValueError('对手风格预测器的公开证据输入标记缺失或不受支持')
+    elif mode == OPPONENT_STYLE_TARGET_MODE:
+        if 'input_mode' in saved:
+            raise ValueError('旧版对手风格预测器不能带有独立输入标记')
+    else:
         return None
     if (not isinstance(saved.get('model_state_dict'), dict)
             or not saved['model_state_dict']

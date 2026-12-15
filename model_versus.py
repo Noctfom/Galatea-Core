@@ -975,6 +975,7 @@ class ModelArena:
                                     brain.transition_recorder.next_sequence_id,
                                     previous_frame_count=previous_frame_count,
                                     existing={player_to_act: evaluation} if evaluation is not None else None,
+                                    observations={player_to_act: tensor_dict},
                                     snapshot_source='decision_query',
                                 )
 

@@ -11,6 +11,7 @@ from typing import Iterable, Mapping, Optional, Sequence, Tuple
 
 DECK_PROTOCOL_FORMAT_VERSION = 1
 MAX_DECK_PROFILE_ENTRIES = 128
+OPPONENT_EVIDENCE_MODE = 'visible_cards_v1'
 
 
 class DeckSection(IntEnum):

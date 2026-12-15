@@ -92,7 +92,7 @@ from checkpoint_utils import (
     restore_model_state_strict,
     restore_training_optimizer,
     training_network_config,
-    OPPONENT_STYLE_TARGET_MODE,
+    OPPONENT_EVIDENCE_TARGET_MODE,
     current_opponent_style_predictor,
     validate_training_checkpoint,
 )
@@ -107,7 +107,10 @@ from deck_trajectory import (
     reconstruct_deck_profile_observations,
     reconstruct_deck_static_observations,
 )
-from deck_encoder import OpponentStylePredictor, encode_current_opening_styles
+from deck_encoder import (
+    OPPONENT_EVIDENCE_KEYS, OPPONENT_EVIDENCE_MODE, OpponentStylePredictor,
+    encode_current_opening_styles, encode_opponent_evidence,
+)
 from deck_protocol import DECK_PROTOCOL_FORMAT_VERSION, DeckProfile, MAX_DECK_PROFILE_ENTRIES
 from inference_protocol import (
     InferenceProtocolError,
@@ -170,16 +173,14 @@ TRAINER_COMMIT_SAFETY_BYTES = 2 * 1024**3
 
 
 class OpponentStyleLearner:
-    """用当期玩家可见状态回归同一模型的开局构筑向量"""
+    """只用本席可见的对手卡片线索回归同一模型的开局构筑向量"""
 
     REFERENCE_GAMES = 64
-    POLICY_MIN_NONMIRROR_GAMES = 4
-    POLICY_STRENGTH_STEP = 1 / 8
     SCOPES = ('All', 'Early', 'Middle', 'Late', 'Nonmirror',
               'Nonmirror_Early', 'Nonmirror_Middle', 'Nonmirror_Late')
 
     def __init__(self, width, device, saved=None):
-        self.head = OpponentStylePredictor(width).to(device)
+        self.head = OpponentStylePredictor(width, input_mode=OPPONENT_EVIDENCE_MODE).to(device)
         self.optimizer = optim.Adam(self.head.parameters(), lr=1e-3)
         self.update_steps = 0
         self.reference_decks = []
@@ -202,7 +203,8 @@ class OpponentStyleLearner:
 
     def checkpoint(self):
         return {
-            'target_mode': OPPONENT_STYLE_TARGET_MODE, 'model_state_dict': self.head.state_dict(),
+            'target_mode': OPPONENT_EVIDENCE_TARGET_MODE, 'input_mode': OPPONENT_EVIDENCE_MODE,
+            'model_state_dict': self.head.state_dict(),
             'optimizer_state_dict': self.optimizer.state_dict(), 'update_steps': self.update_steps,
             'reference_decks': [profile.to_payload() for profile in self.reference_decks],
         }
@@ -246,39 +248,27 @@ class OpponentStyleLearner:
         return loss, metrics
 
     @torch.no_grad()
-    def assess_policy_film(self, film, enabled, states, samples, heldout_positions, reference, metrics):
-        """用同一留出集比较新旧预测头，在两轮交界为下一轮设置调制强度"""
+    def _measure_heldout_evidence(self, states, samples, heldout_positions, metrics):
+        """同一批非镜像留出样本只改变可见证据，按局等权比较有卡与空输入"""
         positions = heldout_positions[samples['mirror'][heldout_positions] == 0]
-        games = samples['episode'][positions].unique().numel()
-        indices = samples['target_indices'][positions].unique()
-        targets = samples['targets'][indices]
-        dispersion = targets.var(dim=0, unbiased=False).mean().item() if len(targets) > 1 else 0.0
-        metrics.update(Heldout_Nonmirror_Games=games, Heldout_Nonmirror_Deck_Dispersion=dispersion)
-        reference_mse = metrics.get('Heldout_Nonmirror_Reference_MSE', 0.0)
-        candidate_mse = metrics.get('Heldout_Nonmirror_MSE', math.inf)
-        if (not enabled or games < self.POLICY_MIN_NONMIRROR_GAMES or metrics['Skipped_Nonfinite']
-                or not 0 < dispersion < math.inf or not 0 < reference_mse < math.inf
-                or not math.isfinite(candidate_mse)):
+        targets = samples['targets'][samples['target_indices'][positions].unique()]
+        metrics['Heldout_Nonmirror_Games'] = samples['episode'][positions].unique().numel()
+        metrics['Heldout_Nonmirror_Deck_Dispersion'] = (
+            targets.var(dim=0, unbiased=False).mean().item() if len(targets) > 1 else 0.0)
+        present = states[positions, -3:].ne(0).any(dim=-1)
+        metrics['Heldout_Nonmirror_Evidence_Rows'] = int(present.sum())
+        mse = metrics.get('Heldout_Nonmirror_MSE')
+        if mse is None:
             return
-
-        strength = film.strength.item()
-        deployed_mse = math.inf
-        if strength > 0:
-            # 用候选头相同的非镜像样本和每局权重重评已部署快照
-            _, previous = self._loss_metrics(states, samples, positions, reference, predictor=film.predictor)
-            deployed_mse = previous.get('Nonmirror_MSE', math.inf)
-            if math.isfinite(deployed_mse):
-                metrics['Policy_FiLM_Deployed_MSE'] = deployed_mse
-        relative_gain = 1.0 - min(deployed_mse, candidate_mse) / reference_mse
-        target = min(1.0, max(0.0, relative_gain))
-        next_strength = min(strength + self.POLICY_STRENGTH_STEP,
-                            max(strength - self.POLICY_STRENGTH_STEP, target))
-        if candidate_mse < deployed_mse and candidate_mse < reference_mse:
-            film.publish(self.head, next_strength)
-            metrics['Policy_FiLM_Published'] = 1
-        else:
-            film.strength.fill_(next_strength)
-        metrics.update(Policy_FiLM_Evaluated=1, Policy_FiLM_Relative_Gain=relative_gain)
+        # 空输入保留预测器学到的偏置，与历史牌表均值基线分别报告
+        device = next(self.head.parameters()).device
+        prior = self.head(states.new_zeros((1, states.shape[1]), device=device)).cpu()
+        truth = samples['targets'][samples['target_indices'][positions]]
+        _, groups, counts = samples['episode'][positions].unique(return_inverse=True, return_counts=True)
+        per_row = (prior - truth).square().mean(dim=-1)
+        blind_mse = (per_row / counts[groups]).sum().item() / len(counts)
+        metrics['Heldout_Nonmirror_Empty_MSE'] = blind_mse
+        metrics['Heldout_Nonmirror_Evidence_Gain'] = blind_mse - mse
 
     def fit(self, states, samples, fit_positions, heldout_positions, reference, catalog):
         """训练局先评分再更新一次，留出局使用已更新的头评分"""
@@ -304,6 +294,7 @@ class OpponentStyleLearner:
             with torch.no_grad():
                 _, heldout = self._loss_metrics(states, samples, heldout_positions, reference)
             metrics.update({f'Heldout_{key}': value for key, value in heldout.items()})
+            self._measure_heldout_evidence(states, samples, heldout_positions, metrics)
         return metrics
 
 
@@ -1286,6 +1277,9 @@ class PPOTrainer:
         self.opponent_deck_catalog = OpponentDeckCatalog()
         saved = current_opponent_style_predictor(checkpoint or {})
         self.opponent_style_learner = None
+        if saved is not None and saved['target_mode'] != OPPONENT_EVIDENCE_TARGET_MODE:
+            print('🔎 旧版场面预测头不适用于可见卡片输入，本轮首次有效更新后单独新建对手构筑预测头')
+            return
         if saved is not None:
             model = getattr(self.agent.net, '_orig_mod', self.agent.net)
             self.opponent_style_learner = OpponentStyleLearner(model.d_model, self.device, saved)
@@ -1307,35 +1301,15 @@ class PPOTrainer:
 
     @torch.no_grad()
     def _current_style_states(self, model, rows):
-        """从合并池按原位置还原玩家侧观测，只在小批评估期间占用设备显存"""
+        """只读取本席卡片线索，不重跑共享场面、己方牌表或动作网络"""
         observations = self.merged_memory['obs']
-        metadata = profile_lookup = None
-        if 'deck_idx' in observations and 'deck_race' not in observations:
-            metadata = self.deck_profile_catalog.build_metadata_lookup(self.net_config['vocab_size'])
-        if 'deck_profile_remaining_count' in observations and 'deck_profile_card_idx' not in observations:
-            profile_lookup = self.deck_profile_catalog.build_profile_lookup()
 
         def encode_rows(indices):
-            # evaluate_state 在动作塔之前返回，候选动作无需复制到设备
-            batch = {key: value[indices] for key, value in observations.items() if not key.startswith('act_')}
-            if metadata is not None:
-                batch.update(reconstruct_deck_static_observations(batch['deck_idx'], metadata))
-            if profile_lookup is not None:
-                own_indices = self.merged_memory['deck_profile_index'][indices]
-                batch.update(reconstruct_deck_profile_observations(own_indices, profile_lookup))
-            if 'deck_film_mask' in batch:
-                # 推断与竞技场使用相同的完整己方画像，原采集行的训练掩码不变
-                batch['deck_film_mask'].fill_(1)
-            for key, value in batch.items():
-                dtype = torch.float32 if value.is_floating_point() else (
-                    torch.bool if value.dtype == torch.bool else torch.long)
-                batch[key] = value.to(self.device, dtype=dtype)
-            with training_autocast(self.device, self.amp_dtype):
-                _, state, _ = model.evaluate_state(batch)
-            return state.float().cpu()
+            batch = {key: observations[key][indices] for key in OPPONENT_EVIDENCE_KEYS}
+            return encode_opponent_evidence(model, batch).cpu()
 
         batches = []
-        size = min(self.mini_batch_size, 16)
+        size = min(self.mini_batch_size, 128)
         offset = 0
         while offset < rows.numel():
             try:
@@ -1414,9 +1388,8 @@ class PPOTrainer:
             heldout_positions = heldout.nonzero().flatten()
             metrics.update(learner.fit(states, samples, (~heldout).nonzero().flatten(),
                                        heldout_positions, reference, catalog))
-            if film is not None and save_round:
-                learner.assess_policy_film(film, self.opponent_style_film, states, samples,
-                                           heldout_positions, reference, metrics)
+            metrics['Evidence_Rows'] = int(states[:, -3:].ne(0).any(dim=-1).sum())
+        # 既有策略快照依赖场面表示，不能从独立的卡片预测头发布或调整强度
         if film is not None:
             metrics['Policy_FiLM_Strength'] = film.strength.item()
         metrics['Update_Steps'] = learner.update_steps if learner is not None else 0
@@ -1558,6 +1531,7 @@ class PPOTrainer:
         """发布实际生效配置，CLI和WebUI启动的训练使用同一状态入口"""
         self.runtime_monitor = monitor
         windbot = self.windbot_training or {}
+        film = getattr(self.agent.net, 'opponent_policy_film', None)
         self.runtime_config = {
             'model_prefix': self.model_prefix, 'model_id': self.model_id,
             'resume_source': self.resume_source_record,
@@ -1572,6 +1546,7 @@ class PPOTrainer:
             'optimizer_learning_rates': [float(group['lr']) for group in self.optimizer.param_groups],
             'onnx': self.use_onnx, 'compile': self.enable_compile,
             'opponent_style_film': self.opponent_style_film,
+            'opponent_style_film_strength': film.strength.item() if film is not None else 0.0,
             'inference_cuda_graph': self.inference_cuda_graph, 'inference_transport': self.inference_transport,
             'allocation_mode': self.collection_allocation, 'league_weights': dict(self.league_weights),
             'sample_quota_supported': True,

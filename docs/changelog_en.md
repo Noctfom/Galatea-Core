@@ -4,6 +4,12 @@
 
 ---
 
+## [v3.19.4] - 2026-12-15
+
+- [Opponent opening style](architecture_en.md#predicting-opponent-deck-style-during-play) now uses visible cards grouped by source. The head trains separately and compares its estimates with empty input on the same nonmirror holdouts
+- Arena records per-seat errors on events and decisions for the new head. Legacy predictors retain their own-decision scoring
+- Training keeps the deployed legacy FiLM snapshot and strength unless explicitly disabled. The runtime panel shows its actual strength
+
 ## [v3.19.3] - 2026-12-15
 
 - [Opening construction and current deck profile](architecture_en.md#opening-construction-and-current-deck-profile) now feed layered FiLM, the shared policy and value state, and the planner through independent paths. The dynamic deck input remains available
