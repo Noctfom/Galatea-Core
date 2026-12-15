@@ -362,6 +362,9 @@ def split_training_parameter_groups(network):
             base_network.plan_policy_gate,
             base_network.plan_value_gate,
         ])
+        opening_style = getattr(base_network, 'opening_style', None)
+        if opening_style is not None:
+            planning_parameters.extend(opening_style.plan_proj.parameters())
     planning_parameter_ids = {
         id(parameter) for parameter in planning_parameters
     }
@@ -3046,6 +3049,7 @@ class PPOTrainer:
                         model_id=self.model_id,
                         model_prefix=self.model_prefix,
                         onnx_error="export_in_progress",
+                        network_config=self.net_config,
                         training_stage='ppo', training_lineage=checkpoint.get('training_lineage'),
                     )
                     # 因为是同步的，主网络此时处于停滞状态，不需要克隆，直接传干净的字典即可
@@ -3057,6 +3061,7 @@ class PPOTrainer:
                     model_prefix=self.model_prefix,
                     onnx_record=onnx_record,
                     onnx_error=onnx_error,
+                    network_config=self.net_config,
                     training_stage='ppo', training_lineage=checkpoint.get('training_lineage'),
                 )
                 print(f"💾 Model saved: {path}")

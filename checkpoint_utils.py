@@ -13,10 +13,12 @@ import torch
 from protocol_schema import (
     CANDIDATE_CONTEXT_VERSION,
     OPPONENT_FILM_VERSION,
+    SELF_STYLE_VERSION,
     MODEL_PROTOCOL_VERSION,
     apply_current_protocol_metadata,
     candidate_context_version,
     opponent_film_version,
+    self_style_version,
     get_current_protocol_metadata,
     observation_protocol_update,
     validate_protocol_metadata,
@@ -265,9 +267,39 @@ def uses_legacy_card_embeddings(config):
     return type(revision) is int and 14 <= revision <= 18
 
 
+def _validate_opening_style_weights(config, weights):
+    """开局分支独立于对手调制版本，校验元数据时也能发现缺失或错配的张量"""
+    prefix = 'opening_style.'
+    keys = {key[len(prefix):] for key in weights if key.startswith(prefix)}
+    if not self_style_version(config):
+        if keys:
+            raise ValueError('检查点包含未标记的自身开局风格权重')
+        return
+    # v1 的分层投影宽度和规划维度为固定值，读取外部检查点时无需构造网络
+    width, layers = config.get('d_model', 512), config.get('n_layers', 6)
+    hidden, plan = 128, 128
+    shapes = {
+        'film_gate': (1, layers, 2, 2, width),
+        'film_gen.layer_scale': (1, layers, 2, hidden),
+        'film_gen.condition_proj.0.weight': (hidden, width),
+        'film_gen.condition_proj.2.weight': (hidden,),
+        'film_gen.condition_proj.2.bias': (hidden,),
+        'film_gen.output_proj.weight': (2 * width, hidden),
+        'film_gen.output_proj.bias': (2 * width,),
+        'state_proj.weight': (width, width),
+        'plan_proj.weight': (plan, width),
+    }
+    if keys != shapes.keys() or any(
+        not torch.is_tensor(weights[prefix + key]) or tuple(weights[prefix + key].shape) != shape
+        for key, shape in shapes.items()
+    ):
+        raise ValueError('检查点的自身开局风格权重不完整或维度不符')
+
+
 def _validate_policy_weights(checkpoint):
     config = checkpoint['net_config']
     weights = checkpoint['model_state_dict']
+    _validate_opening_style_weights(config, weights)
     legacy = uses_legacy_card_embeddings(config)
     if any(name in weights for name in _CARD_EMBEDDING_ROWS):
         for name, (old_rows, bits) in _CARD_EMBEDDING_ROWS.items():
@@ -528,6 +560,15 @@ def restore_model_state_strict(model, checkpoint):
         defaults['strength'] = torch.zeros_like(defaults['strength'])
         defaults['output.weight'] = torch.zeros_like(defaults['output.weight'])
         weights = {**weights, **{f'opponent_policy_film.{key}': value for key, value in defaults.items()}}
+    opening = getattr(model, 'opening_style', None)
+    if opening is not None and not self_style_version(checkpoint.get('net_config', {})):
+        if any(key.startswith('opening_style.') for key in weights):
+            raise ValueError('旧策略标记与检查点中的自身开局风格权重不符')
+        # 只为旧模型补齐新分支，保留分层生成器的非零基底，三条新增出口从零开始
+        defaults = opening.state_dict()
+        for key in ('film_gate', 'state_proj.weight', 'plan_proj.weight'):
+            defaults[key] = torch.zeros_like(defaults[key])
+        weights = {**weights, **{f'opening_style.{key}': value for key, value in defaults.items()}}
     model.load_state_dict(weights, strict=True)
 
 
@@ -537,6 +578,7 @@ def training_network_config(config):
     normalized.pop('legacy_card_embedding_layout', None)
     normalized["candidate_context_version"] = CANDIDATE_CONTEXT_VERSION
     normalized["opponent_film_version"] = OPPONENT_FILM_VERSION
+    normalized["self_style_version"] = SELF_STYLE_VERSION
     return normalized
 
 
@@ -554,6 +596,9 @@ def restore_training_optimizer(optimizer, model, checkpoint):
     migrate_embeddings = subseries is not None and uses_legacy_card_embeddings(checkpoint['net_config'])
     if migrate_embeddings:
         new_params.extend(subseries.parameters())
+    opening = getattr(model, 'opening_style', None)
+    if opening is not None and not self_style_version(checkpoint['net_config']):
+        new_params.extend(opening.parameters())
     if new_params:
         groups = state["param_groups"]
         if len(groups) != 1 or len(optimizer.param_groups) != 1:
@@ -661,5 +706,5 @@ def initialize_ppo_from_weights(source_path, output_root='./models', *, learning
     torch.save(payload, temporary)
     temporary.rename(path)
     write_checkpoint_artifact_manifest(path, payload['iteration'], model_id=model_id, model_prefix=prefix,
-                                      training_stage='ppo', training_lineage=lineage)
+                                      training_stage='ppo', training_lineage=lineage, network_config=config)
     return str(path), payload

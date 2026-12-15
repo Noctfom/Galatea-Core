@@ -1,7 +1,7 @@
 # 本文件实现可复用、对卡片排列不敏感的卡组关系编码器
 from __future__ import annotations
 
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import torch
 import torch.nn as nn
@@ -11,6 +11,13 @@ import torch.nn.functional as F
 DECK_LATENT_COUNT = 8
 DECK_SECTION_COUNT = 4
 DECK_COUNT_BINS = 256
+
+
+class SelfDeckStyles(NamedTuple):
+    """同一席位、同一组模型参数下的开局构筑与当前画像"""
+
+    self_opening_style: torch.Tensor
+    self_current_style: torch.Tensor
 
 
 class DeckFeedForward(nn.Module):
@@ -110,17 +117,15 @@ class DeckEncoder(nn.Module):
         self.card_output_norm = nn.LayerNorm(self.hidden_dim)
         self.style_norm = nn.LayerNorm(self.d_model)
 
-    def forward(
+    def _profile_entries(
         self,
         card_features: torch.Tensor,
         section: torch.Tensor,
         initial_count: torch.Tensor,
         remaining_count: torch.Tensor,
         valid_mask: torch.Tensor,
-        *,
-        return_per_card: bool = True,
-    ) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-        """返回卡组风格、固定 latent 和与输入顺序等变的逐卡表示"""
+    ) -> torch.Tensor:
+        """仅投影静态条目，剩余数量在此处只做形状校验"""
         # 固定协议在正常推理时校验；导出不把 Python 形状判断写入追踪图
         if not torch.onnx.is_in_onnx_export():
             if card_features.ndim != 3 or card_features.shape[-1] != self.d_model:
@@ -140,6 +145,37 @@ class DeckEncoder(nn.Module):
             if valid_mask.shape[1] <= 0:
                 raise ValueError("deck encoder requires at least one padded entry")
 
+        return (
+            self.input_proj(card_features)
+            + self.section_embed(section.long().clamp(0, DECK_SECTION_COUNT - 1))
+            + self.initial_count_embed(
+                initial_count.long().clamp(0, DECK_COUNT_BINS - 1)
+            )
+        )
+
+    def forward(
+        self,
+        card_features: torch.Tensor,
+        section: torch.Tensor,
+        initial_count: torch.Tensor,
+        remaining_count: torch.Tensor,
+        valid_mask: torch.Tensor,
+        *,
+        return_per_card: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        """返回指定余量下的风格、固定 latent 和与输入顺序等变的逐卡表示"""
+        entries = self._profile_entries(card_features, section, initial_count, remaining_count, valid_mask)
+        return self._read_entries(entries, remaining_count, valid_mask, return_per_card)
+
+    def encode_styles(self, card_features, section, initial_count, remaining_count, valid_mask) -> SelfDeckStyles:
+        """共享逐卡投影，保留单路的批次大小以避免混合精度下拼批引入数值差异"""
+        entries = self._profile_entries(card_features, section, initial_count, remaining_count, valid_mask)
+        opening = self._read_entries(entries, initial_count, valid_mask, return_per_card=False)[0]
+        current = self._read_entries(entries, remaining_count, valid_mask, return_per_card=False)[0]
+        return SelfDeckStyles(opening, current)
+
+    def _read_entries(self, entries, remaining_count, valid_mask, return_per_card):
+        """零余量保留耗尽信息，只有原本无效的条目会被遮蔽"""
         mask = valid_mask.bool()
         empty_profiles = ~mask.any(dim=1)
         fallback_entry = torch.arange(
@@ -151,11 +187,7 @@ class DeckEncoder(nn.Module):
         )
 
         card_tokens = self.card_input_norm(
-            self.input_proj(card_features)
-            + self.section_embed(section.long().clamp(0, DECK_SECTION_COUNT - 1))
-            + self.initial_count_embed(
-                initial_count.long().clamp(0, DECK_COUNT_BINS - 1)
-            )
+            entries
             + self.remaining_count_embed(
                 remaining_count.long().clamp(0, DECK_COUNT_BINS - 1)
             )
@@ -309,9 +341,8 @@ def encode_current_opening_styles(model, profiles, *, batch_size=16):
         static = registry.export()
         batch = {key: static[key.removeprefix('deck_')].to(device)
                  for key in DECK_PROFILE_STATIC_OBSERVATION_KEYS}
-        # 标签始终使用开局牌表，不带起手、抽牌顺序或已经消耗的数量
-        batch['deck_profile_remaining_count'] = batch['deck_profile_initial_count']
-        styles, _, _ = model.encode_deck_profile(batch, return_per_card=False)
+        # 完整对手牌表只作为监督与回放对照，使用和己方开局完全相同的编码入口
+        styles = model.encode_self_opening_style(batch)
         styles = styles.to(device='cpu', dtype=torch.float32)
         if not torch.isfinite(styles).all():
             raise ValueError('当前模型的开局构筑风格含非有限值')

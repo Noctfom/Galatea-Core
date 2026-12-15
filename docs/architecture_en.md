@@ -83,7 +83,7 @@ Inputs: 120 card slots / up to 120 actions; 17 global values + phase/player cate
 Semantics: exact tokens → static Lua slots/384D code vectors → trainable projection/Slot Attention
 Backbone: numeric/categorical/public relations → Transformer (layered FiLM + SwiGLU)
 Context: 12 chain entries, 8 recent activations, 16 transitions, public hints/known deck positions
-Deck: 8 learned latents → deck_style → FiLM / shared state / planner
+Deck: 8 shared queries → self_opening_style and self_current_style → FiLM / shared state / planner
 Opponent style: acting seat’s visible state → deployed predictor → strength-limited policy FiLM
 Outputs: action-matching policy + value; 128D plan_latent through independent bounded gates
 Training-only: action-conditioned auxiliary heads + goal decoder (not standard ONNX outputs)
@@ -94,16 +94,11 @@ maintains fields and versions; `galatea_net.py` implements the tensor paths.
 
 ### Layered FiLM: global context and deck style
 
-FiLM applies `x * (1 + γ) + β` after LayerNorm. V4 uses two independent low-rank
-generators: global context reads 17 state values and a 16D phase embedding, including first/second
-seat, own/opponent turn, turn progress and LP; deck modulation reads the learned `deck_style`.
-Each layer's attention and FFN receive separate γ/β rather than sharing one pair.
+FiLM applies `x * (1 + γ) + β` after LayerNorm. A dual-profile model uses separate low-rank generators for global context, the player's opening list and the player's current profile. The global branch reads 17 state values and a 16D phase embedding, including turn order, active player, turn progress and LP. Each generator produces separate γ and β for attention and the feed-forward sublayer in each Transformer layer.
 
-The branches combine as `0.5 * tanh(global_raw + tanh(deck_gate) * deck_raw)`, bounding total
-amplitude to±0.5. Deck gates start at zero; an episode-wide10% training mask is preserved during
-PPO updates. The direct deck-to-shared-state policy/value channel remains active. Modulation
-**learns** conditional feature use rather than assigning a hand-authored attack/defense style
-or replacing all network weights for each duel.
+`0.5 * tanh(global_raw + tanh(deck_gate) * current_raw + tanh(opening_gate) * opening_raw)`
+
+Each deck gate learns independent values for every layer, sublayer, scale or shift, and feature channel. Total modulation stays within ±0.5. The opening gate starts at zero with a nonzero generator output so it can receive gradients immediately. The current gate retains its existing parameters. An empty profile disables opening modulation.
 
 <a id="swiglu-gated-feed-forward-network-new-in-v320"></a>
 
@@ -316,34 +311,33 @@ reconstructs stable fields from the per-duel catalog; only `deck_profile_remaini
 stored per decision. The BO1 Encoder emits Main/Extra only. `DeckSection.SIDE` is reserved for a
 future deck-building/BO3 caller outside `DuelState`.
 
-The standalone `DeckEncoder` uses no positional embedding. Eight learned latents cross-attend to
-the unordered entries and expose a permutation-invariant `deck_style`, fixed-shape latents, and
-permutation-equivariant per-card outputs. Card inputs reuse exact tokens and static labels, plus a
-masked mean of every valid Lua code vector for that card; no printed text, per-step script I/O, or
-CDB lookup enters the network hot path. `deck_style` feeds the shared policy/value state, layered FiLM and the planner. Inference can skip per-card writeback. Standalone calls to `DeckEncoder` can obtain all three outputs. Dynamic `deck_idx/deck_mask` also represents cards added during play that were absent from the opening list.
+### Opening construction and current deck profile
 
-The eight learned latents are not hand-authored labels such as “starter” or “end board.” They are
-trainable query vectors that read every unordered deck entry and acquire distinct relational
-summaries through policy and value gradients. Their meanings are not named by the framework and
-they do not persist across duels. `deck_style` is an invariant aggregate, `deck_latents` retains a
-fixed set of relations, and `per_card_features` remains aligned and equivariant to input cards.
-The standalone API exposes all three, so a future deck-building layer need not reverse-engineer
-the duel action head.
+`DeckEncoder` uses shared weights to represent both the starting list and its current inventory in the Main and Extra Decks. Each representation has `d_model` components per deck.
 
-Global and deck context have separate low-rank FiLM branches. Global state/phase and `deck_style` supply scale and shift for each Transformer layer’s attention and FFN. The two branches combine as
-`0.5 * tanh(global_raw + tanh(deck_gate) * deck_raw)`, bounding total modulation to ±0.5. The
-per-layer, per-sublayer, per-channel deck gate starts at exactly zero, so deck modulation cannot
-disturb the initial backbone. The deck generator itself is nonzero-initialized, allowing the main
-loss to move the gate on its first gradient step instead of creating a double-zero dead path. The
-direct `deck_style` policy/value path remains active, so the Deck Encoder learns before the gate
-opens.
+| Call | Copy counts | Use |
+|---|---|---|
+| `encode_self_opening_style(batch)` | Both channels use initial counts. Static profile fields suffice. | Encodes the opening list. Training labels and arena replay comparisons use this same method on the opponent’s known starting list outside policy inference. |
+| `encode_self_current_style(batch)` | Initial and remaining counts, including zero for depleted entries | Feeds the shared policy and value state, layered FiLM and planner |
+| `encode_self_styles(batch)` | Both count conditions for the same batch | Returns `self_opening_style` and `self_current_style` with shared per-card features and input projection |
 
-To reduce fixed-construction overfitting without violating PPO ratios, Workers disable deck FiLM
-for 10% of complete training duels using a separate RNG and store the same `deck_film_mask` in
-central inference and every PPO sample. Updates therefore replay the exact condition used by the
-saved old log-prob, unlike ordinary train-mode Dropout. The mask never disables the direct
-policy/value path; Arena, Link, and deployment default to enabled. The Deck Encoder and direct
-`deck_style` path do not use ordinary dropout. Held-out deck families allow construction-specific dependence to be evaluated separately from fit on known lists.
+A card included three times and drawn once in the opening hand contributes counts of `(3, 3)` to the opening representation and `(3, 2)` to the current one. When all copies have left the deck, the current pair is `(3, 0)`. With fixed weights the opening representation remains independent of draws, current counts and board changes. Updating the model can change the representation of the same list.
+
+The current profile tracks identities and sections present at the start. The dynamic `deck_idx/deck_mask` sequence separately represents additions and moves into new sections. The profile alone cannot identify cards in hand, set cards or their destinations. Both representations describe the observing player's own deck. Complete opposing lists are used only for supervision and replay comparisons.
+
+Each entry combines its card token, race, attribute, set codes and a masked mean of valid Lua code vectors. Eight learned queries read the unordered entries. The aggregate style is permutation invariant. For per-card features, `encode_deck_profile(batch)` returns the current style, a fixed set of relation vectors and features aligned with the input order. Standard inference skips per-card writeback.
+
+The model configuration field `self_style_version` selects the forward path. A missing field or zero selects current-only inference. Version 1 computes both representations together on each forward pass. For example, when all three copies of a card have left the deck, the model sees the opening count and the depleted current count. The mean of dynamic remaining-card features stays available separately.
+
+| Destination | Current profile | Opening construction |
+|---|---|---|
+| Layered FiLM | Existing generator and gate | Independent generator and gate with a shared limit on the combined output |
+| Shared policy and value state | Added directly | Added through a separate linear projection before joint state normalization |
+| Goal planner | Existing deck projection | Independent 128D projection added to the current projection before planner fusion |
+
+The opening state and planning projections start with zero weights and have no bias. All three added paths initially contribute zero when upgrading an existing model. Training learns their influence. The opening planning projection shares the planner's gradient clipping. The existing schedule scales planning gradients on their way back to the encoder.
+
+Workers disable deck FiLM for 10% of training duels. Both branches use one `deck_film_mask` per duel. Central inference and PPO replay the same mask. Direct paths to the shared state and planner remain active when modulation is disabled. Arena and deployment enable deck FiLM by default.
 
 The event protocol uses `TRANSITION_EVENT_FORMAT_VERSION=2`. An event starts after an
 action is successfully submitted to Core and ends at the next decision, Retry, or terminal boundary;
@@ -399,7 +393,7 @@ real pairs intact without duplicating samples; incomplete random tails are omitt
 of the two 128-dimensional planning vectors. Its weight is `0.1` inside the planning objective, which
 itself enters PPO at `0.05`; it neither requires the same action nor introduces hand-authored tactics.
 
-`GoalPlanner` projects the shared `state_repr`, stable `deck_style`, and global/phase `film_context`
+`GoalPlanner` projects the shared `state_repr`, the player's deck representations, and global/phase `film_context`
 separately and fuses them into `plan_latent` on every forward pass. A training-only target decoder
 uses the existing missing-safe posteriors to predict chain-end, turn-end, and terminal resource
 summaries, genuine terminal outcome, and remaining length. The first 100 updates still isolate the

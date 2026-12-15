@@ -4,6 +4,16 @@
 
 ---
 
+## [v3.19.3] - 2026-12-15
+
+- [Opening construction and current deck profile](architecture_en.md#opening-construction-and-current-deck-profile) now feed layered FiLM, the shared policy and value state, and the planner through independent paths. The dynamic deck input remains available
+- Training enables both profiles with zero initial contributions from the opening branch. Older models keep their original inference path. PTH, ONNX and package checks compare architecture versions for matching training counts
+
+## [v3.19.2] - 2026-12-15
+
+- [Opening construction and current deck profile](architecture_en.md#opening-construction-and-current-deck-profile) can be encoded separately or together. Draws and depletion leave the opening vector unchanged. The current profile tracks both initial and remaining counts
+- Opponent supervision and arena replay scoring use the same opening encoder. Policy, value, layered FiLM and planning share one current-profile computation. Observation revision 19, weights and ONNX graphs remain compatible
+
 ## [v3.19.1] - 2026-12-15
 
 - Board observations, remaining decks, deck profiles and declarations share the original race and attribute masks. Multiple selections retain every selected category

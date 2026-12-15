@@ -463,7 +463,7 @@ def train_imitation(dataset_path, *, init_from=None, resume=None, output='./mode
                     torch.save(payload, temporary)
                     temporary.rename(path)
                     write_checkpoint_artifact_manifest(str(path), epoch, model_id=model_id, model_prefix=model_prefix,
-                        training_stage='imitation', training_lineage=lineage)
+                        training_stage='imitation', training_lineage=lineage, network_config=config)
                     saved.append(str(path))
                     del payload
             result = {'format_version': 1, 'workflow': 'imitation', 'run_id': run_id, 'model_id': model_id,

@@ -31,11 +31,12 @@ from protocol_schema import (
     apply_current_protocol_metadata,
     candidate_context_version,
     opponent_film_version,
+    self_style_version,
 )
-from deck_encoder import DeckCardFeatures, DeckEncoder, OpponentStylePredictor
+from deck_encoder import DeckCardFeatures, DeckEncoder, OpponentStylePredictor, SelfDeckStyles
 from event_encoder import EventHistoryEncoder
 from public_context_encoder import PublicContextEncoder
-from auxiliary_heads import StructuredAuxiliaryHeads
+from auxiliary_heads import StructuredAuxiliaryHeads, scale_auxiliary_backbone_gradient
 from goal_planner import GoalPlanner, PLAN_LATENT_DIM, PLAN_MAX_AMPLITUDE
 from semantic_lookup import get_static_semantic_lookup
 
@@ -376,6 +377,30 @@ class CandidateSetScorer(nn.Module):
         return (scores * self.scale).tanh().masked_fill(~(mask & (count > 1)), 0)
 
 
+class SelfOpeningStyle(nn.Module):
+    """为开局构筑提供独立的分层调制、共享状态与规划投影"""
+
+    def __init__(self, d_model, n_layers):
+        super().__init__()
+        # 新分支独立初始化，不消耗原策略的随机序列
+        with torch.random.fork_rng(devices=[]), torch.device('cpu'):
+            torch.default_generator.manual_seed(0)
+            self.film_gen = LayeredFiLMGenerator(d_model, d_model, n_layers)
+            self.film_gate = nn.Parameter(torch.zeros(
+                1, n_layers, FILM_SUBLAYER_COUNT, FILM_PARAMETER_COUNT, d_model,
+            ))
+            self.state_proj = nn.Linear(d_model, d_model, bias=False)
+            self.plan_proj = nn.Linear(d_model, PLAN_LATENT_DIM, bias=False)
+            # 调制只关闭门值，保留生成器的非零输出以便门值收到梯度
+            nn.init.zeros_(self.state_proj.weight)
+            nn.init.zeros_(self.plan_proj.weight)
+
+    def forward(self, opening_style, backbone_scale):
+        """规划监督只缩放传回编码器的梯度，规划投影自身始终可学习"""
+        plan_input = scale_auxiliary_backbone_gradient(opening_style, backbone_scale)
+        return self.state_proj(opening_style), self.plan_proj(plan_input)
+
+
 class OpponentPolicyFiLM(nn.Module):
     """用可见局面预测的对手风格弱调制策略意图"""
 
@@ -707,6 +732,9 @@ class GalateaNet(DeckCardFeatures, nn.Module):
             OpponentPolicyFiLM(self.d_model) if opponent_film_version(config) else None
         )
         self.subseries = SubseriesEncoder(self.d_model, self.d_sem)
+        self.opening_style = (
+            SelfOpeningStyle(self.d_model, self.n_layers) if self_style_version(config) else None
+        )
 
     @staticmethod
     def _mask_features(masks, bits, embedding):
@@ -871,22 +899,38 @@ class GalateaNet(DeckCardFeatures, nn.Module):
         ).ne(0)
         return expanded.flatten(start_dim=-2).to(torch.float32)
 
-    def encode_deck_profile(self, batch_dict, *, return_per_card=True):
-        """独立编码稳定卡组画像，供单局策略与未来组卡上层复用"""
+    def _deck_profile_inputs(self, batch_dict, *, opening=False):
+        """开局以抽起手前的投入数为余量，完全不读取局内余量或场面"""
         card_features = self.deck_card_features(
             batch_dict['deck_profile_card_idx'].long(),
             batch_dict['deck_profile_race'].long(),
             batch_dict['deck_profile_attr'].long(),
             batch_dict['deck_profile_setcodes'].long(),
         )
-        return self.deck_encoder(
+        initial_count = batch_dict['deck_profile_initial_count']
+        return (
             card_features,
             batch_dict['deck_profile_section'],
-            batch_dict['deck_profile_initial_count'],
-            batch_dict['deck_profile_remaining_count'],
+            initial_count,
+            initial_count if opening else batch_dict['deck_profile_remaining_count'],
             batch_dict['deck_profile_mask'],
-            return_per_card=return_per_card,
         )
+
+    def encode_deck_profile(self, batch_dict, *, return_per_card=True):
+        """保留原有接口，按当前余量返回风格、latent 和可选的逐卡表示"""
+        return self.deck_encoder(*self._deck_profile_inputs(batch_dict), return_per_card=return_per_card)
+
+    def encode_self_opening_style(self, batch_dict):
+        """只读取构筑静态字段，按本次调用的模型权重编码开局风格"""
+        return self.deck_encoder(*self._deck_profile_inputs(batch_dict, opening=True), return_per_card=False)[0]
+
+    def encode_self_current_style(self, batch_dict):
+        """按原始投入与当前余量编码，缺少余量时不以开局值代替"""
+        return self.encode_deck_profile(batch_dict, return_per_card=False)[0]
+
+    def encode_self_styles(self, batch_dict) -> SelfDeckStyles:
+        """同一批样本同时需要两种风格时，只查一次逐卡语义和静态特征"""
+        return self.deck_encoder.encode_styles(*self._deck_profile_inputs(batch_dict))
 
     def encode_event_history(self, batch_dict):
         """编码可见事件历史，并复用模型侧静态 Lua 语义资产"""
@@ -946,16 +990,26 @@ class GalateaNet(DeckCardFeatures, nn.Module):
         global_context,
         deck_style,
         deck_film_mask,
+        opening_style=None,
+        profile_valid=None,
     ):
-        """融合全局与卡组分支，并用零门控和双曲正切限制调制幅度"""
+        """全局、当前和开局分别生成调制量，合并后统一限制幅度"""
         global_film = self.global_film_gen(global_context)
         mask = deck_film_mask.to(deck_style.dtype).reshape(-1, 1)
         deck_film = self.deck_film_gen(deck_style * mask)
         deck_film = deck_film * mask.reshape(-1, 1, 1, 1, 1)
         deck_gate = torch.tanh(self.deck_film_gate)
-        return FILM_MAX_AMPLITUDE * torch.tanh(
-            global_film + deck_gate * deck_film
-        )
+        combined = global_film + deck_gate * deck_film
+        if self.opening_style is not None:
+            if opening_style is None or profile_valid is None:
+                raise ValueError('双路构筑调制需要开局向量和画像有效标记')
+            # 两路共用本局调制开关，空开局画像还需屏蔽生成器内部的偏置
+            enabled = mask * profile_valid.reshape(-1, 1).to(mask.dtype)
+            raw = self.opening_style.film_gen(opening_style * enabled)
+            combined = combined + torch.tanh(self.opening_style.film_gate) * (
+                raw * enabled.reshape(-1, 1, 1, 1, 1)
+            )
+        return FILM_MAX_AMPLITUDE * torch.tanh(combined)
 
     def forward(
         self,
@@ -969,18 +1023,26 @@ class GalateaNet(DeckCardFeatures, nn.Module):
         phase_context = self.phase_context_embed(
             batch_dict['phase'][:, 0].long()
         )
-        deck_style, _, _ = self.encode_deck_profile(
-            batch_dict,
-            return_per_card=False,
-        )
+        # 新模型共用逐卡投影，旧模型保持单路读取
+        self_opening_style = profile_valid = opening_plan = None
+        if self.opening_style is None:
+            self_current_style = self.encode_self_current_style(batch_dict)
+            style_state = self_current_style
+        else:
+            self_opening_style, self_current_style = self.encode_self_styles(batch_dict)
+            profile_valid = batch_dict['deck_profile_mask'].bool().any(dim=1)
+            opening_state, opening_plan = self.opening_style(self_opening_style, auxiliary_backbone_scale)
+            style_state = self_current_style + opening_state
         film_context = torch.cat(
             [batch_dict['global'], phase_context],
             dim=-1,
         )
         layered_film = self.build_layered_film(
             film_context,
-            deck_style,
+            self_current_style,
             batch_dict['deck_film_mask'],
+            self_opening_style,
+            profile_valid,
         )
 
         # 物理基础感知
@@ -1138,8 +1200,8 @@ class GalateaNet(DeckCardFeatures, nn.Module):
         else:
             deck_pooled = 0
 
-        # 稳定画像已参与分层 FiLM，此处保留策略/价值头的直接信息通道
-        deck_style_token = deck_style.unsqueeze(1)
+        # 构筑调制关闭时仍保留策略和价值的直接信息通道
+        style_token = style_state.unsqueeze(1)
             
         # 连锁雷达：嗅探正在发动的效果！
         if 'c_card_idx' in batch_dict:
@@ -1224,7 +1286,7 @@ class GalateaNet(DeckCardFeatures, nn.Module):
             g_embed
             + pooled
             + deck_pooled
-            + deck_style_token
+            + style_token
             + chain_pooled
             + history_pooled
             + event_pooled
@@ -1234,9 +1296,10 @@ class GalateaNet(DeckCardFeatures, nn.Module):
         state_repr = v_input.squeeze(1)
         plan_latent = self.goal_planner(
             state_repr,
-            deck_style,
+            self_current_style,
             film_context,
             auxiliary_backbone_scale,
+            opening_plan=opening_plan,
         )
         plan_policy_delta = PLAN_MAX_AMPLITUDE * torch.tanh(
             self.plan_policy_proj(plan_latent)

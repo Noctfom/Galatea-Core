@@ -82,6 +82,7 @@ MODEL_PROTOCOL_VERSION = 4
 PROTOCOL_SCHEMA_REVISION = 19
 CANDIDATE_CONTEXT_VERSION = 1
 OPPONENT_FILM_VERSION = 1
+SELF_STYLE_VERSION = 1
 
 
 def candidate_context_version(config):
@@ -97,6 +98,14 @@ def opponent_film_version(config):
     version = config.get("opponent_film_version", 0)
     if type(version) is not int or version not in (0, OPPONENT_FILM_VERSION):
         raise ValueError(f"unsupported opponent_film_version: {version!r}")
+    return version
+
+
+def self_style_version(config):
+    """自身构筑的网络路径独立于观测协议，旧模型只读取当前画像"""
+    version = config.get("self_style_version", 0)
+    if type(version) is not int or version not in (0, SELF_STYLE_VERSION):
+        raise ValueError(f"unsupported self_style_version: {version!r}")
     return version
 
 
@@ -604,6 +613,7 @@ def apply_current_protocol_metadata(
     normalized = dict(config)
     candidate_context_version(normalized)
     opponent_film_version(normalized)
+    self_style_version(normalized)
     present_keys = [key for key in metadata if key in normalized]
     if present_keys and len(present_keys) != len(metadata):
         raise ValueError("network config contains incomplete protocol metadata")

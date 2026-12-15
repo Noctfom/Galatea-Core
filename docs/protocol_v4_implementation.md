@@ -10,7 +10,7 @@
 
 | 项目 | 当前稳定值 | V4 目标值 | 切换时机 |
 | --- | ---: | ---: | --- |
-| 框架版本 | 3.19.1 | 3.x，接入组卡/BO3 上层后 4.0.0 | 按发布阶段更新 |
+| 框架版本 | 3.19.3 | 3.x，接入组卡/BO3 上层后 4.0.0 | 按发布阶段更新 |
 | 观测修订 | 19（116 项输入） | 独立于模型协议 | 输入字段、形状或编码语义变化时 |
 | Model Protocol | 4 | 4 | 已在精确卡片身份合入时切换 |
 | Checkpoint Format | 3 | 3 | V4 必需元数据已落地 |
@@ -121,21 +121,17 @@ latent 和逐卡等变表示。卡片语义是全部有效 Lua 代码向量的�
 
 ### 4.1 可复用 Deck Encoder
 
-Deck Encoder 读取带主卡组/额外卡组/Side Deck、数量及角色标签的无序卡片集合，默认使用 8 个可学习 latent query，输出 `deck_style`、`deck_latents` 和 `per_card_features`。编码器必须通过卡片顺序置换不变性测试，并提供独立调用接口。
+BO1 使用主卡组和额外卡组的无序条目。8 个可学习的查询向量读取逐卡特征，输出与顺序无关的风格、固定数量的关系向量以及按输入顺序排列的逐卡表示。
+
+同一个编码器提供两种数量条件。`self_opening_style` 只依赖开局牌表，`self_current_style` 另读取开局条目的当前余量。两者共用已有的画像输入，具体调用见[开局构筑与当前画像](architecture.md#开局构筑与当前画像)。
 
 ### 4.2 分层 FiLM
 
-全局时局信息和稳定卡组风格使用不同分支，并在每个 Transformer 层、注意力子层和 FFN 子层分别产生调制参数：
+双路模型使用三个低秩生成器，输入分别为全局时局、己方 `self_current_style` 和 `self_opening_style`。每层注意力与前馈子层各有独立缩放和平移。两个构筑门分别学习，合并时统一限幅。
 
-`global_film + deck_gate * deck_film`
+`0.5 * tanh(global_raw + tanh(deck_gate) * current_raw + tanh(opening_gate) * opening_raw)`
 
-`deck_gate` 零初始化，调制幅度受限，并按整局保存少量 deck-condition mask，避免训练初期卡组分支覆盖基础状态判断且保持 PPO old/new log-prob 同条件。卡组摘要仍直接进入策略头和价值头，FiLM 不是唯一信息通道。
-
-3.11.0 使用低秩分层生成器落实该结构：全局/卡组分支独立，每层注意力与 FFN 各有
-γ/β，总调制由双曲正切限制在 ±0.5。卡组门逐通道零初始化但生成器非零初始化，第一步
-主损失即可更新门。训练 Worker 以独立随机源按整局 10% 概率写入 false
-`deck_film_mask`，中央推理和 PPO 轨迹复用同一值；部署默认 true。直接策略/价值卡组通道
-不受掩码影响。
+`net_config.self_style_version=1` 启用双路。字段为 0 或缺失时使用原单路公式，省略开局项。两者使用相同的 116 项输入和观测修订 19。训练按整局 10% 概率关闭构筑调制，中央推理和 PPO 共用同一个 `deck_film_mask`。两路直接进入共享状态与规划的路径均不受该开关影响。
 
 ### 4.3 紧凑事件历史
 
@@ -153,7 +149,7 @@ Deck Encoder 读取带主卡组/额外卡组/Side Deck、数量及角色标签�
 
 训练数据从下一决策、连锁结束、回合结束和终局四个尺度生成未来摘要。Goal Planner 根据当前状态、卡组表示和全局信息产生 `plan_latent`，策略条件变为：
 
-`policy(action | state, deck_style, plan_latent)`
+`policy(action | state, self_current_style, self_opening_style, plan_latent)`
 
 首版 `plan_latent` 每个决策点重新计算，并通过同回合/同阶段一致性约束减少无意义抖动；只有在该方案被验证后，才考虑持久 Option 或树搜索。
 

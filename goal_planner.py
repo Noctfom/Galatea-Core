@@ -130,6 +130,7 @@ class GoalPlanner(nn.Module):
         deck_style,
         global_context,
         backbone_scale,
+        opening_plan=None,
     ):
         """生成规划表示，并按训练进度限制其监督梯度返回旧主干"""
         state_repr = scale_auxiliary_backbone_gradient(
@@ -144,10 +145,14 @@ class GoalPlanner(nn.Module):
             global_context,
             backbone_scale,
         )
+        # 开局与当前画像各自投影到规划空间，开局分支在投影前已通过梯度桥
+        deck_plan = self.deck_proj(deck_style)
+        if opening_plan is not None:
+            deck_plan = deck_plan + opening_plan
         return self.fusion(torch.cat(
             [
                 self.state_proj(state_repr),
-                self.deck_proj(deck_style),
+                deck_plan,
                 self.global_proj(global_context),
             ],
             dim=-1,

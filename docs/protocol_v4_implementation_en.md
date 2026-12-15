@@ -12,7 +12,7 @@ independent imitation still requires separate startup.
 
 | Item | Current stable | V4 target | Switch point |
 | --- | ---: | ---: | --- |
-| Framework | 3.19.1 | 3.x, then 4.0.0 after the deck-building/BO3 layer | Per release stage |
+| Framework | 3.19.3 | 3.x, then 4.0.0 after the deck-building/BO3 layer | Per release stage |
 | Observation revision | 19 (116 inputs) | Independent of the model protocol | Input fields, shapes or encoding semantics change |
 | Model Protocol | 4 | 4 | Switched when exact card identity landed |
 | Checkpoint Format | 3 | 3 | Required V4 metadata has landed |
@@ -124,22 +124,17 @@ stays as a fallback for cards inserted during play. Private catalog format advan
 
 ### 4.1 Reusable Deck Encoder
 
-A permutation-invariant Deck Encoder initially uses 8 learnable latent queries and emits `deck_style`, `deck_latents`, and `per_card_features`. It exposes an independent API and must pass permutation-invariance tests.
+BO1 uses unordered Main and Extra Deck entries. Eight learned queries aggregate per-card features into a permutation-invariant style, a fixed set of relation vectors and per-card features in input order.
+
+One encoder supports two count conditions. `self_opening_style` uses the starting list alone. `self_current_style` also reads the remaining counts of opening entries. They share the existing profile inputs. See [opening construction and current deck profile](architecture_en.md#opening-construction-and-current-deck-profile).
 
 ### 4.2 Layered FiLM
 
-Global state and deck style use separate branches. Every Transformer layer receives independent attention- and FFN-side modulation:
+Dual-profile models use three low-rank generators for global context, `self_current_style` and `self_opening_style`. Each layer receives separate scale and shift values for attention and the feed-forward sublayer. The two deck gates learn independently, with one bound on the combined output.
 
-`global_film + deck_gate * deck_film`
+`0.5 * tanh(global_raw + tanh(deck_gate) * current_raw + tanh(opening_gate) * opening_raw)`
 
-`deck_gate` starts at zero, modulation is bounded, and a light per-duel persisted deck-condition mask limits early over-reliance while keeping PPO old/new log-probs under the same condition. Deck summaries also enter policy/value heads directly.
-
-Version 3.11.0 implements this structure with low-rank layered generators: global/deck branches
-are independent, every layer's attention and FFN receive separate γ/β, and tanh bounds total
-modulation to ±0.5. The per-channel deck gate starts at zero while its generator is nonzero, so
-the first main-loss step can move the gate. A separate Worker RNG writes a false
-`deck_film_mask` for 10% of complete training duels, and central inference plus PPO trajectories
-reuse that value; deployment defaults to true. The direct deck policy/value path is never masked.
+`net_config.self_style_version=1` enables both deck paths. A zero or missing field omits the opening term. Both versions use the same 116 inputs and observation revision 19. Workers disable deck modulation for 10% of training duels. Central inference and PPO share a single `deck_film_mask` per duel. Both direct paths to the shared state and planner remain active.
 
 ### 4.3 Compact event history
 
@@ -153,7 +148,7 @@ gradient multiplier. This does not bound auxiliary norms to 20% of PPO norms; sh
 can conflict. Fixed Arena benchmarks and module gradients must validate the choice; unreliable
 targets remain detached probes.
 
-Future summaries cover next decision, chain end, turn end, and terminal state. A Goal Planner emits `plan_latent` for `policy(action | state, deck_style, plan_latent)`. The first implementation recomputes it at each decision and applies within-turn/phase consistency loss before considering persistent Options or search.
+Future summaries cover next decision, chain end, turn end, and terminal state. A Goal Planner emits `plan_latent` for `policy(action | state, self_current_style, self_opening_style, plan_latent)`. The first implementation recomputes it at each decision and applies within-turn/phase consistency loss before considering persistent Options or search.
 
 ## 5. Training and data
 
