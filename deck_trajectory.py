@@ -5,10 +5,11 @@ from typing import Dict, Mapping
 
 import torch
 
+from card_reader import ATTRIBUTE_MASK, RACE_MASK, SETCODE_MASK, read_deck_card_metadata
 from deck_protocol import DECK_PROTOCOL_FORMAT_VERSION, MAX_DECK_PROFILE_ENTRIES, DeckProfile
 
 
-DECK_TRAJECTORY_FORMAT_VERSION = 2
+DECK_TRAJECTORY_FORMAT_VERSION = 3
 LEGACY_DECK_STATIC_OBSERVATION_KEYS = frozenset({
     "deck_race",
     "deck_attr",
@@ -88,7 +89,10 @@ class DeckProfileRegistry:
         if existing is not None:
             return existing
 
-        entries = profile.entries()
+        from card_reader import card_db
+
+        # 画像身份保留真实牌表，模型输入与逐步余量使用同一份异画归并规则
+        entries = profile.entries(artwork_sources=card_db.model_artwork_sources(card_vocabulary))
         if len(entries) > MAX_DECK_PROFILE_ENTRIES:
             raise ValueError(
                 f"deck profile has {len(entries)} unique entries; "
@@ -107,26 +111,8 @@ class DeckProfileRegistry:
         for index, entry in enumerate(entries):
             token = int(card_vocabulary.encode(entry.code))
             card_idx[index] = token
-            try:
-                from card_reader import card_db
-
-                stats = card_db.get_full_stats(entry.code)
-                race[index] = int(stats[1]) % 30
-                attribute[index] = int(stats[2]) % 10
-                raw_setcodes = (
-                    stats[10]
-                    if isinstance(stats[10], (list, tuple))
-                    else [stats[10]]
-                )
-                setcodes[index] = torch.tensor(
-                    [
-                        int(value) % 4096
-                        for value in (list(raw_setcodes) + [0] * 4)[:4]
-                    ],
-                    dtype=torch.long,
-                )
-            except Exception:
-                pass
+            race[index], attribute[index], fields = read_deck_card_metadata(entry.code)
+            setcodes[index] = torch.tensor(fields, dtype=torch.long)
             section[index] = int(entry.section)
             initial_count[index] = min(int(entry.copies), 255)
             mask[index] = True
@@ -483,6 +469,14 @@ def validate_deck_profile_bundle(bundle: Mapping[str, torch.Tensor]) -> None:
         raise ValueError("metadata_attr shape does not match metadata_card_idx")
     if tuple(bundle["metadata_setcodes"].shape) != (metadata_count, 4):
         raise ValueError("metadata_setcodes shape does not match metadata_card_idx")
+
+    # 每份目录只校验一次，避免逐步扫描重复的静态数据
+    for prefix in ("profile", "metadata"):
+        for field, maximum in (("race", RACE_MASK), ("attr", ATTRIBUTE_MASK), ("setcodes", SETCODE_MASK)):
+            key = f"{prefix}_{field}"
+            values = bundle[key]
+            if values.dtype != torch.long or ((values < 0) | (values > maximum)).any():
+                raise ValueError(f"{key} must be int64 in range 0..{maximum}")
 
 
 class DeckProfileCatalog:

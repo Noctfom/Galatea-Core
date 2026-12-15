@@ -1,6 +1,28 @@
 # Public observations, prompts and chain context
 
-> The current observation revision is 17. Historical sections describe each feature at its introduction
+> The current contract uses Model Protocol V4, checkpoint format 3 and observation revision 19 with 116 inputs. Historical sections describe each feature at its introduction.
+
+## Card codes in a duel and in the model
+
+Cards enter the duel with their original `.ydk` codes. Preflight checks each code against the database and vocabulary and checks for the script the engine needs. The encoder applies seat visibility before resolving alternate artwork. Hidden identities stay unknown.
+
+| Decklist | In the duel | Model representation |
+| --- | --- | --- |
+| One copy each of `14558127` and its alternate art `14558128` | Both original codes are retained | The opening profile counts two copies of `14558127` in the same section. Drawing either leaves one. Visible actions and effect slots use the original printing’s identity. |
+| `73819701` | Enters as `73819701` | The rules treat this card as `68468459` by name. Its own effects still use `73819701`. |
+
+### Races, attributes and set codes
+
+Deck profiles, remaining decks, visible cards and declaration actions use the same race and attribute identifiers. Supply the original low 26 race bits and low 7 attribute bits. Zero carries no information. The network averages the vectors for active bits. For example, WATER is `0x02`, DARK is `0x20`, and selecting both gives `0x22`. Declaration responses follow the engine protocol.
+
+Each card has up to four 16-bit set codes. The low 12 bits identify the family and the upper four identify its subseries. The network pairs the two within each slot before pooling across slots. Lua effect conditions follow the same convention. Individual Lua race and attribute constants share vectors with board observations. Each of `RACE_ALL` and `ATTRIBUTE_ALL` has its own row.
+
+### Continuation and replay
+
+- After vocabulary, semantic and observation checks, PTH checkpoints from revisions 14–18 initialize each new row from the old card feature table. Formerly shared rows start with identical values and can learn independently. Existing Adam moments follow the same mapping. Subseries contributions start at zero. Full masks and corrected declarations can change a model’s choices.
+- Re-export older ONNX graphs from the matching PTH under **Update Manager → ONNX Engine Update**. Older compiled tables lack subseries data. Core rebuilds them automatically when the complete knowledge base, code vectors and index are available. Deployments with compiled assets alone need a matching table and catalog.
+- Encoded trajectories and imitation caches require their original observation contract. A complete raw capture can be encoded again only if the engine, database, loaded card data, Lua scripts, vocabulary and semantic assets match and replay verifies messages, seats, responses and the terminal result. The recorded card codes remain intact.
+- If a fixed-deal plan’s card codes or deck hashes differ from the current decklists, regenerate the plan and use it for all checkpoints in the comparison.
 
 ## 3.17.7 Selection prompts from the receiver's perspective
 

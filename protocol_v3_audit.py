@@ -75,7 +75,9 @@ def register_compiled_semantic_audit_catalog(card_slots, runtime_bindings):
 @lru_cache(maxsize=4096)
 def inspect_lua_description_slots(card_code):
     """解析单卡 initial_effect，返回完整运行时 desc 对应的 Lua 创建槽位。"""
-    card_code = int(card_code) & 0x7FFFFFFF
+    from card_reader import card_db
+
+    card_code = card_db.get_base_code(int(card_code) & 0x7FFFFFFF)
     candidates = (
         _PROJECT_ROOT / "script" / f"c{card_code}.lua",
         _PROJECT_ROOT / "script" / "official" / f"c{card_code}.lua",
@@ -96,7 +98,9 @@ def inspect_lua_description_slots(card_code):
 
 def _classify_effect_slot(card_code, description_index, runtime_desc):
     """用内存中的 Lua 对象绑定分类运行时效果，不在对局期间读取文件。"""
-    pure_code = int(card_code) & 0x7FFFFFFF
+    from card_reader import card_db
+
+    pure_code = card_db.get_base_code(int(card_code) & 0x7FFFFFFF)
     semantic_slots = _SEMANTIC_CARD_SLOTS.get(pure_code)
     resolved_slot = _RUNTIME_DESC_SLOTS.get(
         (pure_code, int(runtime_desc) & 0xFFFFFFFF)

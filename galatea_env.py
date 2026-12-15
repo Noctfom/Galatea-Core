@@ -12,6 +12,7 @@ import sys
 import weakref
 from functools import cached_property
 
+from card_reader import original_script_code
 from core_query import PUBLIC_CARD_QUERY_FLAGS, parse_legacy_card_query
 from selection_protocol import build_core_response_buffer
 
@@ -80,8 +81,32 @@ class CardData(ctypes.Structure):
         ("link_marker", ctypes.c_uint32),
     ]
 
+class RuleCardData(CardData):
+    """新版内核分开存储异画原号和规则同名号"""
+    _fields_ = [("rule_code", ctypes.c_uint32)]
+
+
+def _card_data_layout(lib):
+    """两代内核对零号临时卡都只清空结构体，不查询卡库或创建对局"""
+    # 随仓 Windows 内核使用旧布局，Linux 兼容两种源码构建的库
+    read_card = getattr(lib, '_Z9read_cardjP9card_data', None)
+    if read_card is None:
+        return CardData
+    read_card.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+    read_card.restype = ctypes.c_uint32
+    probe = (ctypes.c_ubyte * 256)()
+    ctypes.memset(probe, 0xA5, len(probe))
+    read_card(0, probe)
+    for layout in (CardData, RuleCardData):
+        size = ctypes.sizeof(layout)
+        if bytes(probe) == bytes(size) + b'\xa5' * (len(probe) - size):
+            return layout
+    raise RuntimeError("无法识别当前内核的 card_data 布局，请核对内核版本")
+
+
 SCRIPT_READER_FUNC = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int))
 CARD_READER_FUNC = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(CardData))
+RULE_CARD_READER_FUNC = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(RuleCardData))
 MSG_HANDLER_FUNC = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32)
 
 class GalateaEnv:
@@ -112,7 +137,8 @@ class GalateaEnv:
         self._preload_all_scripts()
         
         self.cb_script_reader = SCRIPT_READER_FUNC(self._on_read_script)
-        self.cb_card_reader = CARD_READER_FUNC(self._on_read_card)
+        reader = RULE_CARD_READER_FUNC if _card_data_layout(self.lib) is RuleCardData else CARD_READER_FUNC
+        self.cb_card_reader = reader(self._on_read_card)
         self.cb_msg_handler = MSG_HANDLER_FUNC(self._on_message)
         
         self._setup_lib()
@@ -214,7 +240,17 @@ class GalateaEnv:
             
             # 强转防呆，预防极端情况下的数据库 NULL 值
             data.code = int(row[0] or 0)
-            data.alias = int(row[2] or 0)
+            alias = int(row[2] or 0)
+            if isinstance(data, RuleCardData):
+                # 新内核直接按 alias 选脚本，原版的规则同名只影响规则判定
+                original = original_script_code(code, alias)
+                data.alias = original if original != code else 0
+                base = _GLOBAL_CARD_CACHE.get(original)
+                rule = int(base[2] or 0) if base else 0
+                data.rule_code = rule if original_script_code(original, rule) == original else 0
+            else:
+                # 旧内核自行判断异画，不能向 76 字节结构体尾部写入规则号
+                data.alias = alias
             
             setcode_val = int(row[3] or 0)
             for i in range(16): data.setcode[i] = 0

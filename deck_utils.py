@@ -13,9 +13,9 @@ import tempfile
 import threading
 from pathlib import Path
 from dataclasses import dataclass
-from card_reader import card_db
+from card_reader import card_db, original_script_code
 from card_vocab import get_default_card_vocabulary
-from deck_protocol import DeckSpec
+from deck_protocol import DeckSpec, parse_ydk
 
 _last_io_check = {'global': 0, 'virtual': 0}
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -536,8 +536,7 @@ def _missing_card_scripts(cdb, scripts, signature):
                                  if entry.name.endswith('.lua') and entry.is_file())
     missing = {}
     for code, (alias, _) in metadata.items():
-        # card_data::get_original_code 仅为相近异画号换名，混沌战士通常版是例外
-        original = alias if alias and abs(code - alias) < 20 and code != 5405695 else code
+        original = original_script_code(code, alias)
         card_type = metadata.get(original, (0, 0))[1] or 0
         if original and (not card_type & 0x10 or card_type & 0x1000000):
             if f'c{original}.lua' not in available:
@@ -548,12 +547,17 @@ def _missing_card_scripts(cdb, scripts, signature):
 def load_deck(base_dir, deck_name, *, card_database=None, vocabulary=None, missing_scripts=None):
     """根据名字加载卡组"""
     filepath = os.path.join(base_dir, f"{deck_name}.ydk")
-    d = Deck(name=deck_name)
-    current_section = 'ignore' # 初始状态为忽略，直到碰到 #main
-    
     if not os.path.exists(filepath):
         return None
+    with open(filepath, 'r', encoding='utf-8-sig', errors='ignore') as source:
+        sections = parse_ydk(source)
+    return check_deck_sections(deck_name, sections, card_database=card_database,
+                               vocabulary=vocabulary, missing_scripts=missing_scripts)
 
+
+def check_deck_sections(deck_name, sections, *, card_database=None, vocabulary=None, missing_scripts=None):
+    """直接检查即将入局的原始牌表，避免预检和实际对局读取到不同的构筑"""
+    d = Deck(name=deck_name)
     active_card_database = card_database or card_db
     active_vocabulary = vocabulary or get_default_card_vocabulary(
         DEFAULT_CARD_VOCAB_PATH
@@ -561,49 +565,18 @@ def load_deck(base_dir, deck_name, *, card_database=None, vocabulary=None, missi
     if missing_scripts is None:
         missing_scripts = missing_card_scripts() if card_database is None else {}
 
-    # 使用 errors='ignore' 防止因为奇怪字符导致崩溃
-    with open(filepath, 'r', encoding='utf-8-sig', errors='ignore') as f:
-        for line in f:
-            line = line.strip()
-            if not line: continue
-            if line.startswith('!'):
-                current_section = 'side' if line.lower() == '!side' else 'ignore'
-                continue
-                
-            # 核心修复：绝对白名单区域划分
-            if line.startswith('#'):
-                if line == '#main': current_section = 'main'
-                elif line == '#extra': current_section = 'extra'
-                elif line == '#side': current_section = 'side'
-                else: current_section = 'ignore' # 屏蔽 #pickup, #case 等一切杂音
-                continue
-            
-            # 如果处于被忽略的区域，直接跳过解析
-            if current_section == 'ignore':
-                continue
-                
-            try:
-                raw_code = int(line)
-                code = active_card_database.get_base_code(raw_code)
-                if (
-                    not active_card_database.has_card(raw_code)
-                    or not active_vocabulary.contains(code)
-                ):
-                    if current_section == 'side':
-                        d.invalid_side_codes.append(raw_code)
-                    else:
-                        d.invalid_codes.append(raw_code)
-                scripts = d.missing_side_script_codes if current_section == 'side' else d.missing_script_codes
-                if raw_code in missing_scripts:
-                    scripts.append(missing_scripts[raw_code])
-                if code != raw_code and code in missing_scripts:
-                    scripts.append(missing_scripts[code])
-                if current_section == 'main': d.main.append(code)
-                elif current_section == 'extra': d.extra.append(code)
-                elif current_section == 'side': d.side.append(code)
-            except Exception:
-                print(f"[Deck] ⚠️ 解析 {deck_name}.ydk 时遇到非整数行: {line}")
-            
+    for section in ('main', 'extra', 'side'):
+        cards = sections[section]
+        getattr(d, section).extend(cards)
+        invalid = d.invalid_side_codes if section == 'side' else d.invalid_codes
+        scripts = d.missing_side_script_codes if section == 'side' else d.missing_script_codes
+        for code in cards:
+            if not active_card_database.has_card(code) or not active_vocabulary.contains(code):
+                invalid.append(code)
+            # 即使异画共用脚本，原卡密仍是校验、入局和画像的身份
+            if code in missing_scripts:
+                scripts.append(missing_scripts[code])
+
     d.invalid_codes = sorted(set(d.invalid_codes))
     d.invalid_side_codes = sorted(set(d.invalid_side_codes))
     d.missing_script_codes = sorted(set(d.missing_script_codes))

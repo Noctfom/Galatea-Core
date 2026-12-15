@@ -91,6 +91,33 @@ def sum_embedding_vectors(embedding, indices):
     return summed.reshape(*indices.shape[:-1], embedding.embedding_dim)
 
 
+class SubseriesEncoder(nn.Module):
+    """保留主系列向量，按每个字段内的主系列与子系列组合学习补充信息"""
+
+    def __init__(self, width, semantic_width):
+        super().__init__()
+        # 独立初始化保证旧制品重复加载一致，不改变其他模块的随机序列
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(0)
+            self.family = nn.Embedding(4096, 16, device='cpu')
+            self.variant = nn.Embedding(16, 16, padding_idx=0, device='cpu')
+            self.physical = nn.Linear(16, width, bias=False, device='cpu')
+            self.semantic = nn.Linear(16, semantic_width, bias=False, device='cpu')
+
+    def forward(self, codes, families, *, semantic):
+        # 先配对再聚合，避免两组卡片交换子系列后仍产生完全相同的特征
+        if codes.is_cuda and not torch.onnx.is_in_onnx_export() and codes.numel() >= 65536:
+            # 大批次在低维空间一次生成组合表，避免逐效果展开四份向量并保存反传中间量
+            variants = torch.cat((self.variant.weight[:1].detach(), self.variant.weight[1:]))
+            pairs = (variants[:, None, :] * self.family.weight[None, :, :]).flatten(0, 1)
+            pooled = F.embedding_bag(codes.reshape(-1, codes.shape[-1]), pairs, mode='sum')
+            pooled = pooled.reshape(*codes.shape[:-1], self.family.embedding_dim)
+        else:
+            variants = torch.div(codes, 4096, rounding_mode='floor')
+            pooled = (self.family(families) * self.variant(variants)).sum(dim=-2)
+        return self.semantic(pooled) if semantic else self.physical(pooled)
+
+
 class RunningMeanStd(nn.Module):
     # 动态记录输入的均值和方差，用于 RND 归一化
     def __init__(self, shape=()):
@@ -446,8 +473,11 @@ class GalateaNet(DeckCardFeatures, nn.Module):
         # --- 1. 基础物理感知层 (Physical Embeddings) ---
         self.card_embed = nn.Embedding(self.vocab_size, self.d_model, padding_idx=0)
         self.feat_proj = nn.Linear(CARD_NUMERIC_FEATURE_DIM, self.d_model)
-        self.race_embed = nn.Embedding(30, self.d_model, padding_idx=0)
-        self.attr_embed = nn.Embedding(10, self.d_model, padding_idx=0)
+        # 第零行留空，单项按位号从一开始排列，末行给 Lua 的 ALL 常量
+        self.race_embed = nn.Embedding(28, self.d_model, padding_idx=0)
+        self.attr_embed = nn.Embedding(9, self.d_model, padding_idx=0)
+        self.register_buffer('_race_bits', 1 << torch.arange(26), persistent=False)
+        self.register_buffer('_attr_bits', 1 << torch.arange(7), persistent=False)
         self.setcode_embed = nn.Embedding(4096, self.d_model, padding_idx=0) 
         
         self.global_proj = nn.Linear(GLOBAL_FEATURE_DIM, self.d_model)
@@ -676,6 +706,22 @@ class GalateaNet(DeckCardFeatures, nn.Module):
         self.opponent_policy_film = (
             OpponentPolicyFiLM(self.d_model) if opponent_film_version(config) else None
         )
+        self.subseries = SubseriesEncoder(self.d_model, self.d_sem)
+
+    @staticmethod
+    def _mask_features(masks, bits, embedding):
+        """场面、卡组和宣言共享位含义，多位取均值，空掩码始终为零"""
+        active = torch.bitwise_and(masks.long().unsqueeze(-1), bits).ne(0).to(embedding.weight.dtype)
+        weights = active / active.sum(dim=-1, keepdim=True).clamp(min=1)
+        return weights @ embedding.weight[1:-1]
+
+    def _setcode_features(self, codes, *, semantic=False):
+        """四个系列槽各自保留完整的十六位编号"""
+        codes = codes.long()
+        families = torch.bitwise_and(codes, 0xFFF)
+        embedding = self.sem_setcode_embed if semantic else self.setcode_embed
+        return (sum_embedding_vectors(embedding, families)
+                + self.subseries(codes, families, semantic=semantic))
 
     def process_semantics(
         self,
@@ -706,7 +752,7 @@ class GalateaNet(DeckCardFeatures, nn.Module):
             req_multi_hot = sem_req.to(torch.float32)
             
         req_v = self.sem_req_proj(req_multi_hot)
-        sc_v = sum_embedding_vectors(self.sem_setcode_embed, sem_sc.long())
+        sc_v = self._setcode_features(sem_sc, semantic=True)
         num_v = self.sem_num_proj(sem_num.to(torch.float32))
         
         sem_base = cat_v + req_v + sc_v + num_v 
@@ -948,9 +994,9 @@ class GalateaNet(DeckCardFeatures, nn.Module):
             overlay_rest_mask.sum(dim=-2).clamp(min=1).to(x_overlay_rest.dtype)
         )
         x_feat = self.feat_proj(batch_dict['card_feats'])
-        x_race = self.race_embed(batch_dict['card_race'])
-        x_attr = self.attr_embed(batch_dict['card_attr'])
-        x_setcode = self.setcode_embed(batch_dict['card_setcodes']).sum(dim=-2)
+        x_race = self._mask_features(batch_dict['card_race'], self._race_bits, self.race_embed)
+        x_attr = self._mask_features(batch_dict['card_attr'], self._attr_bits, self.attr_embed)
+        x_setcode = self._setcode_features(batch_dict['card_setcodes'])
         x_reason = self.card_reason_proj(
             self._unpack_bit_bytes(batch_dict['card_reason_bytes'])
         )
@@ -1067,9 +1113,9 @@ class GalateaNet(DeckCardFeatures, nn.Module):
         # --- 上帝视角的语义化 ---
         if 'deck_idx' in batch_dict:
             e_d_code = self.card_embed(batch_dict['deck_idx'])
-            e_d_race = self.race_embed(batch_dict['deck_race'])
-            e_d_attr = self.attr_embed(batch_dict['deck_attr'])
-            e_d_setcode = self.setcode_embed(batch_dict['deck_setcodes']).sum(dim=-2)
+            e_d_race = self._mask_features(batch_dict['deck_race'], self._race_bits, self.race_embed)
+            e_d_attr = self._mask_features(batch_dict['deck_attr'], self._attr_bits, self.attr_embed)
+            e_d_setcode = self._setcode_features(batch_dict['deck_setcodes'])
             
             if 'd_sem_category' in batch_dict:
                 d_sem = self.process_semantics(
@@ -1243,8 +1289,8 @@ class GalateaNet(DeckCardFeatures, nn.Module):
         type_vecs = self.act_type_embed(batch_dict['act_type']) 
         desc_vecs = self.desc_embed(batch_dict['act_desc'])     
         
-        act_race_vecs = self.race_embed(batch_dict['act_race'])
-        act_attr_vecs = self.attr_embed(batch_dict['act_attr'])
+        act_race_vecs = self._mask_features(batch_dict['act_race'], self._race_bits, self.race_embed)
+        act_attr_vecs = self._mask_features(batch_dict['act_attr'], self._attr_bits, self.attr_embed)
         act_code_vecs = self.card_embed(batch_dict['act_code'])
 
         # 通过实体指针和精确 Lua 槽位取出本次动作对应的代码语义；未知绑定保持零向量

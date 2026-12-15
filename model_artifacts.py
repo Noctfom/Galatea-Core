@@ -19,8 +19,11 @@ from card_vocab import (
 )
 from checkpoint_utils import (
     CHECKPOINT_FORMAT_VERSION,
+    LEGACY_CARD_EMBEDDING_LAYOUT,
     MODEL_PROTOCOL_VERSION,
     inspect_training_checkpoint,
+    restore_model_state_strict,
+    uses_legacy_card_embeddings,
     validate_training_checkpoint_file,
     validate_model_id,
 )
@@ -38,6 +41,7 @@ from semantic_assets import (
     validate_semantic_bundle,
 )
 from semantic_lookup import (
+    LegacyCardFeatureEncoding,
     ensure_static_semantic_assets,
     load_static_semantic_assets,
     write_static_semantic_assets,
@@ -667,6 +671,13 @@ def _onnx_update_examples(network):
         batch['c_context'][:, :count, 4] = torch.arange(1, count + 1, dtype=torch.float16) / 12.0
         batch['act_mask'][:, :2] = True
         batch['act_code'][:, :min(2, len(tokens))] = tokens[:2]
+        # 覆盖复合位掩码、高位子系列和不同系列的同名子位，防止空样本掩盖导出差异
+        for prefix in ('card', 'deck', 'deck_profile'):
+            batch[f'{prefix}_race'][:, 0] = (1 << 25) | 1
+            batch[f'{prefix}_attr'][:, 0] = 0x41
+            batch[f'{prefix}_setcodes'][:, 0, :3] = torch.tensor([0x8008, 0x1008, 0x8010])
+        batch['act_race'][:, 0] = 0x11
+        batch['act_attr'][:, 1] = 0x22
         batch['deck_film_mask'].fill_(True)
         # 验证当前提示、链节状态与公开指示对象，不能只导出全空新输入
         batch['current_context_mask'][:, :3] = True
@@ -699,7 +710,7 @@ def _export_updated_onnx(checkpoint, graph_path):
             return logits, value
 
     network = GalateaNet(checkpoint['net_config']).cpu().eval()
-    network.load_state_dict(checkpoint['model_state_dict'], strict=True)
+    restore_model_state_strict(network, checkpoint)
     examples = _onnx_update_examples(network)
     keys = list(examples[0])
     wrapper = ONNXWrapper(network, keys).eval()
@@ -911,6 +922,9 @@ def _refresh_checkpoint_assets(checkpoint, protocol):
             history.append(update)
     refreshed.update(protocol)
     refreshed['net_config'] = apply_current_protocol_metadata(checkpoint['net_config'])
+    # 仅重导出不改写 PTH 的权重和动量，协议刷新后仍需辨认它们原来的布局
+    if uses_legacy_card_embeddings(checkpoint['net_config']):
+        refreshed['net_config']['legacy_card_embedding_layout'] = LEGACY_CARD_EMBEDDING_LAYOUT
     refreshed['semantic_asset_updates'] = history
     refreshed['observation_protocol_updates'] = checkpoint_observation_history(checkpoint)
     compatibility = semantic_compatibility_descriptor(get_static_semantic_lookup())
@@ -1022,7 +1036,7 @@ def _install_onnx_update(source, stage, record, payload, old_data):
 
 
 def update_onnx_checkpoints(checkpoint_paths):
-    """原位更新同名ONNX及PTH资产标记，学习状态和运行资产保持不变"""
+    """原位更新同名 ONNX 及 PTH 资产标记，保留学习状态"""
     import torch
     from checkpoint_utils import load_training_checkpoint, get_training_lineage
     from training_lock import TrainerProcessLock
@@ -1032,7 +1046,12 @@ def update_onnx_checkpoints(checkpoint_paths):
         raise ValueError('ONNX更新需要选择对应PTH，只有ONNX时可检查但不能重导出')
     report = {'operation': 'onnx_update', 'models': [], 'learning_state_changed': False}
     with TrainerProcessLock():
-        protocol = _check_onnx_update_assets()
+        try:
+            protocol = _check_onnx_update_assets()
+        except LegacyCardFeatureEncoding:
+            # 用户直接从更新入口升级时可能还未加载过模型，检查入口仍保持只读
+            ensure_static_semantic_assets()
+            protocol = _check_onnx_update_assets()
         report.update(protocol)
         thread_count = torch.get_num_threads()
         mha_fastpath = torch.backends.mha.get_fastpath_enabled()

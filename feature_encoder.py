@@ -3,9 +3,11 @@
 # ==================================================================================
 
 from collections import Counter
+from functools import cached_property
 
 import torch
 import numpy as np
+from card_reader import ATTRIBUTE_MASK, RACE_MASK, model_card_metadata, read_deck_card_metadata
 from card_vocab import get_default_card_vocabulary
 from deck_protocol import (
     MAX_DECK_PROFILE_ENTRIES,
@@ -105,31 +107,18 @@ class GalateaEncoder:
             card_vocabulary=self.card_vocabulary,
         )
 
+    @cached_property
+    def _artwork_sources(self):
+        from card_reader import card_db
+
+        return card_db.model_artwork_sources(self.card_vocabulary)
+
+    def _model_code(self, code):
+        """在可见性处理之后合并异画，保留实体、报文和实际应答的卡密"""
+        return self._artwork_sources.get(code, code)
+
     def _encode_card_code(self, code):
-        """把真实卡片代码映射为无碰撞的固定词表索引"""
-        return self.card_vocabulary.encode(code)
-
-    @staticmethod
-    def _read_deck_card_metadata(code):
-        """读取卡组卡片的稳定种族、属性和字段标签，异常时安全归零"""
-        try:
-            from card_reader import card_db
-
-            stats = card_db.get_full_stats(code)
-            race = int(stats[1]) % 30
-            attribute = int(stats[2]) % 10
-            raw_setcodes = (
-                stats[10]
-                if isinstance(stats[10], (list, tuple))
-                else [stats[10]]
-            )
-            setcodes = [
-                int(value) % 4096
-                for value in (list(raw_setcodes) + [0] * 4)[:4]
-            ]
-            return race, attribute, setcodes
-        except Exception:
-            return 0, 0, [0, 0, 0, 0]
+        return self.card_vocabulary.encode(self._model_code(code))
 
     def _encode_deck_profile(self, snapshot, player_id):
         """编码稳定初始画像及与画像条目对齐的逐步剩余数量"""
@@ -151,7 +140,7 @@ class GalateaEncoder:
                 main=tuple(initial_main),
                 extra=tuple(initial_extra),
             )
-            entries = profile.entries()
+            entries = profile.entries(artwork_sources=self._artwork_sources)
             if len(entries) > MAX_DECK_PROFILE_ENTRIES:
                 raise ValueError(
                     f"deck profile has {len(entries)} unique entries; "
@@ -170,9 +159,9 @@ class GalateaEncoder:
             mask = np.zeros(MAX_DECK_PROFILE_ENTRIES, dtype=np.bool_)
             entry_keys = []
             for index, entry in enumerate(entries):
-                card_idx[index] = self._encode_card_code(entry.code)
+                card_idx[index] = self.card_vocabulary.encode(entry.code)
                 race[index], attribute[index], setcodes[index] = (
-                    self._read_deck_card_metadata(entry.code)
+                    read_deck_card_metadata(entry.code)
                 )
                 section[index] = int(entry.section)
                 initial_count[index] = min(int(entry.copies), 255)
@@ -190,8 +179,8 @@ class GalateaEncoder:
             }
             self._deck_profile_cache[cache_key] = cached
 
-        main_counts = Counter(int(code) for code in remaining_main)
-        extra_counts = Counter(int(code) for code in remaining_extra)
+        main_counts = Counter(self._model_code(int(code)) for code in remaining_main)
+        extra_counts = Counter(self._model_code(int(code)) for code in remaining_extra)
         remaining_count = np.zeros(
             MAX_DECK_PROFILE_ENTRIES,
             dtype=np.uint8,
@@ -243,8 +232,7 @@ class GalateaEncoder:
             high = (raw >> 16) & 0xFFFF
         return [max(0, min(low, 255)), max(0, min(high, 255))]
 
-    @staticmethod
-    def _action_signature(action):
+    def _action_signature(self, action):
         """对完整动作语义生成稳定签名，继续区分超过显式目标槽的组合"""
         values = [
             action.action_type,
@@ -252,7 +240,7 @@ class GalateaEncoder:
             getattr(action, 'summon_method_id', 0),
             getattr(action, 'response_value', None),
             getattr(action, 'desc_id', 0),
-            getattr(action, 'code', 0),
+            self._model_code(getattr(action, 'code', 0)),
             getattr(action, 'selection_min', 0),
             getattr(action, 'selection_max', 0),
             getattr(action, 'selection_count', 0),
@@ -273,6 +261,8 @@ class GalateaEncoder:
             'macro_places',
         ):
             for item in getattr(action, attr_name, None) or ():
+                if attr_name == 'macro_target_codes':
+                    item = self._model_code(item)
                 if isinstance(item, (tuple, list)):
                     values.extend(item)
                 else:
@@ -797,10 +787,16 @@ class GalateaEncoder:
             act_positions.append(position)
 
             race_value, attr_value, code_value = 0, 0, 0
-            if act.action_type == 140 and act.desc_id > 0:
-                race_value = (act.desc_id.bit_length() - 1) % 30
-            elif act.action_type == 141 and act.desc_id > 0:
-                attr_value = (act.desc_id.bit_length() - 1) % 10
+            if act.action_type in (140, 141):
+                # 单项和多选都按实际宣言位编码，不受宏目标槽数限制
+                declared = getattr(act, 'response_value', None)
+                if declared is None:
+                    declared = getattr(act, 'decision_value', None)
+                mask = int(act.desc_id if declared is None else declared)
+                if act.action_type == 140:
+                    race_value = mask & RACE_MASK
+                else:
+                    attr_value = mask & ATTRIBUTE_MASK
             elif act.action_type == 142:
                 code_value = self._encode_card_code(act.desc_id)
             elif getattr(act, 'code', 0):
@@ -1103,11 +1099,9 @@ class GalateaEncoder:
                 feat = feat_numeric + [1.0 if (visible_type & (1<<idx)) else 0.0 for idx in range(32)] + [1.0 if (visible_link_marker & (1<<idx)) else 0.0 for idx in range(9)]
                 card_feats[i] = feat
 
-                card_races[i] = visible_race % 30
-                card_attrs[i] = visible_attr % 10
-
-                raw_sc = visible_setcodes if isinstance(visible_setcodes, (list, tuple)) else [visible_setcodes]
-                card_setcodes[i] = [(s % 4096) for s in (list(raw_sc) + [0]*4)[:4]]
+                card_races[i], card_attrs[i], card_setcodes[i] = model_card_metadata(
+                    visible_race, visible_attr, visible_setcodes
+                )
                 masks[i] = True
                 overlay_code = getattr(e, 'top_overlay_code', 0)
                 card_overlay_indices[i] = (
@@ -1117,7 +1111,7 @@ class GalateaEncoder:
                 )
 
                 current_code = int(getattr(e, 'current_code', 0) or 0)
-                if current_code and current_code != int(e.code):
+                if current_code and self._model_code(current_code) != self._model_code(int(e.code)):
                     card_alias_indices[i] = self._encode_card_code(current_code)
 
                 for slot, overlay_code in enumerate(
@@ -1193,11 +1187,12 @@ class GalateaEncoder:
         deck_masks = np.zeros(MAX_DECK_CARDS, dtype=np.bool_)
 
         for i, code in enumerate(my_deck[:MAX_DECK_CARDS]):
+            code = self._model_code(code)
             deck_race[i], deck_attr[i], deck_setcodes[i] = (
-                self._read_deck_card_metadata(code)
+                read_deck_card_metadata(code)
             )
                 
-            deck_idx[i] = self._encode_card_code(code)
+            deck_idx[i] = self.card_vocabulary.encode(code)
             deck_masks[i] = True
 
         # ==========================================

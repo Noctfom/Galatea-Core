@@ -8,7 +8,7 @@ import torch.nn as nn
 import os
 import random
 import struct
-from checkpoint_utils import load_training_checkpoint
+from checkpoint_utils import load_training_checkpoint, restore_model_state_strict
 from selection_protocol import SELECTION_RESPONSE_MSGS, validate_selection_response
 # 引入桥接后的 FeatureEncoder
 try:
@@ -60,7 +60,7 @@ class AiBot:
             saved_config = apply_current_protocol_metadata(checkpoint['net_config'])
             print(f"📦 发现内嵌配置: {saved_config}")
             self.net = GalateaNet(saved_config).to(self.device)
-            self.net.load_state_dict(checkpoint['model_state_dict'], strict=True)
+            restore_model_state_strict(self.net, checkpoint)
             self.net.eval()
             self.opponent_style_predictor = None
             self.opponent_style_load_error = False

@@ -4,6 +4,19 @@
 
 ---
 
+## [v3.19.1] - 2026-12-15
+
+- Board observations, remaining decks, deck profiles and declarations share the original race and attribute masks. Multiple selections retain every selected category
+- Card features and Lua conditions retain all 16 bits of each set code. The network learns family and subseries combinations. Lua constants now cover DIVINE, the CYBERS alias and both ALL constants
+- Observation revision 19 retains 116 inputs. Older PTH files initialize separate race and attribute rows from their original single-card values, with zero initial subseries contributions. Re-export older ONNX graphs. Complete semantic sources allow automatic table rebuilding. [Compatibility](public_observations_en.md#continuation-and-replay)
+
+## [v3.19.0] - 2026-12-14
+
+- Standard duels and WindBot duels now use the original card IDs from the YDK file. Raw captures preserve these IDs so distinct cards that share a name under the rules retain their individual effects
+- Only verified alternate artworks share the original card’s vocabulary ID and semantics in model inputs. Opening decks, remaining decks and effect slots use the same mapping, with separate counts for the Main and Extra Decks
+- Deck preflight checks the original IDs against the card database and vocabulary, then checks Lua files by the IDs the engine requests. Regenerate fixed Arena schedules affected by previous card substitutions
+- V4 observation revision 18 keeps all 116 inputs and checkpoint format 3. Re-export older ONNX models from the corresponding PTH files in Resource Sync. [Public observations and compatibility](public_observations_en.md)
+
 ## [v3.18.2] - 2026-12-07
 
 - The training WebUI enables effective sample quota scheduling by default. Training, Arena, WindBot controlled duels and deck pool controls can export JSON settings as GKG5 preset attachments. When a user applies a preset on its page, local named deck sources take priority. The same package’s import receipt can resolve bundled YDK files. [Sharing configuration presets](deployment_packages_en.md#sharing-configuration-presets)

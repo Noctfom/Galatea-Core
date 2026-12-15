@@ -2,7 +2,7 @@
 
 > Complete guide to all Galatea-Core modules, including WebUI and CLI tools.
 
-> The model uses Protocol V4 and checkpoint format 3. For observation revisions and compatible PTH checkpoints, see [public observations](public_observations_en.md).
+> Model Protocol V4, checkpoint format 3, observation revision 19. See [public observations](public_observations_en.md) for checkpoint and replay compatibility.
 
 ---
 
@@ -159,7 +159,7 @@ Test trained models in battle.
 **Config**:
 - P0 Model: Attacking AI model
 - P1 Model: Opponent (select "None" for RuleBot)
-- Normal Arena samples each game. New benchmark schedules shuffle two deck orders per deal and swap the participants while they keep their orders. An odd game count leaves a final unpaired game. Previously saved schedules use their original orders
+- Normal Arena samples each game. A fixed schedule shuffles two deck orders per deal. Players keep their orders when swapping seats. An odd game count leaves the final game unpaired. If an old plan’s card codes or deck hashes differ from the current decklists, regenerate the plan and use it for all models being compared
 - P0 Deck: Current weighted ranges, one physical pool, one virtual pool, or one exact deck
 - P1 Deck: The same four independent modes, plus Follow P0 Range and Use Exact P0 Deck
 - Decision Policy: Greedy Argmax, training-distribution sampling at T=1.0, or adjustable deployment-temperature sampling
@@ -281,7 +281,7 @@ Create cross-pool mixing recipes, allowing decks from different physical pools t
 
 - **Update Core Code**: Pull latest framework code from GitHub
 - **Update CDB, Exact Vocabulary & Scripts**: Sync `cards.cdb` and `script/` from MyCard/official repos plus the cross-machine authoritative `card_vocab.json` from Galatea
-- **Deck Compatibility Preflight** checks the database, V4 vocabulary and Lua scripts required by the engine. Scripts can reside in `script/` or `script/official/`. Alternate artwork uses the ID requested by the engine. Non-Pendulum Normal Monsters can be used without a script. A missing Main or Extra resource excludes the deck from BO1 sampling. Side Deck issues appear separately
+- **Deck Compatibility Preflight** checks each original `.ydk` code against the card database and V4 vocabulary, then checks `script/` and `script/official/` for the Lua script the engine loads. Alternate artwork uses the original card’s script. Distinct cards sharing a name under the rules use their own scripts. Non-Pendulum Normal Monsters can be used without a script. Missing Main or Extra resources exclude a deck from BO1 sampling. Side-only issues are reported separately and still allow BO1 play
 
 #### Advanced Options
 

@@ -11,6 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
+from card_reader import ATTRIBUTE_MASK, RACE_MASK, SETCODE_MASK
 from card_vocab import FIRST_CARD_TOKEN_ID, get_default_card_vocabulary
 from effect_slot_binding import build_runtime_effect_binding_catalog
 from public_hint_semantics import (
@@ -31,6 +32,7 @@ from semantic_assets import (
 
 
 STATIC_SEMANTIC_LOOKUP_FORMAT_VERSION = 1
+CARD_FEATURE_ENCODING = 2
 SEMANTIC_EFFECT_SLOTS = 8
 SEMANTIC_CATEGORY_SLOTS = 8
 SEMANTIC_REQUIREMENT_SLOTS = 16
@@ -128,10 +130,8 @@ def synchronize_semantic_compatibility_registry(source_directory, target_directo
     return merged
 
 
-def remember_semantic_compatibility(directory, lookup):
-    """保存可跨更新保留的编号合同，既有编号和历史证据不得被覆盖"""
-    from semantic_assets import _write_json_atomically
-    registry = read_semantic_compatibility_registry(directory)
+def _lookup_compatibility_registry(lookup):
+    """提取当前查表的稳定编号与已知来源"""
     incoming = {'format_version': 1, 'bases': {},
         'category_to_index': dict(lookup.category_to_index),
         'requirement_to_index': dict(lookup.requirement_to_index)}
@@ -139,7 +139,15 @@ def remember_semantic_compatibility(directory, lookup):
     if descriptor is not None:
         identity = descriptor['semantic_lookup_hash']
         incoming['bases'][identity] = descriptor
-    registry = merge_semantic_compatibility_registries(registry, incoming)
+    return incoming
+
+
+def remember_semantic_compatibility(directory, lookup):
+    """保存可跨更新保留的编号合同，既有编号和历史证据不得被覆盖"""
+    from semantic_assets import _write_json_atomically
+    registry = merge_semantic_compatibility_registries(
+        read_semantic_compatibility_registry(directory), _lookup_compatibility_registry(lookup)
+    )
     target = Path(directory) / SEMANTIC_COMPATIBILITY_FILENAME
     if not target.exists() or json.loads(target.read_text(encoding='utf-8')) != registry:
         _write_json_atomically(registry, target)
@@ -175,6 +183,9 @@ def validate_semantic_update_compatibility(container, lookup, *, directory='.'):
         raise ValueError('semantic vector encoder or chunk policy changed; weights require an explicit migration')
     return descriptor
 
+# Lua 需求逐项列出常量，单个常量用从 1 开始的位号，全集另占一格，0 留给空槽
+RACE_ALL_ID = RACE_MASK.bit_length() + 1
+ATTRIBUTE_ALL_ID = ATTRIBUTE_MASK.bit_length() + 1
 RACE_MAP = {
     "RACE_WARRIOR": 0x1,
     "RACE_SPELLCASTER": 0x2,
@@ -197,11 +208,14 @@ RACE_MAP = {
     "RACE_SEASERPENT": 0x40000,
     "RACE_REPTILE": 0x80000,
     "RACE_PSYCHO": 0x100000,
+    "RACE_DIVINE": 0x200000,
     "RACE_DEVINE": 0x200000,
     "RACE_CREATORGOD": 0x400000,
     "RACE_WYRM": 0x800000,
     "RACE_CYBERSE": 0x1000000,
+    "RACE_CYBERS": 0x1000000,
     "RACE_ILLUSION": 0x2000000,
+    "RACE_ALL": RACE_MASK,
 }
 ATTR_MAP = {
     "ATTRIBUTE_EARTH": 0x01,
@@ -210,7 +224,17 @@ ATTR_MAP = {
     "ATTRIBUTE_WIND": 0x08,
     "ATTRIBUTE_LIGHT": 0x10,
     "ATTRIBUTE_DARK": 0x20,
+    "ATTRIBUTE_DIVINE": 0x40,
     "ATTRIBUTE_DEVINE": 0x40,
+    "ATTRIBUTE_ALL": ATTRIBUTE_MASK,
+}
+_RACE_IDS = {
+    name: RACE_ALL_ID if value == RACE_MASK else value.bit_length()
+    for name, value in RACE_MAP.items()
+}
+_ATTRIBUTE_IDS = {
+    name: ATTRIBUTE_ALL_ID if value == ATTRIBUTE_MASK else value.bit_length()
+    for name, value in ATTR_MAP.items()
 }
 REQUIREMENT_GROUPS = (
     "locations",
@@ -305,6 +329,10 @@ def _deserialize_card_slots(records):
     return card_slots
 
 
+class LegacyCardFeatureEncoding(ValueError):
+    """旧查表已丢失字段信息，只能用源语义重编"""
+
+
 def _read_compiled_catalog(directory, card_vocabulary):
     """读取并校验轻量目录身份，不加载约 53 MiB 的模型侧数值表"""
     table_path, catalog_path = _compiled_asset_paths(directory)
@@ -322,6 +350,18 @@ def _read_compiled_catalog(directory, card_vocabulary):
         raise ValueError("static semantic catalog must be an object")
     if payload.get("format_version") != STATIC_SEMANTIC_LOOKUP_FORMAT_VERSION:
         raise ValueError("static semantic catalog format version mismatch")
+    encoding = payload.get("card_feature_encoding")
+    if "card_feature_encoding" not in payload:
+        raise LegacyCardFeatureEncoding(
+            "静态语义表仍使用旧卡片编码，缺少 card_feature_encoding 标记。"
+            "完整知识库、代码向量和索引齐备时，加载模型或直接选择 PTH 更新 ONNX 即可自动重新编译。"
+            "仅有编译表时请从新版本重新导出部署包"
+        )
+    if type(encoding) is not int or encoding != CARD_FEATURE_ENCODING:
+        raise ValueError(
+            "静态语义表的 card_feature_encoding 不匹配，请用完整知识库、代码向量、"
+            "索引和对应元数据重新编译，或重新导出含新语义表的部署包"
+        )
     if payload.get("table_file") != STATIC_SEMANTIC_TABLE_FILENAME:
         raise ValueError("static semantic catalog table filename mismatch")
     if payload.get("table_size") != table_path.stat().st_size:
@@ -370,9 +410,9 @@ def _validate_static_npz_container(table_path, card_vocabulary):
                 + SEMANTIC_REQUIREMENT_SLOTS * np.dtype(np.int8).itemsize
                 + SEMANTIC_RELATION_SLOTS
                 * (
-                    np.dtype(np.int16).itemsize * 3
+                    np.dtype(np.int16).itemsize * 2
                     + np.dtype(np.float16).itemsize
-                    + np.dtype(np.int32).itemsize
+                    + np.dtype(np.int32).itemsize * 2
                 )
                 + np.dtype(np.int32).itemsize
                 + np.dtype(np.bool_).itemsize
@@ -494,7 +534,12 @@ class StaticSemanticLookup:
         cached = self._prefix_hashes.get(card_count)
         if cached is not None:
             return cached
+        identity = self._calculate_hash(card_count)
+        self._prefix_hashes[card_count] = identity
+        return identity
 
+    def _calculate_hash(self, card_count, *, legacy_relations=None):
+        """旧表只用于核对已登记的向量来源，旧身份不进入运行时前缀缓存"""
         prefix_vocabulary = self.card_vocabulary.prefix(card_count)
         token_limit = FIRST_CARD_TOKEN_ID + card_count
         used_categories = set(
@@ -519,6 +564,7 @@ class StaticSemanticLookup:
         }
         header = {
             "format_version": STATIC_SEMANTIC_LOOKUP_FORMAT_VERSION,
+            "card_feature_encoding": CARD_FEATURE_ENCODING,
             "card_count": card_count,
             "card_mapping": prefix_vocabulary.cards,
             "category_labels": category_labels,
@@ -531,6 +577,12 @@ class StaticSemanticLookup:
                 if record[0] in prefix_vocabulary.cards
             }),
         }
+        arrays = self.table_arrays[:-2]
+        if legacy_relations is not None:
+            del header["card_feature_encoding"]
+            setcode, race, attribute = legacy_relations
+            arrays = (self.category, self.requirement, setcode, self.number,
+                      self.reference, race, attribute)
         digest = hashlib.sha256(
             json.dumps(
                 header,
@@ -539,7 +591,7 @@ class StaticSemanticLookup:
                 separators=(",", ":"),
             ).encode("utf-8")
         )
-        for array in self.table_arrays[:-2]:
+        for array in arrays:
             digest.update(array.dtype.str.encode("ascii"))
             digest.update(_canonical_array_bytes(array[:token_limit]))
         digest.update(_canonical_array_bytes(self.effect_mask[:token_limit]))
@@ -550,9 +602,31 @@ class StaticSemanticLookup:
             vectors = self.code_dictionary[indices]
             digest.update(_canonical_array_bytes(vectors))
 
-        semantic_hash = digest.hexdigest()
-        self._prefix_hashes[card_count] = semantic_hash
-        return semantic_hash
+        return digest.hexdigest()
+
+
+def _legacy_source_hash(lookup, knowledge_base):
+    """无向量元数据时复算旧版完整指纹，只允许从已登记的相同来源恢复编码器合同"""
+    # 旧规则漏掉了正式拼写和全集，必须从原始常量区分当时是否实际写入
+    legacy_races = {k: v % 30 for k, v in RACE_MAP.items()
+                    if k not in ("RACE_DIVINE", "RACE_CYBERS", "RACE_ALL")}
+    legacy_attrs = {k: v % 10 for k, v in ATTR_MAP.items()
+                    if k not in ("ATTRIBUTE_DIVINE", "ATTRIBUTE_ALL")}
+    race = np.zeros_like(lookup.race)
+    attr = np.zeros_like(lookup.attribute)
+    for card_id, token_id in lookup.card_vocabulary.cards.items():
+        for fallback, effect in enumerate(knowledge_base.get(str(card_id), {}).get("effects", []), 1):
+            try:
+                slot = int(effect.get("slot", fallback)) - 1
+            except (TypeError, ValueError):
+                continue
+            if 0 <= slot < SEMANTIC_EFFECT_SLOTS:
+                requirements = effect.get("requirements", {})
+                for name, table, ids in (("races", race, legacy_races), ("attributes", attr, legacy_attrs)):
+                    for i, label in enumerate(requirements.get(name, [])[:SEMANTIC_RELATION_SLOTS]):
+                        table[token_id, slot, i] = ids.get(label, 0)
+    setcode = (lookup.setcode & 0xFFF).astype(np.int16)
+    return lookup._calculate_hash(lookup.card_vocabulary.card_count, legacy_relations=(setcode, race, attr))
 
 
 def _build_index_vocabulary(knowledge_base, baseline=None):
@@ -590,7 +664,7 @@ def _allocate_lookup_arrays(capacity):
         ),
         "setcode": np.zeros(
             (capacity, SEMANTIC_EFFECT_SLOTS, SEMANTIC_RELATION_SLOTS),
-            dtype=np.int16,
+            dtype=np.int32,
         ),
         "number": np.zeros(
             (capacity, SEMANTIC_EFFECT_SLOTS, SEMANTIC_RELATION_SLOTS),
@@ -666,23 +740,21 @@ def _populate_card_semantics(
             requirements.get("setcodes", [])[:SEMANTIC_RELATION_SLOTS]
         ):
             try:
-                text = str(raw_setcode)
-                value = int(text, 16) if text.startswith("0x") else int(text)
-                arrays["setcode"][token_id, slot, index] = value % 4096
+                text = str(raw_setcode).strip()
+                value = int(text, 16) if text.lower().startswith("0x") else int(text)
             except (TypeError, ValueError):
                 continue
+            if not 0 <= value <= SETCODE_MASK:
+                raise ValueError(f"Lua setcode 超出 16 位范围，卡号 {card_id}，值 {raw_setcode}")
+            arrays["setcode"][token_id, slot, index] = value
         for index, race in enumerate(
             requirements.get("races", [])[:SEMANTIC_RELATION_SLOTS]
         ):
-            if race in RACE_MAP:
-                arrays["race"][token_id, slot, index] = RACE_MAP[race] % 30
+            arrays["race"][token_id, slot, index] = _RACE_IDS.get(race, 0)
         for index, attribute in enumerate(
             requirements.get("attributes", [])[:SEMANTIC_RELATION_SLOTS]
         ):
-            if attribute in ATTR_MAP:
-                arrays["attribute"][token_id, slot, index] = (
-                    ATTR_MAP[attribute] % 10
-                )
+            arrays["attribute"][token_id, slot, index] = _ATTRIBUTE_IDS.get(attribute, 0)
 
         number_slot = 0
         reference_slot = 0
@@ -722,9 +794,8 @@ def build_static_semantic_lookup(
         knowledge_base_filename=knowledge_base_filename,
     )
     knowledge_base = validated["knowledge_base"]
-    category_to_index, requirement_to_index = _build_index_vocabulary(
-        knowledge_base, baseline=read_semantic_compatibility_registry(root),
-    )
+    registry = read_semantic_compatibility_registry(root)
+    category_to_index, requirement_to_index = _build_index_vocabulary(knowledge_base, baseline=registry)
     arrays = _allocate_lookup_arrays(vocabulary.capacity)
     semantic_card_slots = {}
     for card_id, token_id in vocabulary.cards.items():
@@ -772,9 +843,13 @@ def build_static_semantic_lookup(
         code_encoder=validated['metadata']['encoder'] if validated['metadata'] else None,
         code_policy=validated['metadata']['policy'] if validated['metadata'] else None,
     )
-    if not lookup.code_encoder:
-        registry = read_semantic_compatibility_registry(root)
-        descriptor = registry['bases'].get(lookup.prefix_hash()) if registry else None
+    if not lookup.code_encoder and registry and registry['bases']:
+        descriptor = registry['bases'].get(lookup.prefix_hash())
+        if descriptor is None and any(
+            item.get('card_vocab_hash') == vocabulary.vocabulary_hash
+            for item in registry['bases'].values()
+        ):
+            descriptor = registry['bases'].get(_legacy_source_hash(lookup, knowledge_base))
         if descriptor and descriptor.get('card_vocab_hash') == vocabulary.vocabulary_hash:
             lookup.code_encoder = descriptor.get('encoder')
             lookup.code_policy = descriptor.get('policy')
@@ -833,15 +908,12 @@ def write_static_semantic_assets(
         raise ValueError("compiled semantic lookup vocabulary mismatch")
 
     # 独立打包目录同样保留历史基座，先检查编号冲突再写入数值表
-    registry = merge_semantic_compatibility_registries(
-        read_semantic_compatibility_registry(output_root),
-        read_semantic_compatibility_registry(source_root),
-    )
-    merge_semantic_compatibility_registries(registry, {
-        'format_version': 1, 'bases': {},
-        'category_to_index': compiled.category_to_index,
-        'requirement_to_index': compiled.requirement_to_index,
-    })
+    registry = read_semantic_compatibility_registry(output_root)
+    if output_root != source_root:
+        registry = merge_semantic_compatibility_registries(
+            registry, read_semantic_compatibility_registry(source_root)
+        )
+    registry = merge_semantic_compatibility_registries(registry, _lookup_compatibility_registry(compiled))
 
     table_path, catalog_path = _compiled_asset_paths(output_root)
     temporary_table = None
@@ -880,6 +952,7 @@ def write_static_semantic_assets(
     arrays = _lookup_array_mapping(compiled)
     catalog = {
         "format_version": STATIC_SEMANTIC_LOOKUP_FORMAT_VERSION,
+        "card_feature_encoding": CARD_FEATURE_ENCODING,
         "table_file": STATIC_SEMANTIC_TABLE_FILENAME,
         "table_size": table_path.stat().st_size,
         "table_sha256": _sha256_file(table_path),
@@ -927,10 +1000,11 @@ def write_static_semantic_assets(
     finally:
         if temporary_catalog is not None and temporary_catalog.exists():
             temporary_catalog.unlink()
-    if registry is not None and output_root != source_root:
+    existing = read_semantic_compatibility_registry(output_root)
+    registry = merge_semantic_compatibility_registries(existing, registry)
+    if existing != registry:
         from semantic_assets import _write_json_atomically
         _write_json_atomically(registry, output_root / SEMANTIC_COMPATIBILITY_FILENAME)
-    remember_semantic_compatibility(output_root, compiled)
     return compiled, {
         STATIC_SEMANTIC_TABLE_FILENAME: table_path,
         STATIC_SEMANTIC_CATALOG_FILENAME: catalog_path,
@@ -1028,7 +1102,7 @@ def load_static_semantic_assets(
     expected_dtypes = {
         "category": np.dtype(np.int16),
         "requirement": np.dtype(np.int8),
-        "setcode": np.dtype(np.int16),
+        "setcode": np.dtype(np.int32),
         "number": np.dtype(np.float16),
         "reference": np.dtype(np.int32),
         "race": np.dtype(np.int16),
@@ -1091,10 +1165,10 @@ def load_static_semantic_assets(
     bounded_arrays = (
         (arrays["category"], 0, SEMANTIC_CATEGORY_CAPACITY, "category"),
         (arrays["requirement"], -1, SEMANTIC_REQUIREMENT_CAPACITY, "requirement"),
-        (arrays["setcode"], 0, 4096, "setcode"),
+        (arrays["setcode"], 0, SETCODE_MASK + 1, "setcode"),
         (arrays["reference"], 0, capacity, "reference"),
-        (arrays["race"], 0, 30, "race"),
-        (arrays["attribute"], 0, 10, "attribute"),
+        (arrays["race"], 0, RACE_ALL_ID + 1, "race"),
+        (arrays["attribute"], 0, ATTRIBUTE_ALL_ID + 1, "attribute"),
     )
     for array, lower_bound, upper_bound, label in bounded_arrays:
         if array.size and (

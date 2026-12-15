@@ -9,7 +9,8 @@ import time
 from types import SimpleNamespace
 
 from integrations.windbot.bridge import YGOProPeer, DECISIONS, prompt_actor, visible_message
-from integrations.windbot.runtime import executor_catalog, executable_sha256, launch_bot, load_deck
+from deck_protocol import parse_ydk
+from integrations.windbot.runtime import executor_catalog, executable_sha256, launch_bot
 
 
 def training_catalog(*, diagnostics=None):
@@ -36,16 +37,16 @@ def training_catalog(*, diagnostics=None):
             else:
                 path = Path(entry['deck_file'])
                 try:
-                    raw_deck = load_deck(path)
-                    checked = deck_utils.load_deck(str(path.parent), path.stem,
+                    # 构筑、兼容性和文件摘要全部来自同一次读取
+                    raw_bytes = path.read_bytes()
+                    raw_deck = parse_ydk(raw_bytes.decode('utf-8-sig').splitlines(), strict=True)
+                    checked = deck_utils.check_deck_sections(path.stem, raw_deck,
                         card_database=database, vocabulary=vocabulary, missing_scripts=missing_scripts)
-                    if checked is None or not checked.main:
-                        reason = 'empty_deck'
-                    elif not deck_utils.is_deck_compatible(checked):
+                    if not deck_utils.is_deck_compatible(checked):
                         unsupported, missing = checked.invalid_codes, checked.missing_script_codes
                         reason = 'unsupported_cards' if unsupported else 'missing_scripts'
                     else:
-                        result[name] = dict(entry, deck=raw_deck)
+                        result[name] = dict(entry, deck=raw_deck, deck_sha256=hashlib.sha256(raw_bytes).hexdigest())
                 except (OSError, ValueError) as error:
                     reason = 'invalid_deck'
                     report['skipped'].append({'executor': name, 'reason': reason, 'detail': str(error)})
@@ -146,7 +147,7 @@ def prepare_training_config(*, executors=None, holdouts=None, rate=0.15, deck_mo
         entry = catalog[name]
         path = Path(entry['deck_file']).resolve()
         return {'executor': name, 'level': entry['level'], 'deck_file': str(path),
-                'deck_sha256': hashlib.sha256(path.read_bytes()).hexdigest(), 'deck': entry['deck']}
+                'deck_sha256': entry['deck_sha256'], 'deck': entry['deck']}
     training, reserved = [record(name) for name in train_names], [record(name) for name in holdout_names]
     def build_id(entry):
         return tuple(tuple(sorted(entry['deck'][part])) for part in ('main', 'extra'))

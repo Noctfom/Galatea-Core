@@ -2,9 +2,9 @@
 
 > In-depth introduction to Galatea-Core's technical architecture and core algorithms. Suitable for users who want to understand internals or contribute to development.
 
-The model uses protocol V4, checkpoint format 3 and observation revision 17. Independent imitation learning uses expert actions as labels. Main training against WindBot optimizes the model seat’s actions with PPO. The single-player online receiver provides diagnostic projections.
+The model uses protocol V4, checkpoint format 3 and observation revision 19 with 116 inputs. Independent imitation learning uses expert actions as labels. Main training against WindBot optimizes the model seat’s actions with PPO. The single-player online receiver provides diagnostic projections.
 
-Eight independent inputs complete current prompts and chain states. Existing notification parameters feed per-chain/global representations, then policy, value and planning. This observation extension reuses the original parameters. Compatible revision 14–16 checkpoints can resume training. ONNX graphs with an older observation contract require re-export. See [observation contracts and lifetimes](public_observations_en.md#3169-current-prompt-and-chain-context).
+Eight of these inputs describe the current prompt and chain. They reuse notification parameters to inform chain and global representations, then policy, value and planning. Compatible PTH checkpoints from revisions 14–18 can resume training. Older ONNX graphs require re-export. See [public observations and compatibility](public_observations_en.md).
 
 > 💡 **Framework's unique handling logic** (Semantic Module, 142 Announce Pool, Multi-Select Chunk Wrapper, Hand Tracker, Deck Weights, Disguise Pools) — see [Special Handling Logic Document](special_handling_en.md).
 
@@ -271,6 +271,8 @@ The selection state machines follow `playerop.cpp`. Type 15 enforces its count r
 ### Exact Card Identity (Model Protocol V4)
 
 The root `card_vocab.json` assigns each real card code a unique, contiguous, append-only token. Token `0` means padding, `1` means unknown, and `2/3` represent hidden opponent hand and Spell/Trap occupancy. Real cards begin at `10`. The embedding table has 20,000 rows. The number of registered cards depends on the synchronized vocabulary.
+
+Deck identity, cards entering a duel and raw records retain the codes from the `.ydk` file. After applying each seat’s visibility mask, the encoder maps confirmed alternate artwork to the original card’s token. Board observations, actions and effect slots share its semantics. The deck profile sums initial and remaining copies across artworks separately for Main and Extra. Distinct cards treated as having the same name by the rules retain their own codes and effects.
 
 Scene cards, top overlays, initial decks, chain cards, candidate/announcement cards,
 macro-action targets, and Lua-semantic references all share this vocabulary. The structural

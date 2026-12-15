@@ -184,4 +184,7 @@ def resolve_runtime_effect_slot(card_code, runtime_desc):
         return None
     if key[1] == 0:
         return None
-    return _RUNTIME_EFFECT_SLOTS.get(key)
+    # 异画运行原版 Lua，描述号仍须与脚本的完整绑定逐位相同
+    from card_reader import card_db
+
+    return _RUNTIME_EFFECT_SLOTS.get((card_db.get_base_code(key[0]), key[1]))

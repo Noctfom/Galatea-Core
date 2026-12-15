@@ -79,7 +79,7 @@ class ObservationProtocolMismatchError(ValueError):
 
 
 MODEL_PROTOCOL_VERSION = 4
-PROTOCOL_SCHEMA_REVISION = 17
+PROTOCOL_SCHEMA_REVISION = 19
 CANDIDATE_CONTEXT_VERSION = 1
 OPPONENT_FILM_VERSION = 1
 
@@ -106,8 +106,24 @@ def _schema_descriptor(card_vocabulary):
         "model_protocol_version": MODEL_PROTOCOL_VERSION,
         "schema_revision": PROTOCOL_SCHEMA_REVISION,
         "public_observation": public_observation_descriptor(),
+        "card_features": {
+            "race_mask_bits": 26,
+            "attribute_mask_bits": 7,
+            "physical_and_declaration": "mean_of_active_bits_zero_when_empty",
+            "lua_constants": "one_based_bit_index_then_all",
+            "setcode": "four_uint16_slots_family_low12_variant_high4_paired",
+        },
         "card_identity": {
             "mapping": "append_only_exact_v1",
+            "alternate_art_projection": {
+                "physical_identity": "preserve_ydk_and_entity_codes",
+                "model_identity": "cdb_alias_if_eligible_else_raw_code",
+                "alias_must_exist_in_cdb": True,
+                "both_codes_must_exist_in_vocabulary": True,
+                "absolute_code_difference_inclusive": [1, 19],
+                "excluded_source_codes": [5405695],
+                "deck_profile_counts": "sum_initial_and_remaining_by_section_and_model_identity",
+            },
             "vocabulary_format_version": CARD_VOCAB_FORMAT_VERSION,
             "capacity": card_vocabulary.capacity,
             "first_card_token_id": FIRST_CARD_TOKEN_ID,
@@ -478,9 +494,25 @@ def _protocol_descriptor_hash(descriptor):
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _revision_18_descriptor(card_vocabulary):
+    """重建种族、属性与系列仍按旧表取模时的观测描述"""
+    descriptor = _schema_descriptor(card_vocabulary)
+    descriptor['schema_revision'] = 18
+    descriptor.pop('card_features')
+    return descriptor
+
+
+def _revision_17_descriptor(card_vocabulary):
+    """重建尚未区分实体原号与模型异画映射的观测描述"""
+    descriptor = _revision_18_descriptor(card_vocabulary)
+    descriptor['schema_revision'] = 17
+    descriptor['card_identity'].pop('alternate_art_projection')
+    return descriptor
+
+
 def _revision_16_descriptor(card_vocabulary):
     """重建尚未按接收方投影选卡询问的观测描述"""
-    descriptor = _schema_descriptor(card_vocabulary)
+    descriptor = _revision_17_descriptor(card_vocabulary)
     descriptor['schema_revision'] = 16
     descriptor['public_observation'].pop('selection_candidates')
     return descriptor
@@ -512,12 +544,13 @@ def observation_protocol_update(container, *, card_vocabulary=None):
     vocabulary = card_vocabulary or get_default_card_vocabulary()
     source = container.get('protocol_schema_revision')
     if (container.get('model_protocol_version') != MODEL_PROTOCOL_VERSION
-            or type(source) is not int or source not in (14, 15, 16)):
+            or type(source) is not int or source not in (14, 15, 16, 17, 18)):
         return None
     if source == 14:
         previous = _revision_14_schema_hash(vocabulary)
     else:
-        describe = _revision_15_descriptor if source == 15 else _revision_16_descriptor
+        describe = {15: _revision_15_descriptor, 16: _revision_16_descriptor,
+                    17: _revision_17_descriptor, 18: _revision_18_descriptor}[source]
         previous = _protocol_descriptor_hash(describe(vocabulary))
     if container.get('protocol_schema_hash') != previous:
         return None
@@ -527,9 +560,10 @@ def observation_protocol_update(container, *, card_vocabulary=None):
         "runtime_protocol_schema_revision": PROTOCOL_SCHEMA_REVISION,
         "runtime_protocol_schema_hash": _protocol_descriptor_hash(_schema_descriptor(vocabulary)),
         "status": {14: "current_context_input_extension", 15: "position_free_public_hand_memory",
-                   16: "receiver_visible_selection_candidates"}[source],
+                   16: "receiver_visible_selection_candidates", 17: "alternate_art_projection",
+                   18: "card_feature_encoding"}[source],
         "weights_preserved": True,
-        "message": "已有权重可接续使用，新的选卡观测按接收方生成，旧ONNX需从对应PTH重导出",
+        "message": "实体保留原卡号，模型归并确认的异画，种族和属性按位拆分旧权重，子系列分支从零输出开始，旧 ONNX 需从对应 PTH 重导出",
     }
 
 

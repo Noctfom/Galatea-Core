@@ -29,6 +29,9 @@ CHECKPOINT_FORMAT_VERSION = 3
 OPPONENT_STYLE_TARGET_MODE = 'current_opening_v1'
 DEFAULT_MODEL_PREFIX = "galatea"
 MAX_CHECKPOINT_FILE_BYTES = 32 * 1024 * 1024 * 1024
+LEGACY_CARD_EMBEDDING_LAYOUT = 'modulo_v1'
+# 旧表行数和可单独表示的位数，末行另留给 Lua 的全种族或全属性条件
+_CARD_EMBEDDING_ROWS = {'race_embed.weight': (30, 26), 'attr_embed.weight': (10, 7)}
 
 REQUIRED_TRAINING_CHECKPOINT_KEYS = {
     "checkpoint_format_version",
@@ -252,9 +255,29 @@ def checkpoint_observation_history(checkpoint, *, card_vocabulary=None):
     return history
 
 
+def uses_legacy_card_embeddings(config):
+    """资产刷新会更新观测协议，旧权重布局只由原合同或显式标记识别"""
+    if 'legacy_card_embedding_layout' in config:
+        if config['legacy_card_embedding_layout'] != LEGACY_CARD_EMBEDDING_LAYOUT:
+            raise ValueError('检查点的卡片嵌入布局标记无效')
+        return True
+    revision = config.get('protocol_schema_revision')
+    return type(revision) is int and 14 <= revision <= 18
+
+
 def _validate_policy_weights(checkpoint):
     config = checkpoint['net_config']
     weights = checkpoint['model_state_dict']
+    legacy = uses_legacy_card_embeddings(config)
+    if any(name in weights for name in _CARD_EMBEDDING_ROWS):
+        for name, (old_rows, bits) in _CARD_EMBEDDING_ROWS.items():
+            shape = (old_rows if legacy else bits + 2, config.get('d_model', 512))
+            if not torch.is_tensor(weights.get(name)) or tuple(weights[name].shape) != shape:
+                raise ValueError(f'检查点的 {name} 与卡片嵌入布局不符')
+        required = set() if legacy else {'family.weight', 'variant.weight', 'physical.weight', 'semantic.weight'}
+        present = {key.removeprefix('subseries.') for key in weights if key.startswith('subseries.')}
+        if present != required:
+            raise ValueError('检查点的子系列权重与卡片嵌入布局不符')
     if 'opponent_style_film' in checkpoint and type(checkpoint['opponent_style_film']) is not bool:
         raise ValueError("检查点的对手风格调制开关必须为布尔值")
     name = 'candidate_set_scorer.weight'
@@ -465,9 +488,32 @@ def validate_training_checkpoint_file(
     )
 
 
+def _expand_card_embedding(name, table, target):
+    """按旧单值所在行分别继承权重和 Adam 动量，空位与未识别过的 ALL 保持零值"""
+    old_rows, bits = _CARD_EMBEDDING_ROWS[name]
+    if (not torch.is_tensor(table) or tuple(table.shape) != (old_rows, target.shape[1])
+            or target.shape[0] != bits + 2):
+        raise ValueError(f'旧检查点的 {name} 权重或动量形状不符')
+    result = table.new_zeros(target.shape)
+    result[1:-1] = table[[(1 << bit) % old_rows for bit in range(bits)]]
+    return result
+
+
 def restore_model_state_strict(model, checkpoint):
     """在 torch.compile 包装前严格恢复模型参数"""
     weights = checkpoint["model_state_dict"]
+    subseries = getattr(model, 'subseries', None)
+    if subseries is not None and uses_legacy_card_embeddings(checkpoint['net_config']):
+        if any(key.startswith('subseries.') for key in weights):
+            raise ValueError('旧卡片嵌入布局不应包含子系列权重')
+        weights = dict(weights)
+        for name in _CARD_EMBEDDING_ROWS:
+            weights[name] = _expand_card_embedding(name, weights.get(name), model.get_parameter(name))
+        # 保留确定性编码基底，旧模型首次使用时两个投影均无额外贡献
+        for name, value in subseries.state_dict().items():
+            if name in ('physical.weight', 'semantic.weight'):
+                value = torch.zeros_like(value)
+            weights[f'subseries.{name}'] = value
     scorer = getattr(model, "candidate_set_scorer", None)
     if scorer is not None and candidate_context_version(checkpoint.get("net_config", {})) == 0:
         if "candidate_set_scorer.weight" in weights:
@@ -488,13 +534,14 @@ def restore_model_state_strict(model, checkpoint):
 def training_network_config(config):
     """为新训练或接续训练选择当前策略头，推理仍按文件中记录的架构"""
     normalized = apply_current_protocol_metadata(config)
+    normalized.pop('legacy_card_embedding_layout', None)
     normalized["candidate_context_version"] = CANDIDATE_CONTEXT_VERSION
     normalized["opponent_film_version"] = OPPONENT_FILM_VERSION
     return normalized
 
 
 def restore_training_optimizer(optimizer, model, checkpoint):
-    """保留原 Adam 动量，只为当前优化器实际包含的新增尾部参数补空槽"""
+    """按参数编号迁移旧嵌入的 Adam 动量，只为实际参与优化的新增尾部参数补空槽"""
     state = checkpoint["optimizer_state_dict"]
     scorer = getattr(model, "candidate_set_scorer", None)
     new_params = []
@@ -503,6 +550,10 @@ def restore_training_optimizer(optimizer, model, checkpoint):
     film = getattr(model, 'opponent_policy_film', None)
     if film is not None and not opponent_film_version(checkpoint['net_config']):
         new_params.extend(film.parameters())
+    subseries = getattr(model, 'subseries', None)
+    migrate_embeddings = subseries is not None and uses_legacy_card_embeddings(checkpoint['net_config'])
+    if migrate_embeddings:
+        new_params.extend(subseries.parameters())
     if new_params:
         groups = state["param_groups"]
         if len(groups) != 1 or len(optimizer.param_groups) != 1:
@@ -516,6 +567,20 @@ def restore_training_optimizer(optimizer, model, checkpoint):
                 or not set(state["state"]).issubset(old_ids)):
             raise ValueError("旧检查点的 Adam 参数顺序与策略迁移不符")
         state = {**state, "param_groups": [{**groups[0], "params": list(range(len(current)))}]}
+        if migrate_embeddings:
+            # 部分参数未收到梯度，没有状态条目，不能按 state 的遍历顺序匹配
+            slots = dict(state['state'])
+            names = {id(model.get_parameter(name)): name for name in _CARD_EMBEDDING_ROWS}
+            for index, parameter in zip(old_ids, current):
+                name = names.get(id(parameter))
+                if name is None or index not in slots:
+                    continue
+                entry = dict(slots[index])
+                for key in ('exp_avg', 'exp_avg_sq', 'max_exp_avg_sq'):
+                    if key in entry:
+                        entry[key] = _expand_card_embedding(name, entry[key], parameter)
+                slots[index] = entry
+            state['state'] = slots
     optimizer.load_state_dict(state)
 
 

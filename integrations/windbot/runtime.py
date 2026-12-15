@@ -15,6 +15,8 @@ import tempfile
 import threading
 import xml.etree.ElementTree as ET
 
+from deck_protocol import parse_ydk
+
 ROOT = Path(__file__).resolve().parent
 
 
@@ -35,20 +37,9 @@ def executor_catalog():
 
 
 def load_deck(path):
-    """Read YDK without consulting a network source or modifying user files."""
-    result = {'main': [], 'extra': [], 'side': []}
-    section = None
-    for line in Path(path).read_text(encoding='utf-8-sig').splitlines():
-        line = line.strip()
-        if line in ('#main', '#extra', '!side'):
-            section = {'#main': 'main', '#extra': 'extra', '!side': 'side'}[line]
-        elif line and not line.startswith(('#', '!')):
-            if section is None or not line.isdecimal() or not 0 < int(line) < 2**32 or len(result[section]) >= 256:
-                raise ValueError(f'invalid YDK entry: {line}')
-            result[section].append(int(line))
-    if not result['main']:
-        raise ValueError('empty Main Deck')
-    return result
+    """严格检查本地执行器的三个分区，保留原始卡密"""
+    with Path(path).open(encoding='utf-8-sig') as source:
+        return parse_ydk(source, strict=True)
 
 
 def runtime_directory():

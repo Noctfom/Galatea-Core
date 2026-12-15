@@ -22,6 +22,39 @@ class DeckSection(IntEnum):
     SIDE = 3
 
 
+def parse_ydk(lines: Iterable[str], *, strict: bool = False) -> dict[str, list[int]]:
+    """按原顺序读取三个构筑分区，保留每一张卡的原始卡密和重复投入"""
+    sections = {'main': [], 'extra': [], 'side': []}
+    headers = {'#main': 'main', '#extra': 'extra', '#side': 'side', '!side': 'side'}
+    section = None
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        if section is None and line.lower().startswith('#created by'):
+            continue
+        if line.startswith(('#', '!')):
+            # 第三方展示段如 #pickup、#case 中的数字不属于前一个卡组分区
+            section = headers.get(line.lower(), '')
+            continue
+        if section == '' or (section is None and not strict):
+            continue
+        try:
+            code = int(line)
+        except ValueError as error:
+            if strict:
+                raise ValueError(f'invalid YDK entry: {line}') from error
+            # 普通卡组允许跳过非数字行，资源兼容性另按实际读入的卡密判断
+            continue
+        if strict and (section is None or not line.isdecimal() or not 0 < code < 2**32
+                       or len(sections[section]) >= 256):
+            raise ValueError(f'invalid YDK entry: {line}')
+        sections[section].append(code)
+    if strict and not sections['main']:
+        raise ValueError('empty Main Deck')
+    return sections
+
+
 def _normalize_codes(values: Iterable[int], label: str) -> Tuple[int, ...]:
     """把外部卡号整理成不可变正整数序列，并尽早拒绝损坏数据"""
     normalized = []
@@ -100,15 +133,20 @@ class DeckProfile:
             }
         )
 
-    def entries(self) -> Tuple[DeckEntry, ...]:
-        """按分区和卡号输出无序集合形式的模型画像"""
+    def entries(self, *, artwork_sources: Optional[Mapping[int, int]] = None) -> Tuple[DeckEntry, ...]:
+        """默认保留真实构筑，仅在编码时按指定异画来源合并同分区投入数"""
+        def counts(codes):
+            if artwork_sources:
+                codes = tuple(artwork_sources.get(code, code) for code in codes)
+            return _section_counts(codes)
+
         entries = [
             DeckEntry(code, DeckSection.MAIN, copies)
-            for code, copies in _section_counts(self.main)
+            for code, copies in counts(self.main)
         ]
         entries.extend(
             DeckEntry(code, DeckSection.EXTRA, copies)
-            for code, copies in _section_counts(self.extra)
+            for code, copies in counts(self.extra)
         )
         return tuple(entries)
 

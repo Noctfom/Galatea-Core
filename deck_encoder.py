@@ -245,9 +245,9 @@ class DeckCardFeatures:
         """合成开局构筑及局内画像共用的逐卡静态特征"""
         return (
             self.card_embed(card_idx)
-            + self.race_embed(race)
-            + self.attr_embed(attribute)
-            + self.setcode_embed(setcodes).sum(dim=-2)
+            + self._mask_features(race, self._race_bits, self.race_embed)
+            + self._mask_features(attribute, self._attr_bits, self.attr_embed)
+            + self._setcode_features(setcodes)
             + self.summarize_deck_code_semantics(card_idx)
         )
 

@@ -12,7 +12,8 @@ independent imitation still requires separate startup.
 
 | Item | Current stable | V4 target | Switch point |
 | --- | ---: | ---: | --- |
-| Framework | 3.18.0 (candidate-set scoring, observation revision 17) | 3.x; 4.0.0 after the deck-building/BO3 layer | Per release stage |
+| Framework | 3.19.1 | 3.x, then 4.0.0 after the deck-building/BO3 layer | Per release stage |
+| Observation revision | 19 (116 inputs) | Independent of the model protocol | Input fields, shapes or encoding semantics change |
 | Model Protocol | 4 | 4 | Switched when exact card identity landed |
 | Checkpoint Format | 3 | 3 | Required V4 metadata has landed |
 | Trajectory Schema | 2 (core_trajectory.py) | Independent of model/checkpoint versions | Raw trajectory format changes |
@@ -20,7 +21,7 @@ independent imitation still requires separate startup.
 
 These versions are independent. Once Model Protocol 4 is enabled, it remains fixed throughout V4 development. Field inventories, tensor shapes, and `protocol_schema_hash` prevent intermediate artifacts from being mixed.
 
-3.16.9 adds eight independent current-context inputs without changing backbone configurations or learned parameter shapes. PTH files matching the known revision14 contract can retain weights/normal PPO optimizer state; old ONNX requires re-export and old exact observation caches remain strict. See[current prompt and chain contracts](public_observations_en.md#3169-current-prompt-and-chain-context).
+Compatible PTH checkpoints with a known revision 14–18 contract can resume training. Re-export older ONNX graphs from their matching PTH files. Exact replay and caches still require the original observation identity. See [continuation and replay](public_observations_en.md#continuation-and-replay).
 
 V4 trains from scratch. V3 weights, optimizer/scaler state, and historical opponent pools are not migrated. V3 models and Link remain supported by the archived V3 runtime.
 
@@ -40,6 +41,8 @@ V4 trains from scratch. V3 weights, optimizer/scaler state, and historical oppon
 ### 3.1 Exact card identity
 
 Use an append-only `card_vocab.json` instead of modulo hashing. Token `0` is padding, `1` is unknown, and `2/3` represent hidden opponent Hand/Spell-Trap occupancy. Real cards begin at `10`, and new cards append without reordering. `protocol_schema_hash` describes the fixed structure and therefore remains stable across valid appends. Artifacts record their exact vocabulary hash/count and are accepted only when that mapping is a prefix of the model lineage's authority. The Galatea repository is the default source; custom-card users may use a private source or append from a local CDB, but every machine in that lineage must receive the same file. A locally newer CDB only isolates affected decks.
+
+The `.ydk` file, duel entities and raw responses retain their original codes. The model follows `alias` once only when both codes exist in the database and vocabulary, the absolute difference is 1–19 and the source code is not `5405695`. It stops before any further rule-name alias. Initial and remaining counts are summed by model code separately for Main and Extra. The projection rule is part of `protocol_schema_hash`.
 
 ### 3.2 Global and player state
 

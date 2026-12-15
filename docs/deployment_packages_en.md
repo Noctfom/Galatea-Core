@@ -1,6 +1,6 @@
 # GKG packages: shared content and import contract
 
-> Applies to Galatea-Core v3.18.2. Community tools and Link readers can use the public container contract in this guide.
+> Applies to Galatea-Core v3.19.1. Community tools and Link readers can use the public container contract in this guide.
 
 ## Choosing a format
 
