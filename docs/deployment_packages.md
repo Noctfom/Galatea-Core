@@ -1,8 +1,10 @@
 # GKG部署包：共享内容与导入规范
 
-> 适用于 Galatea-Core v3.19.4。社区工具和 Link 读取器均可使用本文公开的容器合同。
+> 适用于 Galatea-Core v3.19.5。社区工具和 Link 读取器均可使用本文公开的容器合同。
 
 PTH 的 `net_config.self_style_version` 和 ONNX 的 `galatea.self_style_version` 标明己方构筑的计算方式。缺失或 0 表示只读当前画像，1 表示同时读取开局构筑和当前画像。同一轮次的 PTH 和 ONNX 必须匹配。直接执行 ONNX 的客户端沿用 116 项输入，读取 PTH 的客户端需要支持对应网络结构。
+
+PTH 的 `net_config.opponent_film_version` 与 ONNX 的 `galatea.opponent_film_version` 也必须一致。缺失或 0 表示没有对手分支，1 表示旧场面调制，2 表示按本席可见卡片预测对手开局风格。版本 2 要求 `self_style_version=1`。标准 ONNX 内含预测所需的静态特征，部署时不传对手牌表或真值向量。
 
 ## 选择哪一种包
 

@@ -81,7 +81,7 @@ class ObservationProtocolMismatchError(ValueError):
 MODEL_PROTOCOL_VERSION = 4
 PROTOCOL_SCHEMA_REVISION = 19
 CANDIDATE_CONTEXT_VERSION = 1
-OPPONENT_FILM_VERSION = 1
+OPPONENT_FILM_VERSION = 2
 SELF_STYLE_VERSION = 1
 
 
@@ -94,10 +94,12 @@ def candidate_context_version(config):
 
 
 def opponent_film_version(config):
-    """读取策略的对手风格调制版本，旧模型按原策略推理"""
+    """0 无调制，1 读取旧场面快照，2 使用独立的对手开局构筑输入"""
     version = config.get("opponent_film_version", 0)
-    if type(version) is not int or version not in (0, OPPONENT_FILM_VERSION):
+    if type(version) is not int or version not in (0, 1, OPPONENT_FILM_VERSION):
         raise ValueError(f"unsupported opponent_film_version: {version!r}")
+    if version == 2 and self_style_version(config) != 1:
+        raise ValueError("对手开局风格调制要求 self_style_version=1")
     return version
 
 

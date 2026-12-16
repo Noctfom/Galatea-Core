@@ -1,8 +1,10 @@
 # GKG packages: shared content and import contract
 
-> Applies to Galatea-Core v3.19.4. Community tools and Link readers can use the public container contract in this guide.
+> Applies to Galatea-Core v3.19.5. Community tools and Link readers can use the public container contract in this guide.
 
 PTH stores the deck architecture in `net_config.self_style_version` and ONNX in `galatea.self_style_version`. A missing field or zero selects the current profile alone. Version 1 uses both the opening list and the current profile. PTH and ONNX for the same training counts must match. Clients running ONNX use the same 116 inputs. PTH readers need to implement the selected architecture.
+
+PTH `net_config.opponent_film_version` and ONNX `galatea.opponent_film_version` must also match. A missing field or 0 means no opponent branch, 1 selects legacy shared-state conditioning and 2 predicts opposing opening style from visible cards. Version 2 requires `self_style_version=1`. The ONNX graph includes static predictor features and takes no opposing decklist or oracle vector.
 
 ## Choosing a format
 

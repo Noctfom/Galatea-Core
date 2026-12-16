@@ -1,6 +1,6 @@
 # 🗺️ Development Roadmap
 
-> Applies to v3.19.4. Checked items have landed; unchecked items are TODOs. Full V4 deployment does not mean deck-building/BO3 or long-run acceptance is complete.
+> Applies to v3.19.5. Checked items have landed; unchecked items are TODOs. Full V4 deployment does not mean deck-building/BO3 or long-run acceptance is complete.
 
 ## Collection scheduling and runtime visibility
 
@@ -26,7 +26,7 @@ See the [V4 Protocol Implementation Specification](protocol_v4_implementation_en
 - [x] 3.18.1 adds bounded opponent FiLM before the action intent projection, with gradual activation based on nonmirror holdouts and a predictor-only training control
 - [x] 3.19.4 estimates opening style from visible cards, measures empty-input error and records each seat on each frame. Legacy conditioning keeps its deployed snapshot and strength
 
-- [ ] Connect the card predictor to policy conditioning and evaluate its effect independently of prediction error
+- [x] 3.19.5 conditions layered FiLM, shared state and planning on the predicted opponent opening style and reports training wins by group
 - [ ] Expand the roster with documented training-family holdouts and more independent deals to measure small strength changes and cross-family generalization
 - [ ] Measure generalization to unfamiliar builds during resumed training and compare policy strength with opponent FiLM on and off using equal collection budgets and paired deals with swapped seats
 - [ ] Define verifiable candidates and missing labels for hidden cards and opponent reactions. Distinguish a legal response opportunity from an actual activation and verify input visibility from the acting seat

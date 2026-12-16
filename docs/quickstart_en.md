@@ -353,7 +353,7 @@ For a first run, start with three questions.
 |---|---|---|
 | Does PPO use the collected decisions? | `Performance/Rollout_Steps_Per_Second`, `PPO_Update/Effective_Epochs` | Stable or rising throughput under a comparable opponent mix and hardware means collection is keeping pace. Repeated zero effective epochs warrant checking KL, nonfinite batches and optimizer updates |
 | Is play improving? | `WindBot_Mirror/WinRate`, `WindBot_Pool/WinRate` and their `Games` counts | Pool wins by completed games within the same mode, executor and seat. Gains across windows corroborated by fixed-deal evaluation give stronger evidence. Self-play may stay near 50% as both seats improve |
-| Does opponent style help prediction? | `Opponent_Style_Current/Heldout_Nonmirror_MSE_Gain`, `Heldout_Nonmirror_Games`, `Policy_FiLM_Strength` | Every ten iterations compare nonmirror holdouts with the reference mean. Look for sustained positive gains with adequate game counts. Check the empty-input comparison in Text to isolate card evidence. Strength refers only to legacy conditioning |
+| Does opponent style help prediction? | `Opponent_Style_Current/Heldout_Nonmirror_MSE_Gain`, `Heldout_Nonmirror_Games`, `Policy_FiLM_Strength` | Every ten iterations compare nonmirror holdouts with the reference mean. Look for sustained positive gains with adequate game counts. Check the empty-input comparison in Text to isolate card evidence. A coefficient of 0.25 means that predictions are available. Each step still requires visible evidence. Compare game counts and win rates in `Opponent_Opening` |
 
 <a id="ppo-update-controls-3130"></a>
 

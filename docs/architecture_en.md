@@ -85,7 +85,7 @@ Backbone: numeric/categorical/public relations → Transformer (layered FiLM + S
 Context: 12 chain entries, 8 recent activations, 16 transitions, public hints/known deck positions
 Deck: 8 shared queries → self_opening_style and self_current_style → FiLM / shared state / planner
 Opponent opening estimate: cards visible to the observer → three groups of card features → predictor → training metrics / replay
-Legacy opponent conditioning: visible shared state → deployed snapshot → bounded policy FiLM
+Opponent conditioning: predicted opening style → independent projections → layered FiLM / shared state / planner
 Outputs: action-matching policy + value; 128D plan_latent through independent bounded gates
 Training-only: action-conditioned auxiliary heads + goal decoder (not standard ONNX outputs)
 ```
@@ -97,7 +97,9 @@ maintains fields and versions; `galatea_net.py` implements the tensor paths.
 
 FiLM applies `x * (1 + γ) + β` after LayerNorm. A dual-profile model uses separate low-rank generators for global context, the player's opening list and the player's current profile. The global branch reads 17 state values and a 16D phase embedding, including turn order, active player, turn progress and LP. Each generator produces separate γ and β for attention and the feed-forward sublayer in each Transformer layer.
 
-`0.5 * tanh(global_raw + tanh(deck_gate) * current_raw + tanh(opening_gate) * opening_raw)`
+`0.5 * tanh(global_raw + tanh(deck_gate) * current_raw + tanh(opening_gate) * opening_raw + opponent_term)`
+
+With [opponent opening conditioning](#predicting-opponent-deck-style-during-play), a fourth generator supplies `opponent_term`. The term is zero when disabled or missing an eligible estimate. The 10% layered control keeps only `global_raw`.
 
 Each deck gate learns independent values for every layer, sublayer, scale or shift, and feature channel. Total modulation stays within ±0.5. The opening gate starts at zero with a nonzero generator output so it can receive gradients immediately. The current gate retains its existing parameters. An empty profile disables opening modulation.
 
@@ -324,7 +326,7 @@ future deck-building/BO3 caller outside `DuelState`.
 
 A card included three times and drawn once in the opening hand contributes counts of `(3, 3)` to the opening representation and `(3, 2)` to the current one. When all copies have left the deck, the current pair is `(3, 0)`. With fixed weights the opening representation remains independent of draws, current counts and board changes. Updating the model can change the representation of the same list.
 
-The current profile tracks identities and sections present at the start. The dynamic `deck_idx/deck_mask` sequence separately represents additions and moves into new sections. The profile alone cannot identify cards in hand, set cards or their destinations. Both representations describe the observing player's own deck. Complete opposing lists are used only for supervision and replay comparisons.
+The current profile tracks identities and sections present at the start. The dynamic `deck_idx/deck_mask` sequence separately represents additions and moves into new sections. The profile alone cannot identify cards in hand, set cards or their destinations. Both representations describe the observing player's own deck. Regular decisions estimate the opposing opening style from visible cards.
 
 Each entry combines its card token, race, attribute, set codes and a masked mean of valid Lua code vectors. Eight learned queries read the unordered entries. The aggregate style is permutation invariant. For per-card features, `encode_deck_profile(batch)` returns the current style, a fixed set of relation vectors and features aligned with the input order. Standard inference skips per-card writeback.
 
@@ -413,7 +415,7 @@ latent dimension has a predefined “attack/defense/deck line” meaning.
 
 #### Opponent opening-deck targets
 
-Accepted trajectories record the acting seat, decision interval, and the opponent’s opening Main and Extra Deck, including sections and copy counts. Completed games and trusted truncations are eligible. The complete opposing deck is available for training targets and for scoring arena replays with known decks.
+Accepted trajectories record the acting seat, decision interval, and the opponent’s opening Main and Extra Deck, including sections and copy counts. Completed games and trusted truncations are eligible. The trainer uses complete opposing lists for targets and for the learner’s oracle vector. Replays with known decks use them for scoring.
 
 After PPO updates the policy for the iteration, the trainer encodes each distinct opening deck with the current card features and `DeckEncoder`. Remaining counts equal starting counts. The next iteration re-encodes the decks with its own weights. A deck outside current vocabulary or card database coverage has no target. A new run can train the head after the first effective PPO update with eligible samples.
 
@@ -431,7 +433,7 @@ Possession gives no exact opening count. For example, a public search followed b
 
 The predictor reuses the current model’s card ID, race, attribute, set codes and Lua features. It concatenates three group means (zero for empty groups) and three log-transformed counts of distinct IDs, using `log(1 + count)`. At model width 512 the resulting 1,539 features pass through a 128-unit hidden layer with SiLU and a 512-unit output layer. Empty input leaves only the learned prior. The predictor excludes the decision maker, prompts, the observer’s decklist, candidates, play history and shared state. [Extraction and encoding](../deck_encoder.py#L290)
 
-After PPO, the trainer uses the same weights to encode card features and opening targets. The independent predictor receives at most one optimizer step per iteration, with both features and targets detached. Complete opponent decklists supply targets, grouping and comparisons only.
+After PPO, the trainer uses the same weights to encode card features and opening targets. The independent predictor receives at most one optimizer step per iteration, with both features and targets detached. The predictor still learns from visible cards during oracle games.
 
 The trainer selects up to 256 games at evenly spaced positions among the accepted game segments with a usable opening deck target. Every tenth iteration, it sets aside about a fifth of this group as whole-game holdouts. It uses additional fitting slots first for opponent decklists missing from the fit, then for other evenly spaced games. Fitting and evaluation together use at most 512 games and 3,072 decision states per iteration. Only fitting games from the original evenly spaced group supply decklists for the next blind reference. [Game selection and budget](../deck_trajectory.py#L314)
 
@@ -441,9 +443,29 @@ The PTH entry `opponent_style_predictor` stores `target_mode=current_opening_pub
 
 **Interaction with policy conditioning**
 
-Training and replay use the card predictor independently. Evaluation scores cannot replace the deployed policy snapshot or change conditioning strength. The observer’s opening and current profiles still feed layered FiLM, the shared state and the planner.
+On each decision the policy uses the observer’s evidence, a fixed table of card features and the predictor snapshot for the current rollout. After PPO the trainer refreshes the table. A successful predictor update supplies the next snapshot. PPO trains the projections without sending gradients to the predictor. With no trained snapshot or no evidence, the predicted contribution is zero. Replays can still score the empty-input estimate.
 
-Checkpoints with active legacy conditioning still apply their deployed predictor to the shared state before action intent projection. Each scale increment and shift is bounded by 0.10 times strength. The snapshot and strength stay fixed. PPO can still train the downstream projection when enabled. The WebUI inherits the checkpoint setting by default. Use `train --no-opponent-style-film` to disable it. New models and checkpoints with zero strength stay inactive.
+The [opponent opening branch](../galatea_net.py) has its own weights and contributes at the same three points as the observer’s opening style. A new or migrated branch starts with zero contribution.
+
+- Layered FiLM adds `0.25 × tanh(gate) × tanh(generator output)` to the scale and shift inputs for attention and feed-forward sublayers before the common amplitude limit
+- Shared state adds `0.25 × tanh(opponent state projection)` to the deck representation used by policy and value
+- The planner adds `0.25 × tanh(opponent planning projection)` to the opening input for goals and decisions
+
+The coefficient bounds individual contributions at the point of addition. Changes in action probabilities depend on learned weights. Holdout errors never adjust the coefficient. This branch estimates the opening deck only.
+
+**Training groups**
+
+The WebUI inherits the checkpoint setting and enables conditioning by default for new models. With conditioning enabled, the trainer draws one group per game and keeps it through termination or truncation. All groups supply learner samples to PPO.
+
+| Group | Probability | Information used by the learning seat |
+|---|---:|---|
+| Predicted | 85% | Estimates based on cards visible to that seat |
+| NoDeckFiLM | 10% | Layered deck FiLM disabled for both decks at this seat. Global FiLM, shared state and planning remain active |
+| Oracle | 5% | An opening style vector computed once from the opposing Main and Extra Deck by the current model, using the same projections and coefficient |
+
+Oracle games use the vector from the start. The encoder ignores deck order. Candidate selection, combination scoring, truncation values and PPO reuse the same vector. The other self-play seat observes only its own evidence. Arena, Link and standard ONNX have no oracle input. With `train --no-opponent-style-film` the opponent branch and oracle games are off. Predictor training and the original 10% layered deck FiLM dropout remain active.
+
+Legacy inference keeps the original network. Resuming training removes the shared-state branch and its optimizer slots, then reuses a trained card predictor if available. Removing a nonzero legacy contribution can change the first decisions. Models with the new branch resume with their own saved projections.
 
 **Arena replay**
 

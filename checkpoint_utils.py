@@ -269,18 +269,12 @@ def uses_legacy_card_embeddings(config):
     return type(revision) is int and 14 <= revision <= 18
 
 
-def _validate_opening_style_weights(config, weights):
-    """开局分支独立于对手调制版本，校验元数据时也能发现缺失或错配的张量"""
-    prefix = 'opening_style.'
-    keys = {key[len(prefix):] for key in weights if key.startswith(prefix)}
-    if not self_style_version(config):
-        if keys:
-            raise ValueError('检查点包含未标记的自身开局风格权重')
-        return
+def _opening_style_shapes(config):
+    """双方开局分支具有相同的分层调制、场面和规划投影形状"""
     # v1 的分层投影宽度和规划维度为固定值，读取外部检查点时无需构造网络
     width, layers = config.get('d_model', 512), config.get('n_layers', 6)
     hidden, plan = 128, 128
-    shapes = {
+    return {
         'film_gate': (1, layers, 2, 2, width),
         'film_gen.layer_scale': (1, layers, 2, hidden),
         'film_gen.condition_proj.0.weight': (hidden, width),
@@ -291,6 +285,17 @@ def _validate_opening_style_weights(config, weights):
         'state_proj.weight': (width, width),
         'plan_proj.weight': (plan, width),
     }
+
+
+def _validate_opening_style_weights(config, weights):
+    """开局分支独立于对手调制版本，校验元数据时也能发现缺失或错配的张量"""
+    prefix = 'opening_style.'
+    keys = {key[len(prefix):] for key in weights if key.startswith(prefix)}
+    if not self_style_version(config):
+        if keys:
+            raise ValueError('检查点包含未标记的自身开局风格权重')
+        return
+    shapes = _opening_style_shapes(config)
     if keys != shapes.keys() or any(
         not torch.is_tensor(weights[prefix + key]) or tuple(weights[prefix + key].shape) != shape
         for key, shape in shapes.items()
@@ -320,23 +325,41 @@ def _validate_policy_weights(checkpoint):
     if name in weights and (not torch.is_tensor(weights[name]) or
                             tuple(weights[name].shape) != (config.get('d_model', 512),)):
         raise ValueError("检查点的候选集合评分权重与网络宽度不符")
-    prefix = 'opponent_policy_film.'
-    film_keys = {key[len(prefix):] for key in weights if key.startswith(prefix)}
-    if not opponent_film_version(config):
-        if film_keys:
-            raise ValueError("检查点包含未标记的对手风格调制权重")
+    _validate_opponent_style_weights(config, weights)
+
+
+def _validate_opponent_style_weights(config, weights):
+    """旧版只认场面调制快照，新版只认公开证据分支，不能混用"""
+    version = opponent_film_version(config)
+    if ((version != 1 and any(name.startswith('opponent_policy_film.') for name in weights))
+            or (version != 2 and any(name.startswith('opponent_opening.') for name in weights))):
+        raise ValueError("检查点包含未标记的对手风格调制权重")
+    if not version:
         return
+    prefix = 'opponent_policy_film.' if version == 1 else 'opponent_opening.'
+    film_keys = {key[len(prefix):] for key in weights if key.startswith(prefix)}
     width = config.get('d_model', 512)
     hidden, rank = min(128, width), min(64, width)
-    shapes = {'strength': (), 'predictor.layers.0.weight': (hidden, width),
+    shapes = {'predictor.layers.0.weight': (hidden, width if version == 1 else 3 * width + 3),
               'predictor.layers.0.bias': (hidden,), 'predictor.layers.2.weight': (width, hidden),
-              'predictor.layers.2.bias': (width,), 'condition.weight': (rank, width),
-              'output.weight': (2 * width, rank)}
+              'predictor.layers.2.bias': (width,)}
+    if version == 1:
+        shapes.update({'strength': (), 'condition.weight': (rank, width), 'output.weight': (2 * width, rank)})
+    else:
+        shapes.update(_opening_style_shapes(config))
+        shapes.update({'enabled': (), 'ready': ()})
     if film_keys != shapes.keys() or any(
         not torch.is_tensor(weights[prefix + key]) or tuple(weights[prefix + key].shape) != shape
         for key, shape in shapes.items()
     ):
         raise ValueError("检查点的对手风格调制权重不完整或维度不符")
+    if version == 2:
+        for name in ('enabled', 'ready'):
+            flag = weights[prefix + name]
+            if flag.dtype != torch.float32 or (not flag.is_meta and getattr(flag, 'fake_mode', None) is None
+                                               and flag.item() not in (0., 1.)):
+                raise ValueError(f'检查点的对手风格调制 {name} 须为 FP32 的 0 或 1')
+        return
     strength = weights[prefix + 'strength']
     if strength.dtype != torch.float32:
         raise ValueError("检查点的对手风格调制强度须为 FP32")
@@ -571,7 +594,25 @@ def restore_model_state_strict(model, checkpoint):
         for key in ('film_gate', 'state_proj.weight', 'plan_proj.weight'):
             defaults[key] = torch.zeros_like(defaults[key])
         weights = {**weights, **{f'opening_style.{key}': value for key, value in defaults.items()}}
+    opponent = getattr(model, 'opponent_opening', None)
+    migrate_opponent = opponent is not None and opponent_film_version(checkpoint['net_config']) != 2
+    if migrate_opponent:
+        # 旧场面预测、投影和动态强度只在原模型推理时保留，不能当作公开证据分支使用
+        _validate_opponent_style_weights(checkpoint['net_config'], weights)
+        weights = {key: value for key, value in weights.items() if not key.startswith('opponent_policy_film.')}
+        defaults = opponent.state_dict()
+        for key in ('film_gate', 'state_proj.weight', 'plan_proj.weight', 'ready'):
+            defaults[key] = torch.zeros_like(defaults[key])
+        defaults['enabled'] = torch.full_like(defaults['enabled'], float(checkpoint.get('opponent_style_film', True)))
+        weights.update({f'opponent_opening.{key}': value for key, value in defaults.items()})
     model.load_state_dict(weights, strict=True)
+    if opponent is not None:
+        if migrate_opponent:
+            saved = current_opponent_style_predictor(checkpoint)
+            if saved and saved['target_mode'] == OPPONENT_EVIDENCE_TARGET_MODE and saved['update_steps'] > 0:
+                opponent.install_predictor(saved['model_state_dict'])
+        # 缓存依赖刚恢复的卡片参数，不写入文件，也不能沿用初始化时的值
+        model.refresh_opponent_evidence()
 
 
 def training_network_config(config):
@@ -585,7 +626,7 @@ def training_network_config(config):
 
 
 def restore_training_optimizer(optimizer, model, checkpoint):
-    """按参数编号迁移旧嵌入的 Adam 动量，只为实际参与优化的新增尾部参数补空槽"""
+    """按原参数编号迁移 Adam 动量，移除旧场面调制分支并为新尾部参数补空槽"""
     state = checkpoint["optimizer_state_dict"]
     scorer = getattr(model, "candidate_set_scorer", None)
     new_params = []
@@ -601,6 +642,10 @@ def restore_training_optimizer(optimizer, model, checkpoint):
     opening = getattr(model, 'opening_style', None)
     if opening is not None and not self_style_version(checkpoint['net_config']):
         new_params.extend(opening.parameters())
+    opponent = getattr(model, 'opponent_opening', None)
+    source_version = opponent_film_version(checkpoint.get('net_config', {}))
+    if opponent is not None and source_version != 2:
+        new_params.extend(opponent.parameters())
     if new_params:
         groups = state["param_groups"]
         if len(groups) != 1 or len(optimizer.param_groups) != 1:
@@ -609,16 +654,26 @@ def restore_training_optimizer(optimizer, model, checkpoint):
         old_ids = groups[0]["params"]
         current_ids = {id(p) for p in current}
         appended = [id(p) for p in new_params if id(p) in current_ids]
-        if (old_ids != list(range(len(current) - len(appended)))
-                or [id(p) for p in current[len(old_ids):]] != appended
+        kept = len(current) - len(appended)
+        retained_ids = list(range(kept))
+        retired = 0
+        if opponent is not None and source_version == 1:
+            # v1 在子系列和己方开局分支之前注册两个投影，PPO 还登记四个冻结预测参数，BC 不登记
+            retired = 6 if id(next(opponent.predictor.parameters())) in current_ids else 2
+            tail = {id(p) for name, p in model.named_parameters()
+                    if name.startswith(('subseries.', 'opening_style.'))}
+            retained_ids = [i + retired if id(p) in tail else i for i, p in enumerate(current[:kept])]
+        if (old_ids != list(range(kept + retired))
+                or [id(p) for p in current[kept:]] != appended
                 or not set(state["state"]).issubset(old_ids)):
             raise ValueError("旧检查点的 Adam 参数顺序与策略迁移不符")
-        state = {**state, "param_groups": [{**groups[0], "params": list(range(len(current)))}]}
+        # 部分参数未收到梯度，没有状态条目，不能按 state 的遍历顺序匹配
+        slots = {index: state['state'][old_id] for index, old_id in enumerate(retained_ids)
+                 if old_id in state['state']}
+        state = {**state, 'state': slots, "param_groups": [{**groups[0], "params": list(range(len(current)))}]}
         if migrate_embeddings:
-            # 部分参数未收到梯度，没有状态条目，不能按 state 的遍历顺序匹配
-            slots = dict(state['state'])
             names = {id(model.get_parameter(name)): name for name in _CARD_EMBEDDING_ROWS}
-            for index, parameter in zip(old_ids, current):
+            for index, parameter in enumerate(current[:kept]):
                 name = names.get(id(parameter))
                 if name is None or index not in slots:
                     continue
@@ -627,7 +682,6 @@ def restore_training_optimizer(optimizer, model, checkpoint):
                     if key in entry:
                         entry[key] = _expand_card_embedding(name, entry[key], parameter)
                 slots[index] = entry
-            state['state'] = slots
     optimizer.load_state_dict(state)
 
 
@@ -672,7 +726,7 @@ def inherit_opponent_style_predictor(checkpoint, payload, *, reset_optimizer=Fal
     if 'opponent_style_film' in checkpoint:
         payload['opponent_style_film'] = checkpoint['opponent_style_film']
     saved = current_opponent_style_predictor(checkpoint)
-    if saved is None:
+    if saved is None or saved['target_mode'] != OPPONENT_EVIDENCE_TARGET_MODE:
         return
     inherited = dict(saved)
     if reset_optimizer:

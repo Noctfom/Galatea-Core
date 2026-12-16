@@ -5,8 +5,25 @@ class InferenceProtocolError(RuntimeError):
     """表示中心推理响应或共享结果与当前请求不匹配"""
 
 
-def encode_inference_request(worker_id, request_id, *, phase=None, submitted_ns=None, input_fill_ns=0, value_only=False):
+def _opening_profile(main, extra):
+    """开局风格请求只含主卡组和额外卡组的无序构筑，不发送抽牌顺序"""
+    from deck_protocol import DeckProfile
+    if not main or len(main) > 256 or len(extra) > 256:
+        raise InferenceProtocolError('invalid opening deck sizes')
+    if any(not 0 < code < 2**32 for code in (*main, *extra)):
+        raise InferenceProtocolError('invalid opening card code')
+    return DeckProfile(sorted(main), sorted(extra))
+
+
+def encode_inference_request(worker_id, request_id, *, phase=None, submitted_ns=None, input_fill_ns=0,
+                             value_only=False, opening_profile=None):
     """将 Worker 编号和请求号编码为服务端可解析的字节串"""
+    if opening_profile is not None:
+        if value_only or phase is not None:
+            raise InferenceProtocolError('opening request cannot include an inference phase')
+        profile = _opening_profile(opening_profile.main, opening_profile.extra)
+        main, extra = (','.join(map(str, section)) for section in (profile.main, profile.extra))
+        return f'O1:{int(worker_id)}:{int(request_id)}:{main}:{extra}'.encode('ascii')
     if value_only:
         if phase not in (None, 'Bootstrap'):
             raise InferenceProtocolError('invalid value-only inference phase')
@@ -30,11 +47,19 @@ def decode_inference_request(payload):
 
 
 def decode_inference_envelope(payload):
-    """兼容既有请求，诊断扩展只携带同机单调时钟和阶段标签"""
+    """区分动作推理、截断估值和独立的开局风格请求"""
     try:
         fields = payload.decode("ascii").split(":")
         metadata = None
-        if fields[0] == 'V1' and len(fields) in (3, 5):
+        if fields[0] == 'O1' and len(fields) == 5:
+            _, worker_text, request_text, main, extra = fields
+            def codes(section):
+                values = section.split(',') if section else []
+                if len(values) > 256 or any(not value.isdecimal() or len(value) > 10 for value in values):
+                    raise ValueError('invalid opening deck section')
+                return tuple(map(int, values))
+            metadata = {'opening_profile': _opening_profile(codes(main), codes(extra))}
+        elif fields[0] == 'V1' and len(fields) in (3, 5):
             _, worker_text, request_text = fields[:3]
             metadata = {'value_only': True, 'phase': 'Bootstrap'}
             if len(fields) == 5:
@@ -91,6 +116,7 @@ def request_shared_inference_result(
     phase=None,
     input_fill_ns=0,
     value_only=False,
+    opening_profile=None,
     deadline=None,
 ):
     """请求中心推理，并仅在响应号和共享槽完成号一致时复制结果"""
@@ -98,11 +124,13 @@ def request_shared_inference_result(
         raise InferenceProtocolError("missing shared inference response id slot")
 
     if phase is None:
-        payload = encode_inference_request(worker_id, request_id, value_only=value_only)
+        payload = encode_inference_request(worker_id, request_id, value_only=value_only,
+                                           opening_profile=opening_profile)
     else:
         import time
         payload = encode_inference_request(worker_id, request_id, phase=phase,
-            submitted_ns=time.perf_counter_ns(), input_fill_ns=input_fill_ns, value_only=value_only)
+            submitted_ns=time.perf_counter_ns(), input_fill_ns=input_fill_ns, value_only=value_only,
+            opening_profile=opening_profile)
     if deadline is None:
         socket.send(payload)
         reply = socket.recv()

@@ -226,7 +226,8 @@ def prepare_demonstrations(source, output, *, mode='episode', seed=73, expert_se
 
 
 FROZEN_PREFIXES = ('value_head.', 'auxiliary_heads.', 'goal_planner.target_decoder.',
-                   'plan_value_proj.', 'plan_value_gate', 'opponent_policy_film.predictor.')
+                   'plan_value_proj.', 'plan_value_gate', 'opponent_policy_film.predictor.',
+                   'opponent_opening.predictor.')
 
 
 def configure_policy_learning(network):
@@ -249,7 +250,7 @@ def behavior_clone_loss(logits, labels, weights):
 def _epoch(network, dataset, *, split, batch_size, epoch, seed, device, optimizer=None, scaler=None):
     training = optimizer is not None
     network.train(training)
-    film = getattr(network, 'opponent_policy_film', None)
+    film = getattr(network, 'opponent_opening', None) or getattr(network, 'opponent_policy_film', None)
     inactive_projection = film.inactive_projection_parameters() if training and film is not None else ()
     count = correct = 0
     loss_sum = 0.0
@@ -409,6 +410,8 @@ def train_imitation(dataset_path, *, init_from=None, resume=None, output='./mode
             for epoch in range(start_epoch + 1, start_epoch + epochs + 1):
                 train = _epoch(network, dataset, split='train', batch_size=batch_size, epoch=epoch,
                                seed=seed, device=device, optimizer=optimizer, scaler=scaler)
+                # 卡片编码随 BC 权重改变，按轮更新证据缓存，使验证与保存后重新加载一致
+                network.refresh_opponent_evidence()
                 validation = _epoch(network, dataset, split='validation', batch_size=batch_size,
                                     epoch=epoch, seed=seed, device=device)
                 updates += train['optimizer_updates']

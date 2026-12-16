@@ -4,6 +4,12 @@
 
 ---
 
+## [v3.19.5] - 2026-12-16
+
+- [Opponent opening style](architecture_en.md#predicting-opponent-deck-style-during-play) uses visible cards and independent projections into layered FiLM, shared state and planning with a fixed coefficient of 0.25
+- PPO trains on predicted, no-deck-FiLM and oracle games. [Per-group metrics](tensorboard_metrics_en.md#12-predicting-opponent-deck-style) separate game counts and win rates. Regular results exclude oracle games
+- Legacy PTH inference keeps the original architecture. Resuming training removes shared-state conditioning and its optimizer slots while retaining compatible card predictors. Arena, Link and ONNX keep the public observation interface
+
 ## [v3.19.4] - 2026-12-15
 
 - [Opponent opening style](architecture_en.md#predicting-opponent-deck-style-during-play) now uses visible cards grouped by source. The head trains separately and compares its estimates with empty input on the same nonmirror holdouts

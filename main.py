@@ -335,7 +335,7 @@ def main():
     train_parser.add_argument('--ppo-epochs', type=int, default=DEFAULT_PPO_EPOCHS, choices=range(1, 5), help='每轮 PPO 更新次数上限（1～4）')
     train_parser.add_argument('--target-kl', type=float, default=DEFAULT_TARGET_KL, help='目标 KL；超过 1.5 倍目标停止本轮共享更新，0 关闭')
     train_parser.add_argument('--opponent-style-film', action=argparse.BooleanOptionalAction, default=None,
-        help='允许使用检查点已有的对手风格调制，默认沿用原开关。旧预测器快照与强度不再自动更新，新模型强度为零。新预测头独立学习，仅用于评估和回放')
+        help='启用对手开局风格调制及 5%% 真值训练局，默认继承检查点开关，新模型默认开启。关闭后预测头仍独立学习')
     train_parser.add_argument('--windbot', action='store_true', help='显式启用WindBot主训练对手，关闭时不加载可选模块')
     train_parser.add_argument('--inference-profile-batches', type=int, default=0,
         help='每轮中央推理诊断的最大批次数，0关闭，1～10000；记录CPU分段与CUDA流区间，会增加诊断窗口开销')

@@ -15,6 +15,7 @@ The main PPO run groups scalars by rollout source, opponent, model update and pr
 | Planning | Without specifying the chosen action, is the representation informative about future resources and outcomes? |
 | Train / PPO_Update | How do policy/value change, how much data is actually used, and which guards trigger? |
 | Opponent_Style_Current | Can visible cards predict the opponent’s opening deck better than the historical mean? How much does error increase when the card evidence is removed? |
+| Opponent_Opening | How many games did the learner complete and win with normal predictions, deck FiLM disabled, or access to the actual opening style? |
 | Performance / Configuration | Where does runtime go, and which training settings are actually used? |
 | Collection | How many valid samples does each source provide per worker-second, and did collection fail? |
 | Imitation (separate run) | Does policy agree more with experts, and does agreement improve on held-out demonstrations? |
@@ -43,6 +44,7 @@ Jump to: [logging rules](#1-storage-axes-and-reading-rules) · [win rates](#2-le
 | `Performance/*` | iteration | After the corresponding phase | Complete collection/update durations and submitted-row throughput |
 | `Collection/{source}/*` | iteration | After merging | Source rows, occupancy and worker allocation; zeros are recorded for empty sources |
 | `Opponent_Style_Current/*` | iteration | Fitting metrics each round, holdout assessments every tenth round | Fitting scores the head before its update and holdout scores it afterwards. Each game has equal weight across its sampled states |
+| `Opponent_Opening/*` | iteration | Each merge with group records and opponent opening conditioning enabled | Requires a Core terminal and at least one committed learner row. Section 12 explains the groups |
 | `Configuration/PPO` | train_step at launch | Once per launch | JSON text of PPO settings and actual optimizer learning rates |
 | `Configuration/Runtime` | iteration | At launch | Actual network dimensions, resume source and collection settings |
 | `Configuration/Runtime_Update` | iteration | When a change is applied | Changed settings and effective iteration |
@@ -73,9 +75,9 @@ For example, `coverage_terminal=0.8` means 80% of training rows have terminal la
 
 ## 2. League: training game win rates
 
-Logging: [trainer.py collection statistics](../trainer.py#L2089). Counters: [worker.py game settlement](../worker.py#L1684). Related design: [league training](architecture_en.md#league-training-mechanism), [Arena benchmarks and policy modes](features_en.md#launch--monitor-hub).
+See [league aggregation](../trainer.py#L2112), [worker settlement](../worker.py#L448), [league training](architecture_en.md#league-training-mechanism) and [Arena benchmarks and policy modes](features_en.md#launch--monitor-hub).
 
-All values below are **wins / games counted in the group**, in [0,1]. Results are counted for train_p_id. First/Second identifies the training player's first/second seat, not the current decision actor. Draws and nonterminal truncations do not count as wins and lower the rate when included in the denominator. Aborted games roll back and are not submitted.
+All values below are **wins / games counted in the group**, in [0,1]. First/Second identifies the learner’s seat (`train_p_id`). This table includes normal prediction and deck-FiLM-off games with committed learner rows. It excludes games where the learner received the actual opponent opening style (`Oracle`). Draws and valid truncations count only in the denominator. Aborted games roll back. See Section 11 for the separate WindBot denominator.
 
 | Chart | Group and y-axis meaning | Interpretation and limits |
 |---|---|---|
@@ -88,13 +90,13 @@ All values below are **wins / games counted in the group**, in [0,1]. Results ar
 | `League_Opponent/Historical_AI` | Win rate against this model's historical pool | The pool changes as checkpoints are added; not a fixed opponent benchmark |
 | `League_Opponent/RuleBot` | Win rate against the rule-based bot | Measures adaptation to this rule policy, not human/general-model strength |
 
-**A zero denominator also produces a logged zero.** Before historical checkpoints exist, the zero line does not indicate continuous losses. A later zero can likewise mean no valid submitted games in that group. Game denominators are not logged alongside these rates, so the curves cannot distinguish the cases or support reliable pooled game-weighted win rates and confidence intervals.
+A group with no counted games has no win-rate point for that iteration. Older runs may show zero for empty groups. Pool rates using game counts. Without the denominators these curves cannot establish the exact pooled rate.
 
-`Deck_WinRates/{deck}_Total/First/Second` also uses the current collection; a missing subgroup produces no point. Thousands of TensorBoard cards are thousands of metric series, not thousands of independent evaluation games.
+`Deck_WinRates/{deck}_Total/First/Second` counts decisive ordinary pool games this iteration, excluding WindBot and oracle games. A missing subgroup produces no point. Thousands of TensorBoard cards represent thousands of metric series.
 
 ## 3. Rollout: collection outcomes and termination
 
-Logging: [trainer.py](../trainer.py#L2121). Generation: [Worker rewards and GAE](../worker.py#L129). Related design: [training loop](architecture_en.md#training-loop), [PPO controls](quickstart_en.md).
+Reward, length and termination statistics cover all groups with committed samples, including oracle games. Collection time, accepted steps and PPO updates also include these games. See [aggregation](../trainer.py#L2126), [worker rewards and GAE](../worker.py#L129), [training loop](architecture_en.md#training-loop) and [PPO controls](quickstart_en.md).
 
 | Chart | Y-axis and aggregation | Interpretation and limits |
 |---|---|---|
@@ -169,7 +171,7 @@ Logging: [trainer.py](../trainer.py#L2846). Computation: [goal_planner.py](../go
 
 These charts measure a **future-oriented summary of the current position**. Unlike the action-conditioned auxiliary heads, the planner does not read which action was actually selected. State and deck context produce a vector informative about future resources, outcomes, and remaining length. Neighbouring-pair consistency measures continuity; cross-sample variation measures whether different positions remain distinguishable.
 
-The planner regenerates a 128-dimensional plan_latent from current state, stable deck style, and global context. Its target decoder runs for training/optional diagnostics; bounded independent residuals connect the representation to policy and value. Unlike a pure auxiliary probe, this representation participates in decisions. **It is neither MCTS nor an already-labelled combo/terminal-action script.**
+The planner generates a 128-dimensional `plan_latent` from the current state, deck style and global context. Separate projections carry both players’ opening styles into planning. The `NoDeckFiLM` group in Section 12 retains these projections. The target decoder runs during training or diagnostics. Separate bounded residuals carry the plan into policy and value.
 
 | Chart | Y-axis and aggregation | Interpretation and limits |
 |---|---|---|
@@ -330,12 +332,14 @@ cannot be replaced by action accuracy. See [explicit workflow and cache usage](c
 
 ## 11. WindBot main-training opponent metrics
 
-Enabling WindBot opponents records match statistics in the main PPO event file at each rollout merge. Each game contributes to its actual mirror or regular-pool mode. `Configuration/WindBot` records `mirror_probability` at game start. A value of 50% can yield different completed-game counts. Mixed selection uses `mixed` in the run configuration and `mirror` or `training-pool` in each game’s CSV row, including startup failures after mode selection. [Trainer aggregation](../trainer.py#L1491) · [Worker settlement](../worker.py)
+Enabling WindBot opponents records match statistics in the main PPO event file at each rollout merge. Each game contributes to its actual mirror or regular-pool mode. `Configuration/WindBot` records `mirror_probability` at game start. A value of 50% can yield different completed-game counts. Mixed selection uses `mixed` in the run configuration and `mirror` or `training-pool` in each game’s CSV row, including startup failures after mode selection. [Trainer aggregation](../trainer.py#L1505) · [Worker settlement](../worker.py)
+
+Completed-game counts, win and draw rates, executor breakdowns and the per-game CSV exclude the oracle group. Failures, truncations, accepted steps, response counts and timing cover all groups. The sum of `Games_Completed`, `Games_Aborted` and `Games_Truncated` therefore omits completed oracle games and can understate the number of starts.
 
 | Chart/text | Vertical axis or recording | Interpretation and limits |
 |---|---|---|
 | `League_Opponent/WindBot` | Model wins / trustworthy completed WindBot games this iteration, 0–1 | Real draws count in the denominator; failures/truncations do not. No completed games means no zero point. Changing executor/build mixes differ from a fixed benchmark |
-| `WindBot_Training/Games_Completed` | Games with a genuine Core terminal and successful processing | A count, not win rate; zero when no WindBot games complete |
+| `WindBot_Training/Games_Completed` | Successfully processed games with a genuine Core terminal, excluding oracle games | Zero when none qualify. Games without learner actions can count here. Section 12 requires a committed learner row |
 | `WindBot_Training/Games_Aborted` | Uploaded diagnostics for startup, connection, parsing or target-alignment failures | Failed games supply no training actions. Workers killed before upload are absent; also consult process logs |
 | `WindBot_Training/Games_Truncated` | Budget/long-game truncations without a genuine terminal or infrastructure failure | Original truncation/GAE rules apply without invented outcomes |
 | `WindBot_Training/Accepted_Model_Steps` | Model action rows from WindBot games actually committed to PPO | Excludes Bot replies, Pass1 queries and rolled-back rows. Sample share need not match Worker allocation probability |
@@ -369,13 +373,15 @@ Ordinary `Deck_WinRates` groups decisive games by deck name and may combine same
 
 `Opponent_Style_Current/` uses the rollout iteration as its horizontal axis. The predictor estimates a style vector for the opponent’s opening main and extra decks. After each effective PPO update, the trainer encodes the complete lists with the current model to produce targets. It averages squared error across coordinates (MSE), then across sampled points within each game, and finally across games with equal weight. The targets change with the model. Check gains, deck mix and sample counts when comparing iterations.
 
-**What can the predictor see?** The trainer reads just nine fields from the seat’s observations in the CPU rollout buffer. It extracts three groups of card identities.
+### Prediction errors and holdout evaluation
+
+Each policy forward pass and the trainer’s later sampling use the same nine observation fields from the learner’s perspective to identify three groups of cards.
 
 1. Cards the seat can currently identify and knows the opponent originally owned. A change of control preserves that ownership.
 2. Known cards in the opponent’s deck and cards known to have at least one copy in their hand.
 3. Previously revealed cards that may still be in the opponent’s hand.
 
-Each group contributes the mean static features of its distinct cards and `ln(1 + distinct count)`. Empty groups contribute zeros. The input omits positions, reveal order, copy counts, the current decision maker, the player’s decklist and legal actions. Feature extraction skips the policy backbone. Only the independent predictor receives gradients from this loss. [Observation sampling](../trainer.py#L1303) · [Grouping and encoding](../deck_encoder.py#L290) · [Opening targets](../deck_encoder.py#L407)
+Each group contributes the mean static features of its distinct cards and `ln(1 + distinct count)`. Empty groups contribute zeros. The predictor input omits positions, reveal order, copy counts, the current decision maker, the player’s decklist and legal actions. The policy reads per-card features cached for this round. The trainer later extracts features for sampled rows without rerunning the backbone. Only the independent predictor receives gradients from this loss. [Observation sampling](../trainer.py#L1312) · [Grouping and encoding](../deck_encoder.py#L290) · [Opening targets](../deck_encoder.py#L491)
 
 **Check holdout gain first, then test the contribution of the cards.** Open **Text → Opponent_Style_Details/Round** at the same evaluation iteration as the scalar chart. Two comparisons use the same nonmirror holdout games.
 
@@ -391,14 +397,14 @@ For example, historical mean, empty-input and normal errors of 0.050, 0.041 and 
 | `Opponent_Style_Current/All_MSE` | Fitting error before this iteration’s update. If it keeps falling, check holdout gain to distinguish better prediction from targets growing closer together |
 | `Opponent_Style_Current/Distinct_Deck_Dispersion` | Mean coordinate variance across distinct encodable opponent lists, equally weighted. Requires at least two lists. Persistent shrinkage toward zero on a fixed set of different decks warrants checking for collapse |
 | `Opponent_Style_Current/Update_Steps` | Cumulative successful predictor updates. Usually rises by one per eligible iteration. On a plateau, inspect `Skipped_No_PPO_Update`, `Skipped_Nonfinite` and `Observed_States` |
-| `Opponent_Style_Current/Policy_FiLM_Strength` | Strength of the previously deployed policy conditioning. It stays at zero without an active snapshot or retains the previous setting when a snapshot is carried over. A flat line is expected. Prediction gains do not activate conditioning |
+| `Opponent_Style_Current/Policy_FiLM_Strength` | Fixed coefficient available to the next rollout’s normal prediction group after fitting. Zero when the branch is disabled or the predictor is unready, 0.25 when ready and enabled. A plateau is expected. Holdout gains do not adjust the coefficient |
 
-**Prediction and play.** The card predictor serves independent learning and replay evaluation only. When legacy conditioning is enabled, the policy retains the existing state-based predictor snapshot and strength stored in the checkpoint. Disabling it sets strength to zero. At strength one, each scale increment and shift has an absolute limit of 0.10. The learned projection and sample mask determine the actual effect. Lower prediction error alone cannot establish a higher win rate. [Policy conditioning](../galatea_net.py#L404) · [Policy forward pass](../galatea_net.py#L1441)
+**Coefficient and actual influence.** The `opponent_style_film_strength` field in `Configuration/Runtime` reports the coefficient allowed at startup. The opponent opening vector enters layered FiLM, shared state and planning at the same points as the learner’s own opening vector, with independent parameters. The 0.25 coefficient multiplies the bounded opponent contributions. It cannot be interpreted as a 25% share of decision influence. The new gates and both projections start at zero. Learned weights and currently visible evidence determine the actual effect. [Opening branch](../galatea_net.py#L405) · [Layered conditioning](../galatea_net.py#L1039) · [State and planning](../galatea_net.py#L1096)
 
 | TensorBoard tag | What is recorded |
 |---|---|
 | `Opponent_Style_Details/Round` | The **Text** panel in the same event file records computed JSON fields by iteration, including phase errors and the empty-input comparison |
-| `Performance/Opponent_Style_Current_Target_Seconds` | Seconds spent encoding current and reference opening lists |
+| `Performance/Opponent_Style_Current_Target_Seconds` | Seconds spent refreshing the policy’s per-card feature cache and encoding current and reference opening lists |
 | `Performance/Opponent_Style_Current_Fit_Seconds` | Combined seconds spent sampling, extracting card features, scoring and fitting, including extra comparisons on evaluation iterations |
 
 **Sampling and holdouts.** Each iteration samples at most 512 game segments and 3,072 states. The trainer first selects up to 256 evenly spaced games. Every tenth iteration, if there are at least two such games, it reserves about one fifth as whole games for evaluation with the updated predictor. Only fitting games in this group supply historical reference lists. Extra fitting slots prioritize decks missing from the sample. The holdout applies only to this iteration’s predictor. PPO may use the same games and other fitting games can share those decks. [Game selection](../deck_trajectory.py#L314) · [Sampling](../deck_trajectory.py#L383) · [Scoring and fitting](../trainer.py#L212)
@@ -416,11 +422,28 @@ For example, historical mean, empty-input and normal errors of 0.050, 0.041 and 
 | `Heldout_Nonmirror_Games`, `Heldout_Nonmirror_Deck_Dispersion` | Count of nonmirror holdout games and mean coordinate variance of their distinct opponent targets. Dispersion is zero with fewer than two lists |
 | `Heldout_Nonmirror_Evidence_Rows`, `Heldout_Nonmirror_Empty_MSE`, `Heldout_Nonmirror_Evidence_Gain` | Nonmirror holdout states with card evidence, the same head’s empty-input error and the error reduction with normal input. The last two fields require evaluable nonmirror states |
 | `Update_Steps`, `Skipped_Nonfinite`, `Skipped_No_PPO_Update` | Successful predictor updates, nonfinite-value skip indicator and skip indicator for an iteration without an effective PPO update |
+| `Policy_FiLM_Published`, `Policy_FiLM_Evaluated` | A published value of 1 means the updated predictor was copied to the policy for the next rollout. This can happen even with conditioning disabled. The old publication assessment flag stays at 0. Check `Heldout_Games` for holdout evaluation |
+
+### Opening style groups and win rates
+
+With opponent opening conditioning enabled, the learner draws one group per game. In self-play the other seat always acts on its own observations. All three groups contribute to PPO, which reuses the group and inputs from collection. **Each group counts only games with a Core terminal and at least one committed learner row.** Draws count in the denominator. Truncations and rollbacks are excluded. The shares of completions and training rows may differ from the assignment probabilities. [Assignment and counting](../worker.py#L415) · [Aggregation by iteration](../trainer.py#L1486)
+
+| TensorBoard tag | Interpretation |
+|---|---|
+| `Opponent_Opening/Predicted_Games` | Completed normal prediction games, assigned with 85% probability. When the predictor is unready or no cards are visible yet, the opponent contribution is zero and the group stays the same |
+| `Opponent_Opening/Predicted_WinRate` | Normal prediction wins divided by completed games in this group. Measures performance under the current mix of opponents and decks |
+| `Opponent_Opening/NoDeckFiLM_Games` | Completed games with deck FiLM disabled, assigned with 10% probability. The learner disables layered modulation from its current and opening decks and the opponent’s opening deck. Global FiLM and deck information in shared state and planning remain available |
+| `Opponent_Opening/NoDeckFiLM_WinRate` | Win rate with deck FiLM disabled. The gap from normal play reflects multiple conditioning paths together and cannot isolate the effect of the opponent predictor |
+| `Opponent_Opening/Oracle_Games` | Completed oracle games, assigned with 5% probability. The rollout model encodes the opponent’s full main and extra decks at game start. This vector replaces the prediction throughout the game, even before any public evidence |
+| `Opponent_Opening/Oracle_WinRate` | Oracle win rate. Compare with normal play to check whether earlier and more complete opening information helps. The learner must still learn to use it, so this rate can fall below normal play |
+| `Opponent_Style_Details/Opening_Groups` | One JSON record per iteration in **Text**. The keys `normal`, `no_film` and `oracle` identify the groups above. Each reports `games`, `wins` and `draws` by source (`self`, `hist`, `rule`, `windbot`). Missing sources can be omitted |
+
+**Check game counts first, then compare within each source.** A group with zero games logs its count and leaves the rate blank. With only five oracle games, one extra win changes the rate by 20 percentage points. In Text, sum wins and completions separately across iterations for the same source before dividing. A persistent oracle lead warrants checking evidence coverage and holdout errors. If all groups look similar, check counts, opponent mix and whether the branch has learned to use deck information. Each group plays different games, so a single iteration cannot tell you what changing the input would have done in the same game.
 
 ## Appendix: comparing older event files
 
-- From 3.19.4 the independent head uses three card groups. Resuming a state-based predictor for the first time starts a fresh predictor counter and an empty reference history. Both input types use the same six scalar tags. Compare their trends separately across the switch. The deployed policy snapshot is stored separately.
-- Under previous dynamic conditioning, `Policy_FiLM_Evaluated` and `Policy_FiLM_Published` were one for completed policy assessments and replacement of the active snapshot respectively. Both fields now stay at zero when present. Historical `Policy_FiLM_Deployed_MSE` measured the active predictor’s nonmirror holdout error. `Policy_FiLM_Relative_Gain` measured the fractional error reduction of the better predictor relative to the historical mean. The old rule required at least four nonmirror holdout games, valid dispersion and a valid baseline. To be published, the candidate had to beat that baseline and any active snapshot. Strength moved by up to 0.125 per assessment, explaining steps on historical charts.
+- Training from 3.19.5 uses a fixed coefficient and three comparison groups. In 3.19.4 the card predictor was limited to fitting and replay evaluation. The strength chart then described the existing state-based policy snapshot. Resuming can retain a trained card predictor. The old state-based projections and strength do not transfer to the new branch. The first switch from a state-based predictor resets the update counter and reference history. Both inputs use the same six scalar tags, so compare trends separately across the switch.
+- Under previous dynamic conditioning, `Policy_FiLM_Evaluated` and `Policy_FiLM_Published` were one for completed policy assessments and replacement of the active snapshot respectively. Historical `Policy_FiLM_Deployed_MSE` measured the active predictor’s nonmirror holdout error. `Policy_FiLM_Relative_Gain` measured the fractional error reduction of the better predictor relative to the historical mean. The old rule required at least four nonmirror holdout games, valid dispersion and a valid baseline. To be published, the candidate had to beat that baseline and any active snapshot. Strength moved by up to 0.125 per assessment, explaining steps on historical charts.
 
 - Events recorded with the three-point fitting sampler omit `Eligible_Games` and `Fit_Decks`. Fitting a wider range of decks and states changes the population behind `All_MSE`, phase fitting errors and row counts. The nonmirror holdout gain retains the same game selection, sampled positions, blind reference sampling and game weighting. Check deck mix and game count when comparing runs.
 

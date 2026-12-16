@@ -342,7 +342,7 @@ WindBot Worker 在多局间复用只读运行资源，每局启动独立的机�
 |---|---|---|
 | 采到了数据，PPO 也用上了吗？ | `Performance/Rollout_Steps_Per_Second`、`PPO_Update/Effective_Epochs` | 对手配比和机器相近时，采集速度持平或上升表示吞吐保持。有效 epoch 持续为零时，查看本轮 KL、非有限批次和实际优化器更新数 |
 | 策略表现有改善吗？ | `WindBot_Mirror/WinRate`、`WindBot_Pool/WinRate` 与各自的 `Games` | 在同一模式、执行器和先后手下按完成局数汇总。多轮提升且固定发牌评测也改善，才有较强的棋力证据。自对局胜率在一半附近很常见 |
-| 对手风格预测有用吗？ | `Opponent_Style_Current/Heldout_Nonmirror_MSE_Gain`、`Heldout_Nonmirror_Games`、`Policy_FiLM_Strength` | 每十轮比较一次非镜像留出局。局数充足且增益持续为正，说明预测优于参考均值。再看 Text 里的空输入对照，确认卡片线索有用。强度只对应旧版对手调制 |
+| 对手风格预测有用吗？ | `Opponent_Style_Current/Heldout_Nonmirror_MSE_Gain`、`Heldout_Nonmirror_Games`、`Policy_FiLM_Strength` | 每十轮比较一次非镜像留出局。局数充足且增益持续为正，说明预测优于参考均值。再看 Text 里的空输入对照，确认卡片线索有用。系数 0.25 表示预测可用，是否在某步生效还取决于可见证据。用 `Opponent_Opening` 比较各组局数和胜率 |
 
 <a id="ppo-更新控制3130"></a>
 

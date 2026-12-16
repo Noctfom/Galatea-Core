@@ -328,6 +328,92 @@ def _evidence_card_codes(vocabulary):
     return (0,) * FIRST_CARD_TOKEN_ID + tuple(vocabulary.cards)
 
 
+@lru_cache(maxsize=2)
+def _evidence_card_metadata(vocabulary, catalog):
+    """按词表和静态卡库快照缓存元数据，不跨模型缓存学习所得的向量"""
+    from card_reader import model_card_metadata
+    from game_constants import CardType
+
+    rows = []
+    # 复用单次批量读取的原始卡库字段，避免每次加载模型都逐张查询
+    for card in catalog:
+        token = vocabulary.cards.get(card.code)
+        if token is None or not card.type or card.type & CardType.TOKEN:
+            continue
+        race, attribute, families = model_card_metadata(card.race, card.attribute, card.setcodes)
+        rows.append((token, race, attribute, *families))
+    return torch.tensor(rows, dtype=torch.long, device='cpu').reshape(-1, 7)
+
+
+class OpponentEvidenceTable(nn.Module):
+    """在轮次间刷新逐卡表示，固定形状的策略前向只读取本席证据"""
+
+    def __init__(self, vocab_size: int, width: int):
+        super().__init__()
+        self.initialized = False
+        self.register_buffer('valid_token', torch.zeros(vocab_size, dtype=torch.long), persistent=False)
+        self.register_buffer('features', torch.zeros(vocab_size, width, dtype=torch.float32), persistent=False)
+
+    @torch.no_grad()
+    @torch.autocast('cpu', enabled=False)
+    @torch.autocast('cuda', enabled=False)
+    def refresh(self, model):
+        """用本轮参数分批重算特征，保留 CUDA 图已捕获的缓冲区地址"""
+        from card_reader import card_db
+        from card_vocab import get_default_card_vocabulary
+
+        vocabulary = get_default_card_vocabulary()
+        if model.card_vocab_hash != vocabulary.vocabulary_hash or self.features.shape[0] != vocabulary.capacity:
+            raise ValueError('当前模型与对手可见卡片的精确词表不匹配')
+        cards = _evidence_card_metadata(vocabulary, card_db.get_announcement_catalog()).to(self.features.device)
+        self.valid_token.zero_()
+        self.features.zero_()
+        self.initialized = True
+        if not cards.numel():
+            return
+        for chunk in cards.split(1024):
+            ids = chunk[:, 0]
+            vectors = model.deck_card_features(ids, chunk[:, 1], chunk[:, 2], chunk[:, 3:])
+            self.valid_token.index_copy_(0, ids, ids)
+            self.features.index_copy_(0, ids, vectors.float())
+
+    def _pool(self, codes, mask):
+        # 先屏蔽本席不可见和越界的卡号，再将衍生物、缺卡与保留编号归零
+        tokens = torch.where(mask & codes.gt(0) & codes.lt(self.valid_token.shape[0]), codes, 0)
+        ordered = self.valid_token[tokens].sort(dim=1).values
+        previous = torch.cat((torch.zeros_like(ordered[:, :1]), ordered[:, :-1]), dim=1)
+        distinct = ordered.ne(previous)
+        ids = torch.where(distinct, ordered, 0)
+        count = distinct.sum(dim=1, keepdim=True).float()
+        if torch.onnx.is_in_onnx_export():
+            total = F.embedding(ids, self.features).sum(dim=1)
+        else:
+            # 直接按行累加，避免 PPO 构造整批卡片槽的三维特征张量
+            total = F.embedding_bag(ids, self.features, mode='sum')
+        return total / count.clamp_min(1), count
+
+    @torch.no_grad()
+    @torch.autocast('cpu', enabled=False)
+    @torch.autocast('cuda', enabled=False)
+    def forward(self, batch):
+        """同一组内只保留不同卡名，三组均值及种数与独立监督路径一致"""
+        from public_observation import HAND_MEMORY_KIND
+
+        owned = batch['padding_mask'].bool() & batch['card_owner_role'].eq(2)
+        deck = (batch['known_deck_flags'][:, 1].long() & 1).ne(0)
+        memory = batch['current_context_mask'].bool() & batch['current_context_kind'].eq(HAND_MEMORY_KIND)
+        subtype = batch['current_context_subtype']
+        codes = batch['current_context_code'].long()
+        original, n_original = self._pool(batch['card_idx'].long(), owned)
+        held, n_held = self._pool(
+            torch.cat((batch['known_deck_idx'][:, 1].long(), codes), dim=1),
+            torch.cat((deck, memory & subtype.eq(1)), dim=1),
+        )
+        possible, n_possible = self._pool(codes, memory & subtype.eq(2))
+        counts = torch.cat((n_original, n_held, n_possible), dim=1)
+        return torch.cat((original, held, possible, counts.log1p()), dim=1)
+
+
 @torch.no_grad()
 @torch.autocast('cpu', enabled=False)
 @torch.autocast('cuda', enabled=False)
@@ -341,6 +427,11 @@ def encode_opponent_evidence(model, batch):
     vocabulary = get_default_card_vocabulary()
     if model.card_vocab_hash != vocabulary.vocabulary_hash:
         raise ValueError('当前模型与对手可见卡片的精确词表不匹配')
+    opening = getattr(model, 'opponent_opening', None)
+    if opening is not None and opening.evidence.initialized:
+        # 局后拟合和竞技评分与策略查同一份表，旧检查点仍可按需计算逐卡特征
+        device = opening.evidence.features.device
+        return opening.evidence({key: batch[key].to(device) for key in OPPONENT_EVIDENCE_KEYS})
     codes = _evidence_card_codes(vocabulary)
     rows = opponent_evidence_groups(batch)
     device = model.card_embed.weight.device
@@ -436,7 +527,7 @@ def encode_current_opening_styles(model, profiles, *, batch_size=16):
         static = registry.export()
         batch = {key: static[key.removeprefix('deck_')].to(device)
                  for key in DECK_PROFILE_STATIC_OBSERVATION_KEYS}
-        # 完整对手牌表只作为监督与回放对照，使用和己方开局完全相同的编码入口
+        # 监督、回放对照与训练真值组都用己方开局编码入口，常规策略不接收完整对手牌表
         styles = model.encode_self_opening_style(batch)
         styles = styles.to(device='cpu', dtype=torch.float32)
         if not torch.isfinite(styles).all():

@@ -33,7 +33,8 @@ from protocol_schema import (
     opponent_film_version,
     self_style_version,
 )
-from deck_encoder import DeckCardFeatures, DeckEncoder, OpponentStylePredictor, SelfDeckStyles
+from deck_encoder import DeckCardFeatures, DeckEncoder, OpponentEvidenceTable, OpponentStylePredictor, SelfDeckStyles
+from deck_protocol import OPPONENT_EVIDENCE_MODE
 from event_encoder import EventHistoryEncoder
 from public_context_encoder import PublicContextEncoder
 from auxiliary_heads import StructuredAuxiliaryHeads, scale_auxiliary_backbone_gradient
@@ -401,6 +402,45 @@ class SelfOpeningStyle(nn.Module):
         return self.state_proj(opening_style), self.plan_proj(plan_input)
 
 
+class OpponentOpeningStyle(SelfOpeningStyle):
+    """对手与己方开局画像使用独立参数，在相同位置汇合"""
+
+    SCALE = 0.25
+
+    def __init__(self, width, n_layers, vocab_size):
+        super().__init__(width, n_layers)
+        self.predictor = OpponentStylePredictor(width, input_mode=OPPONENT_EVIDENCE_MODE).requires_grad_(False)
+        self.evidence = OpponentEvidenceTable(vocab_size, width)
+        self.register_buffer('enabled', torch.ones((), dtype=torch.float32))
+        self.register_buffer('ready', torch.zeros((), dtype=torch.float32))
+        # 仅训练器可开启真值对照，普通推理和导出不接受私有输入
+        self.allow_training_override = False
+
+    @torch.no_grad()
+    def install_predictor(self, state_dict):
+        """只在轮次边界原位更新，保持采集和 PPO 复算所用的预测器一致"""
+        self.predictor.load_state_dict(state_dict, strict=True)
+        self.ready.fill_(1)
+
+    def inactive_projection_parameters(self):
+        if self.enabled.item():
+            return ()
+        return tuple(p for p in self.parameters() if p.requires_grad)
+
+    @torch.no_grad()
+    def estimate(self, batch):
+        features = self.evidence(batch)
+        predicted = self.predictor(features)
+        available = features[:, -3:].gt(0).any(dim=-1, keepdim=True) & self.ready.gt(0)
+        if self.allow_training_override and 'opponent_opening_override' in batch:
+            override = batch['opponent_opening_override']
+            oracle = override[:, :1].eq(1)
+            predicted = torch.where(oracle, override[:, 1:].float(), predicted)
+            available = available | oracle
+        active = available & self.enabled.gt(0)
+        return torch.where(active, predicted, torch.zeros_like(predicted)), active
+
+
 class OpponentPolicyFiLM(nn.Module):
     """用可见局面预测的对手风格弱调制策略意图"""
 
@@ -731,12 +771,21 @@ class GalateaNet(DeckCardFeatures, nn.Module):
             CandidateSetScorer(self.d_model) if candidate_context_version(config) else None
         )
         self.opponent_policy_film = (
-            OpponentPolicyFiLM(self.d_model) if opponent_film_version(config) else None
+            OpponentPolicyFiLM(self.d_model) if opponent_film_version(config) == 1 else None
         )
         self.subseries = SubseriesEncoder(self.d_model, self.d_sem)
         self.opening_style = (
             SelfOpeningStyle(self.d_model, self.n_layers) if self_style_version(config) else None
         )
+        self.opponent_opening = (
+            OpponentOpeningStyle(self.d_model, self.n_layers, self.vocab_size)
+            if opponent_film_version(config) == 2 else None
+        )
+
+    def refresh_opponent_evidence(self):
+        """装载权重或完成一轮更新后重建可见卡片缓存"""
+        if self.opponent_opening is not None:
+            self.opponent_opening.evidence.refresh(self)
 
     @staticmethod
     def _mask_features(masks, bits, embedding):
@@ -994,6 +1043,8 @@ class GalateaNet(DeckCardFeatures, nn.Module):
         deck_film_mask,
         opening_style=None,
         profile_valid=None,
+        opponent_style=None,
+        opponent_active=None,
     ):
         """全局、当前和开局分别生成调制量，合并后统一限制幅度"""
         global_film = self.global_film_gen(global_context)
@@ -1011,6 +1062,12 @@ class GalateaNet(DeckCardFeatures, nn.Module):
             combined = combined + torch.tanh(self.opening_style.film_gate) * (
                 raw * enabled.reshape(-1, 1, 1, 1, 1)
             )
+        if self.opponent_opening is not None and opponent_style is not None:
+            branch = self.opponent_opening
+            # 无证据时连同生成器偏置一起关闭，对照局同时关闭双方的构筑调制
+            active = (mask * opponent_active.to(mask.dtype)).reshape(-1, 1, 1, 1, 1)
+            raw = branch.film_gen(opponent_style)
+            combined = combined + branch.SCALE * torch.tanh(branch.film_gate) * torch.tanh(raw) * active
         return FILM_MAX_AMPLITUDE * torch.tanh(combined)
 
     def forward(
@@ -1035,6 +1092,13 @@ class GalateaNet(DeckCardFeatures, nn.Module):
             profile_valid = batch_dict['deck_profile_mask'].bool().any(dim=1)
             opening_state, opening_plan = self.opening_style(self_opening_style, auxiliary_backbone_scale)
             style_state = self_current_style + opening_state
+        opponent_style = opponent_active = None
+        if self.opponent_opening is not None:
+            branch = self.opponent_opening
+            opponent_style, opponent_active = branch.estimate(batch_dict)
+            state, plan = branch(opponent_style, auxiliary_backbone_scale)
+            style_state = style_state + branch.SCALE * torch.tanh(state)
+            opening_plan = opening_plan + branch.SCALE * torch.tanh(plan)
         film_context = torch.cat(
             [batch_dict['global'], phase_context],
             dim=-1,
@@ -1045,6 +1109,8 @@ class GalateaNet(DeckCardFeatures, nn.Module):
             batch_dict['deck_film_mask'],
             self_opening_style,
             profile_valid,
+            opponent_style,
+            opponent_active,
         )
 
         # 物理基础感知

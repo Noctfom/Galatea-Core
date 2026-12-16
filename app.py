@@ -326,7 +326,7 @@ def render_arena_deck_source(prefix, catalog, allow_follow=False):
 # ==========================================
 # 🚀 全局版本控制与智能探测器
 # ==========================================
-LOCAL_VERSION = "3.19.4"  # 当前本地版本号
+LOCAL_VERSION = "3.19.5"  # 当前本地版本号
 REMOTE_VERSION_URL = "https://raw.githubusercontent.com/Noctfom/Galatea-Core/main/version.txt"
 
 @st.cache_data(ttl=10800, show_spinner=False) # 缓存 3 小时，绝不拖慢用户启动速度
@@ -756,8 +756,8 @@ def render_training_runtime():
                 'Gamma / GAE lambda': f"{config.get('gamma')} / {config.get('gae_lambda')}",
                 'Entropy / Clip': f"{config.get('entropy')} / {config.get('clip_eps')}",
                 'PPO epochs / Target KL': f"{config.get('ppo_epochs')} / {config.get('target_kl')}",
-                _('允许使用旧版对手调制', 'Allow legacy opponent conditioning'): config.get('opponent_style_film', '—'),
-                _('旧版对手调制实际强度（0 为关闭）', 'Legacy conditioning strength (0 = off)'): config.get('opponent_style_film_strength', '—'),
+                _('使用对手开局风格', 'Use opponent opening style'): config.get('opponent_style_film', '—'),
+                _('对手开局风格系数（0 为关闭）', 'Opponent opening coefficient (0 = off)'): config.get('opponent_style_film_strength', '—'),
                 'ONNX / compile / CUDA Graph': f"{config.get('onnx')} / {config.get('compile')} / {config.get('inference_cuda_graph')}",
                 _('中央搬运布局', 'Central transfer layout'): config.get('inference_transport'),
                 _('卡组目录', 'Deck directory'): config.get('deck_dir'), _('保存目录', 'Save directory'): config.get('save_dir'),
@@ -1592,14 +1592,14 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
                 )
         
             style_modes = {
-                'inherit': _('沿用检查点开关（新模型无调制）', 'Inherit checkpoint setting (new models start at zero)'),
-                'enable': _('允许使用检查点已有的调制', 'Allow conditioning saved in the checkpoint'),
-                'disable': _('关闭旧版对手调制', 'Disable legacy opponent conditioning'),
+                'inherit': _('沿用检查点开关（新模型默认开启）', 'Inherit checkpoint setting (on for new models)'),
+                'enable': _('使用预测并抽取真值对照局', 'Use predictions and sample oracle games'),
+                'disable': _('仅训练预测头，关闭对手调制和真值局', 'Train predictor only, disable conditioning and oracle games'),
             }
-            style_mode = st.selectbox(_('旧版对手风格调制', 'Legacy opponent style conditioning'), list(style_modes),
+            style_mode = st.selectbox(_('对手开局风格调制', 'Opponent opening style conditioning'), list(style_modes),
                 format_func=style_modes.get, key='training_opponent_style_film',
-                help=_('新预测头独立学习，只用于评估和回放。若检查点已保存旧版预测器和非零调制强度，沿用它们可保留原有出招方式。训练期间暂停自动替换预测器和调整强度。新模型或强度为 0 的模型即使允许也不会启用调制。',
-                       'The new predictor learns independently for evaluation and replay. Allow conditioning to keep a checkpoint’s deployed predictor and nonzero strength. Both stay fixed during training. This setting has no effect on new models or checkpoints with zero strength.'))
+                help=_('开启后每局抽一次。85% 使用本席可见卡片预测，10% 关闭双方构筑对学习席的分层 FiLM，仍保留共享状态和规划输入，5% 给学习席真实对手开局风格并单列胜率。三组都训练。对手系数固定为 0.25，预测头未训练或没有可见证据时跳过预测调制。关闭可用于比较完全不使用对手风格的策略。',
+                       'Each game draws one group. 85% use visible-card predictions. 10% disable layered deck FiLM on the learning seat but retain shared state and planning inputs. 5% give that seat the true opposing opening style and report wins separately. All train. The coefficient is 0.25. Predictions need a trained head and visible evidence. Disable to train without any opponent conditioning.'))
 
         # --- 高级开关 ---
         st.write(_("⚡ 高级开关", "⚡ Advanced Toggles"))

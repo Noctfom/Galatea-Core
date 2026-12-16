@@ -356,6 +356,9 @@ def split_training_parameter_groups(network):
         opening_style = getattr(base_network, 'opening_style', None)
         if opening_style is not None:
             planning_parameters.extend(opening_style.plan_proj.parameters())
+        opponent = getattr(base_network, 'opponent_opening', None)
+        if opponent is not None:
+            planning_parameters.extend(opponent.plan_proj.parameters())
     planning_parameter_ids = {
         id(parameter) for parameter in planning_parameters
     }
@@ -940,6 +943,10 @@ class PPOTrainer:
             restore_model_state_strict(self.agent.net, resume_checkpoint)
         if not self.opponent_style_film and self.agent.net.opponent_policy_film is not None:
             self.agent.net.opponent_policy_film.strength.zero_()
+        opening = getattr(self.agent.net, 'opponent_opening', None)
+        if opening is not None:
+            opening.enabled.fill_(float(self.opponent_style_film))
+            opening.allow_training_override = self.opponent_style_film
 
         (
             self.base_parameters,
@@ -1148,6 +1155,9 @@ class PPOTrainer:
             name: (shape, getattr(torch, dtype))
             for name, (shape, dtype) in PUBLIC_INPUT_SPECS.items()
         })
+        if opening is not None and self.opponent_style_film:
+            # 真值局逐行保存采集时的向量，PPO 各轮复算不重新编码对手牌表
+            input_specs['opponent_opening_override'] = ((self.agent.net.d_model + 1,), torch.float32)
         self.input_specs = input_specs
 
         print("🧠 [Shared Memory] 正在开辟高带宽零拷贝多进程超导通道...")
@@ -1343,6 +1353,9 @@ class PPOTrainer:
         model = getattr(self.agent.net, '_orig_mod', self.agent.net)
         reference_decks = learner.reference_decks if learner is not None else []
         started = time.perf_counter()
+        opening = getattr(model, 'opponent_opening', None)
+        if opening is not None:
+            model.refresh_opponent_evidence()
         targets = encode_current_opening_styles(model, [*catalog.profiles, *reference_decks])
         target_time = time.perf_counter() - started
         previous = [targets[p.profile_id] for p in reference_decks if p.profile_id in targets]
@@ -1368,7 +1381,7 @@ class PPOTrainer:
         for name in OpponentStyleLearner.SCOPES:
             metrics[f'{name}_Rows'] = 0
         film = getattr(model, 'opponent_policy_film', None)
-        if film is not None:
+        if film is not None or opening is not None:
             metrics.update(Policy_FiLM_Evaluated=0, Policy_FiLM_Published=0)
         if save_round:
             metrics['Heldout_Games'] = 0
@@ -1386,11 +1399,17 @@ class PPOTrainer:
             metrics.update(Observed_States=len(states), Fit_Games=samples['episode'][~heldout].unique().numel(),
                            Fit_Decks=samples['target_indices'][~heldout].unique().numel())
             heldout_positions = heldout.nonzero().flatten()
+            previous_steps = learner.update_steps
             metrics.update(learner.fit(states, samples, (~heldout).nonzero().flatten(),
                                        heldout_positions, reference, catalog))
+            if opening is not None and learner.update_steps > previous_steps:
+                opening.install_predictor(learner.head.state_dict())
+                metrics['Policy_FiLM_Published'] = 1
             metrics['Evidence_Rows'] = int(states[:, -3:].ne(0).any(dim=-1).sum())
-        # 既有策略快照依赖场面表示，不能从独立的卡片预测头发布或调整强度
-        if film is not None:
+        # 留出误差只作诊断，不改变下轮的调制系数
+        if opening is not None:
+            metrics['Policy_FiLM_Strength'] = opening.SCALE * opening.enabled.item() * opening.ready.item()
+        elif film is not None:
             metrics['Policy_FiLM_Strength'] = film.strength.item()
         metrics['Update_Steps'] = learner.update_steps if learner is not None else 0
         elapsed = time.perf_counter() - started
@@ -1464,11 +1483,31 @@ class PPOTrainer:
         self.train_step = int(checkpoint['train_step'])
         print(f"✅ 恢复成功! Iter: {self.iteration} | Train_Step: {self.train_step}")
 
+    def _write_opening_metrics(self, records):
+        """按有效终局合并各 Worker 的分组计数，无样本的组只写局数"""
+        totals = {'normal': {}, 'no_film': {}, 'oracle': {}}
+        for record in records:
+            for arm, sources in record.items():
+                for source, counts in sources.items():
+                    row = totals[arm].setdefault(source, dict(games=0, wins=0, draws=0))
+                    for key in row:
+                        row[key] += counts[key]
+        for arm, label in (('normal', 'Predicted'), ('no_film', 'NoDeckFiLM'), ('oracle', 'Oracle')):
+            groups = totals[arm].values()
+            count = sum(row['games'] for row in groups)
+            self.writer.add_scalar(f'Opponent_Opening/{label}_Games', count, self.iteration)
+            if count:
+                wins = sum(row['wins'] for row in groups)
+                self.writer.add_scalar(f'Opponent_Opening/{label}_WinRate', wins / count, self.iteration)
+        payload = json.dumps(totals, sort_keys=True, indent=2)
+        self.writer.add_text('Opponent_Style_Details/Opening_Groups', f'```json\n{payload}\n```', self.iteration)
+
     def _write_windbot_metrics(self, records):
         """按可信完成局记录胜率，异常与截断分开计数"""
         if getattr(self, 'windbot_training', None) is None:
             return
-        completed = [row for row in records if row['completed'] and not row['aborted']]
+        completed = [row for row in records if row['completed'] and not row['aborted']
+                     and row.get('opening_arm') != 'oracle']
         if completed:
             self.writer.add_scalar('League_Opponent/WindBot',
                 sum(row['win'] for row in completed) / len(completed), self.iteration)
@@ -1531,7 +1570,7 @@ class PPOTrainer:
         """发布实际生效配置，CLI和WebUI启动的训练使用同一状态入口"""
         self.runtime_monitor = monitor
         windbot = self.windbot_training or {}
-        film = getattr(self.agent.net, 'opponent_policy_film', None)
+        opening = getattr(self.agent.net, 'opponent_opening', None)
         self.runtime_config = {
             'model_prefix': self.model_prefix, 'model_id': self.model_id,
             'resume_source': self.resume_source_record,
@@ -1546,7 +1585,7 @@ class PPOTrainer:
             'optimizer_learning_rates': [float(group['lr']) for group in self.optimizer.param_groups],
             'onnx': self.use_onnx, 'compile': self.enable_compile,
             'opponent_style_film': self.opponent_style_film,
-            'opponent_style_film_strength': film.strength.item() if film is not None else 0.0,
+            'opponent_style_film_strength': opening.SCALE * opening.enabled.item() if opening is not None else 0.0,
             'inference_cuda_graph': self.inference_cuda_graph, 'inference_transport': self.inference_transport,
             'allocation_mode': self.collection_allocation, 'league_weights': dict(self.league_weights),
             'sample_quota_supported': True,
@@ -1894,6 +1933,7 @@ class PPOTrainer:
 
         ## 统计先后手胜率的全局计数器
         t_stats = {k: 0 for k in [
+            'oracle_games',
             'wins_all_first', 'games_all_first', 'wins_all_second', 'games_all_second',
             'wins_self_first', 'games_self_first', 'wins_self_second', 'games_self_second',
             'wins_hist', 'games_hist', 'wins_rule', 'games_rule','deadlocks', 'timeouts', 'draws',
@@ -1903,6 +1943,7 @@ class PPOTrainer:
         t_deck_stats = {}
         all_match_records = []
         windbot_records = []
+        opening_records = []
 
         cursor = 0
 
@@ -1943,6 +1984,8 @@ class PPOTrainer:
                 # 极速自动累加所有字段
                 for k in t_stats.keys():
                     t_stats[k] += data.get(f'stats_{k}', np.array([0]))[0]
+                if 'opponent_opening_stats' in data:
+                    opening_records.append(data['opponent_opening_stats'])
 
                 # 提取卡组雷达数据并聚合
                 for record in data.get('deck_records', []):
@@ -2041,7 +2084,9 @@ class PPOTrainer:
                 print(f"❌ 读取/合并文件 {f} 失败: {e}") # 拒绝静默报错
 
         self._write_windbot_metrics(windbot_records)
-        self._write_windbot_history(windbot_records)
+        self._write_windbot_history([r for r in windbot_records if r.get('opening_arm') != 'oracle'])
+        if opening_records:
+            self._write_opening_metrics(opening_records)
         self.collection_phase_seconds['merge'] = time.monotonic() - phase_start
         self._finish_collection_metrics(accepted_counts, cursor)
         if cursor == 0:
@@ -2059,26 +2104,32 @@ class PPOTrainer:
             print(f"⏳ 截断对局: 步数上限 {t_stats['truncated_step_limit']} | "
                   f"Worker预算 {t_stats['truncated_worker_budget']} | 每局仅计一次")
         
-        # 计算并写入胜率图表
-        # 绘图面板分类排版
-        def safe_div(w, g): return w / max(1, g)
-        
-        # 1. 总体大盘 (League_Overall)
-        self.writer.add_scalar("League_Overall/WinRate_Total", safe_div(t_stats['wins_all_first'] + t_stats['wins_all_second'], t_stats['games_all_first'] + t_stats['games_all_second']), self.iteration)
-        self.writer.add_scalar("League_Overall/WinRate_First", safe_div(t_stats['wins_all_first'], t_stats['games_all_first']), self.iteration)
-        self.writer.add_scalar("League_Overall/WinRate_Second", safe_div(t_stats['wins_all_second'], t_stats['games_all_second']), self.iteration)
+        # 真值局剔除后可能只剩空组，跳过该组避免写入虚假的零胜率
+        all_games = t_stats['games_all_first'] + t_stats['games_all_second']
+        if all_games:
+            wins = t_stats['wins_all_first'] + t_stats['wins_all_second']
+            self.writer.add_scalar("League_Overall/WinRate_Total", wins / all_games, self.iteration)
+        if t_stats['games_all_first']:
+            self.writer.add_scalar("League_Overall/WinRate_First", t_stats['wins_all_first'] / t_stats['games_all_first'], self.iteration)
+        if t_stats['games_all_second']:
+            self.writer.add_scalar("League_Overall/WinRate_Second", t_stats['wins_all_second'] / t_stats['games_all_second'], self.iteration)
 
-        # 2. 内战水平 (League_Self) - 注：由于是打自己，这个理应无限逼近 50%
-        self.writer.add_scalar("League_Self/WinRate_Total", safe_div(t_stats['wins_self_first'] + t_stats['wins_self_second'], t_stats['games_self_first'] + t_stats['games_self_second']), self.iteration)
-        self.writer.add_scalar("League_Self/WinRate_First", safe_div(t_stats['wins_self_first'], t_stats['games_self_first']), self.iteration)
-        self.writer.add_scalar("League_Self/WinRate_Second", safe_div(t_stats['wins_self_second'], t_stats['games_self_second']), self.iteration)
+        self_games = t_stats['games_self_first'] + t_stats['games_self_second']
+        if self_games:
+            wins = t_stats['wins_self_first'] + t_stats['wins_self_second']
+            self.writer.add_scalar("League_Self/WinRate_Total", wins / self_games, self.iteration)
+        if t_stats['games_self_first']:
+            self.writer.add_scalar("League_Self/WinRate_First", t_stats['wins_self_first'] / t_stats['games_self_first'], self.iteration)
+        if t_stats['games_self_second']:
+            self.writer.add_scalar("League_Self/WinRate_Second", t_stats['wins_self_second'] / t_stats['games_self_second'], self.iteration)
 
-        # 3. 外战水平 (League_Opponent) - 展现真实统治力的地方！
-        self.writer.add_scalar("League_Opponent/Historical_AI", safe_div(t_stats['wins_hist'], t_stats['games_hist']), self.iteration)
-        self.writer.add_scalar("League_Opponent/RuleBot", safe_div(t_stats['wins_rule'], t_stats['games_rule']), self.iteration)
+        if t_stats['games_hist']:
+            self.writer.add_scalar("League_Opponent/Historical_AI", t_stats['wins_hist'] / t_stats['games_hist'], self.iteration)
+        if t_stats['games_rule']:
+            self.writer.add_scalar("League_Opponent/RuleBot", t_stats['wins_rule'] / t_stats['games_rule'], self.iteration)
         
         # 新增：废局率雷达 (占总对局的百分比)
-        total_games = max(1, t_stats['games_all_first'] + t_stats['games_all_second'])
+        total_games = max(1, all_games + t_stats['oracle_games'])
         self.writer.add_scalar("Rollout/Deadlock_Rate", t_stats['deadlocks'] / total_games, self.iteration)
         self.writer.add_scalar("Rollout/Timeout_Rate", t_stats['timeouts'] / total_games, self.iteration)
         self.writer.add_scalar("Rollout/Draw_Rate", t_stats['draws'] / total_games, self.iteration)
@@ -2214,9 +2265,35 @@ class PPOTrainer:
                                     encode_inference_error(previous_request_id, "SUPERSEDED"),
                                 ]
                             )
-                        else:
+                        if metadata and 'opening_profile' in metadata:
+                            # 整局只在开局编码一次，不将对手牌表排入动作推理批次
+                            if previous is not None:
+                                requests.remove(wid)
+                                del pending_requests[wid]
+                                value_only_requests.discard(wid)
+                                diagnostic_received.pop(wid, None)
+                                diagnostic_metadata.pop(wid, None)
+                            profile = metadata['opening_profile']
+                            try:
+                                with inference_lock:
+                                    slot = shared_buffers[wid]['opponent_opening_override']
+                                    encoded = encode_current_opening_styles(self.agent.net, [profile])
+                                    style = encoded[profile.profile_id]
+                                    if style.shape != slot[1:].shape or not torch.isfinite(style).all():
+                                        raise ValueError('对手开局向量无效')
+                                    slot[1:].copy_(style)
+                                    slot[0] = 1
+                            except (KeyError, ValueError, RuntimeError) as exc:
+                                print(f'⚠️ [Worker {wid}] 对手开局向量编码失败 {type(exc).__name__}')
+                                socket.send_multipart([addr, b'', encode_inference_error(request_id, "INVALID_OPENING")])
+                                return
+                            if shared_response_ids is not None:
+                                shared_response_ids[wid].fill_(request_id)
+                            last_completed_request_ids[wid] = request_id
+                            socket.send_multipart([addr, b'', encode_inference_success(request_id)])
+                            return
+                        if previous is None:
                             requests.append(wid)
-
                         pending_requests[wid] = (request_id, addr)
                         value_only_requests.discard(wid)
                         if metadata and metadata.get('value_only'):
@@ -2384,7 +2461,7 @@ class PPOTrainer:
         cpu_returns = self.merged_memory['return'][:total_steps]
         cpu_advantages = self.merged_memory['advantage'][:total_steps]
         base_network = getattr(self.agent.net, '_orig_mod', self.agent.net)
-        film = getattr(base_network, 'opponent_policy_film', None)
+        film = getattr(base_network, 'opponent_opening', None) or getattr(base_network, 'opponent_policy_film', None)
         inactive_film_parameters = film.inactive_projection_parameters() if film is not None else ()
         use_auxiliary_heads = hasattr(base_network, 'auxiliary_heads')
         if use_auxiliary_heads and 'aux' not in self.merged_memory:
@@ -3093,9 +3170,11 @@ class PPOTrainer:
             from galatea_net import GalateaNet
             export_net = GalateaNet(self.net_config).cpu().eval()
             export_net.load_state_dict(clean_state, strict=True)
+            export_net.refresh_opponent_evidence()
             
             # 提取 Dummy Dict 
-            dummy_dict = {k: v[0:1].clone().cpu() for k, v in self.pinned_batch_buffers.items()}
+            dummy_dict = {k: v[0:1].clone().cpu() for k, v in self.pinned_batch_buffers.items()
+                          if k != 'opponent_opening_override'}
             keys = list(dummy_dict.keys())
             flat_inputs = tuple(dummy_dict[k] for k in keys)
             

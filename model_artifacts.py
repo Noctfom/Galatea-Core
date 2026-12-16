@@ -672,6 +672,7 @@ def _onnx_update_examples(network):
     import torch
     from feature_encoder import GalateaEncoder
     from gamestate import DuelState
+    from public_observation import HAND_MEMORY_KIND
 
     empty = GalateaEncoder().encode(DuelState((), (), (), ()).get_snapshot(), player_id=0)
     empty['card_idx'][:, 0] = 1
@@ -718,6 +719,14 @@ def _onnx_update_examples(network):
         batch['current_context_value'][:, 0, :2] = torch.tensor([245, 1], dtype=torch.uint8)
         batch['current_context_location'][:, 2] = torch.tensor([2, 3, 1, 1], dtype=torch.uint8)
         batch['current_context_code'][:, 2] = tokens[0]
+        # 导出时同时覆盖对手公开卡、已知牌库与确定或可能在手的公开记忆
+        batch['card_owner_role'][:, :count] = 2
+        batch['known_deck_flags'][:, 1, 0] = 1
+        batch['known_deck_idx'][:, 1, 0] = tokens[0]
+        batch['current_context_mask'][:, 3:5] = True
+        batch['current_context_kind'][:, 3:5] = HAND_MEMORY_KIND
+        batch['current_context_subtype'][:, 3:5] = torch.tensor([1, 2], dtype=torch.uint8)
+        batch['current_context_code'][:, 3:5] = tokens[-2:]
         examples.append(batch)
     return examples
 
@@ -1716,12 +1725,14 @@ def describe_onnx_artifact(
         "external_data": files[1:],
         "status": "complete",
     }
-    for field, (property_key, read, _) in _NETWORK_VERSIONS.items():
+    for field, (property_key, _, _) in _NETWORK_VERSIONS.items():
         tag = properties.get(property_key, '0')
         if not re.fullmatch(r'0|[1-9][0-9]*', tag):
             raise ValueError(f"unsupported ONNX {field}: {tag!r}")
         if tag != '0':
-            record[field] = read({field: int(tag)})
+            record[field] = int(tag)
+    # 新对手分支与自身开局分支配套，须在读齐两个版本后统一校验
+    _network_version_fields(record)
     if validate_manifest:
         _validate_onnx_artifact_manifest(
             graph_path,

@@ -412,8 +412,66 @@ def log_fatal_crash(worker_id, source, msg_type, resp, exc, valid_actions=None):
         # 哪怕发生极端情况的并发踩踏，也静默吞下异常，保证 Worker 能够顺利走完后续的销毁流程
         pass
 
+class EpisodeOpeningCondition:
+    """单局固定学习席的构筑条件，自对局另一席始终只用其可见信息"""
+
+    def __init__(self, roll, slot):
+        self.arm = 'normal'
+        if roll < DECK_FILM_DROPOUT:
+            self.arm = 'no_film'
+        elif slot is not None and roll < 0.15:
+            self.arm = 'oracle'
+        self.slot = slot
+        self.empty = None if slot is None else torch.zeros_like(slot).unsqueeze(0)
+        self.override = None
+
+    def fetch(self, request, profile):
+        """只在真值组开局请求一次，失败时整局回滚，避免混用两种策略条件"""
+        if profile is None:
+            raise InferenceProtocolError('missing opponent opening profile')
+        self.slot.zero_()
+        result = request(self.slot, 'OpeningStyle', opening_profile=profile)
+        if (result.dtype != torch.float32 or result.shape != self.slot.shape
+                or result[0].item() != 1 or not torch.isfinite(result).all()):
+            raise InferenceProtocolError('invalid opponent opening style result')
+        # 请求函数已按响应号复制独立快照，后续清空共享槽不影响这一局
+        self.override = result.unsqueeze(0)
+
+    def apply(self, observation, learner):
+        """在中央推理的两次前向和截断估值中填入相同的条件，逐行动作沿用该输入"""
+        if learner:
+            observation['deck_film_mask'].fill_(self.arm != 'no_film')
+        if self.slot is not None:
+            if learner and self.arm == 'oracle' and self.override is None:
+                raise InferenceProtocolError('missing opponent opening style result')
+            observation['opponent_opening_override'] = self.override if learner and self.arm == 'oracle' else self.empty
+
+
+def record_opening_result(opening_stats, stats, *, arm, source, seat, winner, core_terminal):
+    """只在有提交行时调用，三组对照只计内核终局，常规榜沿用原有分母并排除真值组"""
+    won = winner == seat
+    if opening_stats is not None and core_terminal:
+        group = opening_stats.setdefault(arm, {}).setdefault(source, {'games': 0, 'wins': 0, 'draws': 0})
+        group['games'] += 1
+        group['wins'] += int(won)
+        group['draws'] += int(winner not in (0, 1))
+    if arm == 'oracle':
+        stats['oracle_games'] += 1
+        return
+    order = 'first' if seat == 0 else 'second'
+    keys = [f'all_{order}']
+    if source == 'self':
+        keys.append(f'self_{order}')
+    elif source in ('hist', 'rule'):
+        keys.append(source)
+    for key in keys:
+        stats[f'games_{key}'] += 1
+        stats[f'wins_{key}'] += int(won)
+
+
 def save_worker_rollout(path, columns, steps, *, worker_id, profiles, sources,
-                        stats, rewards, lengths, deck_records, windbot_records, opponent_decks=None):
+                        stats, rewards, lengths, deck_records, windbot_records, opponent_decks=None,
+                        opponent_opening_stats=None):
     """按已提交行原子保存轨迹块，释放大数组后再领取后续任务"""
     batch = {'action': torch.empty(0, dtype=torch.long), 'windbot_records': windbot_records}
     if steps:
@@ -425,6 +483,8 @@ def save_worker_rollout(path, columns, steps, *, worker_id, profiles, sources,
                 batch[group][key] = columns[group].pop(key)[:steps].clone()
         if opponent_decks is not None:
             batch['opponent_decks'] = opponent_decks
+        if opponent_opening_stats is not None:
+            batch['opponent_opening_stats'] = opponent_opening_stats
         batch.update(deck_profiles=profiles, collection_sources=sources, worker_id=worker_id,
                      deck_records=deck_records,
                      avg_rew=torch.tensor([float(np.mean(rewards)) if rewards else 0.0]),
@@ -515,7 +575,7 @@ def worker_process(
     # 高 32 位使用训练轮次，避免新一轮 Worker 的请求号与上一轮重复。
     next_inference_request_id = int(iteration) << 32
 
-    def request_central_result(result_slot, phase, input_fill_ns=0, *, value_only=False):
+    def request_central_result(result_slot, phase, input_fill_ns=0, *, value_only=False, opening_profile=None):
         """请求中心推理；连接异常时重建 Socket，并阻止读取旧共享结果"""
         nonlocal socket, socket_generation, next_inference_request_id
         next_inference_request_id += 1
@@ -533,7 +593,9 @@ def worker_process(
                 result_slot,
                 **({'value_only': True} if value_only else {}),
                 **({'deadline': truncation_started + 15.0} if truncation_started is not None else {}),
-                **({'phase': phase, 'input_fill_ns': input_fill_ns} if inference_profile else {}),
+                **({'opening_profile': opening_profile} if opening_profile is not None else {}),
+                **({'phase': phase, 'input_fill_ns': input_fill_ns}
+                   if inference_profile and opening_profile is None else {}),
             )
         except (zmq.ZMQError, InferenceProtocolError) as exc:
             print(
@@ -690,11 +752,14 @@ def worker_process(
             'wins_hist': 0, 'games_hist': 0,
             'wins_rule': 0, 'games_rule': 0,
             'deadlocks': 0, 'timeouts': 0, 'draws': 0,
+            'oracle_games': 0,
             'truncated_step_limit': 0, 'truncated_worker_budget': 0,
         }
 
         deck_records = []
         windbot_records = []
+        opening_slot = shared_buffers[worker_id].get('opponent_opening_override')
+        opening_stats = {} if opening_slot is not None else None
         reset_failures = 0
         deck_profile_registry = DeckProfileRegistry()
         opponent_decks = OpponentDeckRegistry()
@@ -735,7 +800,7 @@ def worker_process(
         def flush_chunk():
             """只保存完整提交区，已写出的块不受后续任务失败影响"""
             nonlocal columns, rollout_cursor, deck_profile_registry, opponent_decks, chunk_index
-            nonlocal stats, episode_rewards, episode_lens, deck_records, windbot_records
+            nonlocal stats, episode_rewards, episode_lens, deck_records, windbot_records, opening_stats
             steps = rollout_cursor.committed_pos
             if telemetry.ledger is not None:
                 telemetry.end_episode(aborted=True)
@@ -754,6 +819,7 @@ def worker_process(
                 profiles=deck_profile_registry.export() if steps else {}, sources=sources, stats=stats,
                 rewards=episode_rewards, lengths=episode_lens,
                 deck_records=deck_records, windbot_records=windbot_records,
+                opponent_opening_stats=opening_stats,
                 opponent_decks=opponent_decks.export() if steps else None)
             if task_client is not None:
                 task_client.mark_saved()
@@ -762,6 +828,7 @@ def worker_process(
             deck_profile_registry = DeckProfileRegistry()
             opponent_decks = OpponentDeckRegistry()
             stats = dict.fromkeys(stats, 0)
+            opening_stats = {} if opening_slot is not None else None
             episode_rewards, episode_lens, deck_records, windbot_records = [], [], [], []
 
         context = zmq.Context()
@@ -805,10 +872,8 @@ def worker_process(
             train_p_id = random.choice([0, 1])
             opp_p_id = 1 - train_p_id
             ai_is_broken = {0: False, 1: False}
-            # 按整局固定卡组 FiLM 掩码，确保采样 old log-prob 与 PPO 更新完全一致
-            episode_deck_film_enabled = (
-                regularization_rng.random() >= DECK_FILM_DROPOUT
-            )
+            # 同一次抽签保留原有 10% 无调制局，仅支持私有输入的训练再分出 5% 真值局
+            opening = EpisodeOpeningCondition(regularization_rng.random(), opening_slot)
 
             current_turn = 0
             turn_steps = 0
@@ -859,6 +924,7 @@ def worker_process(
                 if opp_type == 'windbot':
                     reset_failures += 1
                     windbot_records.append({'executor': (windbot_entry or {}).get('executor', 'startup'),
+                        'opening_arm': opening.arm,
                         'deck_mode': windbot_deck_mode or '',
                         'level': (windbot_entry or {}).get('level', ''), 'worker_id': worker_id,
                         'completed': False, 'aborted': True, 'win': False, 'model_steps': 0,
@@ -940,7 +1006,16 @@ def worker_process(
 
             loop_visits = DecisionVisits()
 
-            while True:
+            if opening.arm == 'oracle':
+                started = time.monotonic()
+                try:
+                    opening.fetch(request_central_result, opening_profiles[opp_p_id])
+                except Exception as error:
+                    episode_aborted = True
+                    episode_abort_reason = f'opening style request failed: {error}'
+                perf_ledger['t_central'] += time.monotonic() - started
+
+            while not episode_aborted:
                 resp = None  # ✅ 每次循环强制清空上一回合的残骸，防止变量逃逸
                 now = time.monotonic()
                 telemetry.publish(now=now)
@@ -1031,7 +1106,7 @@ def worker_process(
                                 perf_ledger['t_cpp_env'] += time.monotonic() - t_start
                                 t_start = time.monotonic()
                                 observation = agent.encoder.encode(snapshot, player_id=train_p_id)
-                                observation['deck_film_mask'].fill_(episode_deck_film_enabled)
+                                opening.apply(observation, learner=True)
                                 perf_ledger['t_encoder'] += time.monotonic() - t_start
                                 t_start = time.monotonic()
                                 profile_fill_start = time.perf_counter_ns() if inference_profile else 0
@@ -1168,10 +1243,8 @@ def worker_process(
                                     # 📍 桩点 B1：精准分离 Pass 1 的表征生成耗时
                                     t_enc_p1 = time.monotonic()
                                     dict_pass1 = current_agent.encoder.encode(current_snap, player_id=player)
-                                    if is_training_agent:
-                                        dict_pass1['deck_film_mask'].fill_(
-                                            episode_deck_film_enabled
-                                        )
+                                    if is_training_agent or opp_type == 'self':
+                                        opening.apply(dict_pass1, learner=is_training_agent)
                                     perf_ledger['t_encoder'] += (time.monotonic() - t_enc_p1)
                                     
                                     # 📍 桩点 C1：精准分离 Pass 1 的本地推理耗时
@@ -1244,10 +1317,8 @@ def worker_process(
                             t_enc_anchor = time.monotonic()# 计时器2
                             # 修复旧版错写成 agent.encoder 的 Bug，确保能兼容不同权重的对手
                             tensor_dict = current_agent.encoder.encode(current_snap, player_id=player)
-                            if is_training_agent:
-                                tensor_dict['deck_film_mask'].fill_(
-                                    episode_deck_film_enabled
-                                )
+                            if is_training_agent or opp_type == 'self':
+                                opening.apply(tensor_dict, learner=is_training_agent)
                             perf_ledger['t_encoder'] += (time.monotonic() - t_enc_anchor) # 计时器2
                             
                             # 核心防死锁：把在错题本里的选项强制 Mask 掉，迫使 AI 在下次重试时选择“备胎”
@@ -1565,6 +1636,7 @@ def worker_process(
             # 先回收外部进程，再复用原有整局提交与异常回滚
             if windbot_opponent is not None:
                 windbot_record = {'executor': windbot_entry['executor'],
+                    'opening_arm': opening.arm,
                     'deck_mode': windbot_deck_mode,
                     'level': windbot_entry.get('level', ''), 'worker_id': worker_id,
                     'model_seat': train_p_id, 'is_first': train_p_id == 0,
@@ -1680,87 +1752,40 @@ def worker_process(
                             values
                         )
 
-                    if train_p_id == 0:
-                        stats['games_all_first'] += 1
-                        if opp_type == "self":
-                            stats['games_self_first'] += 1
-                    else:
-                        stats['games_all_second'] += 1
-                        if opp_type == "self":
-                            stats['games_self_second'] += 1
-
-                    if opp_type == "hist":
-                        stats['games_hist'] += 1
-                    elif opp_type == "rule":
-                        stats['games_rule'] += 1
-
                     final_reward = 0.0
-
                     if episode_truncated:
                         stats['timeouts'] += 1
                         stats[f'truncated_{truncation_reason}'] += 1
 
-                    if winner != -1 and winner <= 1:
+                    if winner in (0, 1):
                         if winner == train_p_id:
-                            # 赢了！记录对应的胜率
-                            if train_p_id == 0:
-                                stats['wins_all_first'] += 1
-                                if opp_type == "self": 
-                                    stats['wins_self_first'] += 1
-                            else:
-                                stats['wins_all_second'] += 1
-                                if opp_type == "self": 
-                                    stats['wins_self_second'] += 1
-                            my_deck = d1_name if train_p_id == 0 else d2_name
-                            opp_deck = d2_name if train_p_id == 0 else d1_name
-                            deck_records.append({
-                                'env': env_name, 
-                                'my_deck': my_deck, 
-                                'opp_deck': opp_deck, # <--- 记录对手是谁
-                                'is_first': (train_p_id == 0), 
-                                'is_win': True,
-                                'opponent_type': opp_type
-                            })
-                                
-                            if opp_type == "hist": 
-                                stats['wins_hist'] += 1
-                            elif opp_type == "rule": 
-                                stats['wins_rule'] += 1
-                            
-                            turns = brain.turn
                             if ai_is_broken[train_p_id]:
                                 final_reward = -1.0
-                            elif turns <= 50: 
+                            elif brain.turn <= 50:
                                 final_reward = 1.0
-                            else: 
+                            else:
                                 final_reward = 0.05
-                        
-                        elif winner == opp_p_id:
-                            final_reward = -1.0 # 输了
-                            my_deck = d1_name if train_p_id == 0 else d2_name
-                            opp_deck = d2_name if train_p_id == 0 else d1_name
-                            deck_records.append({
-                                'env': env_name, 
-                                'my_deck': my_deck, 
-                                'opp_deck': opp_deck, 
-                                'is_first': (train_p_id == 0), 
-                                'is_win': False,
-                                'opponent_type': opp_type
-                            })
                         else:
-                            stats['draws'] += 1
-                            final_reward = 0.0  # 平局
-                    elif winner == -1:
+                            final_reward = -1.0
+                        if opening.arm != 'oracle':
+                            deck_records.append({
+                                'env': env_name,
+                                'my_deck': d1_name if train_p_id == 0 else d2_name,
+                                'opp_deck': d2_name if train_p_id == 0 else d1_name,
+                                'is_first': train_p_id == 0,
+                                'is_win': winner == train_p_id,
+                                'opponent_type': opp_type,
+                            })
+                    elif winner != -1:
                         # 可信截断没有终局胜负，不伪造平局或额外奖励
-                        final_reward = 0.0
-                    else:
                         stats['draws'] += 1
-                        final_reward = 0.0
                     
                     total_t = perf_ledger['t_cpp_env'] + perf_ledger['t_encoder'] + perf_ledger['t_central'] + perf_ledger['t_local_opponent'] + perf_ledger['t_pass1_cpu'] + perf_ledger['t_rule_bot'] + perf_ledger['t_windbot']
                     safe_t = max(0.0001, total_t)
                     print(f"\n📊 [Worker {worker_id} 审计报告] 单局步数: {perf_ledger['steps']} | 交互总耗时: {total_t:.2f}s")
-                    print(f"对手类型: {opp_type} | 胜负结果: {'截断' if episode_truncated else '胜' if winner == train_p_id else '负' if winner == opp_p_id else '平'} | 最终奖励: {final_reward:.2f}")
+                    label = {'no_film': '关闭构筑 FiLM', 'normal': '常规预测', 'oracle': '真实对手开局构筑'}
+                    arm_info = f' | 学习席: {label[opening.arm]}' if opening_slot is not None else ''
+                    print(f"对手类型: {opp_type} | 胜负结果: {'截断' if episode_truncated else '胜' if winner == train_p_id else '负' if winner == opp_p_id else '平'} | 最终奖励: {final_reward:.2f}{arm_info}")
                     print(f"   ├── 🧱 [环境/底盘] C++执行与解包: {perf_ledger['t_cpp_env']:.2f}s ({perf_ledger['t_cpp_env']/safe_t*100:.1f}%)")
                     print(f"   ├── 📐 [表征/特征] Encoder 矩阵生成: {perf_ledger['t_encoder']:.2f}s ({perf_ledger['t_encoder']/safe_t*100:.1f}%)")
                     print(f"   ├── 📡 [多进程管道] 中央推理往返(含自对局双侧): {perf_ledger['t_central']:.2f}s ({perf_ledger['t_central']/safe_t*100:.1f}%)")
@@ -1812,6 +1837,9 @@ def worker_process(
                         episode_start, episode_end, train_p_id, opening_profiles[opp_p_id]
                     )
                 rollout_cursor.commit_episode(trajectory_length)
+                if trajectory_length:
+                    record_opening_result(opening_stats, stats, arm=opening.arm, source=opp_type,
+                                          seat=train_p_id, winner=winner, core_terminal=core_terminal_received)
                 telemetry.end_episode(trajectory_length, truncated=episode_truncated)
                 if windbot_entry is not None and windbot_records:
                     windbot_records[-1]['accepted_steps'] = trajectory_length
