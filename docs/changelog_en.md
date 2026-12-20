@@ -4,6 +4,27 @@
 
 ---
 
+## [v3.19.9] - 2026-12-21
+
+- Arena and controlled WindBot model players [try untried legal replies](features_en.md#leaf-first-arena-retries) during repeated selection and deselection. Direct Finish and Cancel choices stand
+- Benchmarks record `leaf_first_v3` and still load older results. Fixed-deal WindBot reports count select/unselect changes separately. Training, model inputs and checkpoint formats remain unchanged
+
+## [v3.19.8] - 2026-12-21
+
+- The trainer folds the opponent opening correction into the policy predictor after PPO and the supervised update. The next rollout and its PPO recomputation use the same snapshot. The supervised predictor and its Adam state remain independent
+- Restarting keeps the deployed snapshot while the in-memory sample rebuilds. [Round details](tensorboard_metrics_en.md#12-predicting-opponent-deck-style) show publication and skip reasons
+- Arena recordings prefer the predictor deployed in the PTH. The checkpoint format and ONNX inputs are unchanged
+
+## [v3.19.7] - 2026-12-21
+
+- Every tenth iteration compares the opponent opening predictor, a constant mean and a calibrated prediction on the same visible evidence. The trainer re-encodes earlier samples in memory. The policy keeps the original predictor and the PTH format is unchanged
+- [Two TensorBoard gains](tensorboard_metrics_en.md#12-predicting-opponent-deck-style) separate error reduction relative to the original head from improvement over the mean. Round details include decks absent from the calibration sample
+
+## [v3.19.6] - 2026-12-21
+
+- Training checks available space in the rollout directory. Training stops before updating or saving if a chunk fails to save or merge, the sample count falls below 90% of the target, or fewer than one full minibatch arrives. See [collection and recovery](quickstart_en.md#rollout-integrity)
+- Workers allocate buffers when they receive a game. Merging releases each chunk without forcing a full garbage collection for every file
+
 ## [v3.19.5] - 2026-12-16
 
 - [Opponent opening style](architecture_en.md#predicting-opponent-deck-style-during-play) uses visible cards and independent projections into layered FiLM, shared state and planning with a fixed coefficient of 0.25

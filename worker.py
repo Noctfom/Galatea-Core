@@ -73,6 +73,7 @@ DECISION_MSGS = frozenset(MODEL_ACTION_MSGS) | {132}
 GAMMA = 0.998
 GAE_LAMBDA = DEFAULT_GAE_LAMBDA
 MAX_EPISODE_STEPS = 1500
+ROLLOUT_WRITE_FAILED = 74  # 轨迹块保存失败，区别于普通超时和对局异常
 LONG_GAME_TURN_THRESHOLD = 40
 SINGLE_TURN_DECISION_THRESHOLD = 300
 BACKTRACK_REPEAT_PENALTY_THRESHOLD = 5
@@ -496,15 +497,23 @@ def save_worker_rollout(path, columns, steps, *, worker_id, profiles, sources,
         return
     columns.clear()
     temporary = path + '.tmp'
-    torch.save(batch, temporary)
-    for attempt in range(5):
+    try:
+        torch.save(batch, temporary)
+        for attempt in range(5):
+            try:
+                os.replace(temporary, path)
+                return
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.1)
+    except Exception:
+        # 保留原始错误和已发布的文件，只清理本次未完成的写入
         try:
-            os.replace(temporary, path)
-            break
-        except PermissionError:
-            if attempt == 4:
-                raise
-            time.sleep(0.1)
+            os.remove(temporary)
+        except OSError:
+            pass
+        raise
 
 
 def worker_process(
@@ -620,6 +629,7 @@ def worker_process(
     windbot_opponent = None
     windbot_runtime = None
     task_client = None
+    exit_code = 0
     opponent_cache = {}
     active_opponent_key = None
 
@@ -781,8 +791,6 @@ def worker_process(
                 'return': torch.zeros(max_len, dtype=torch.float32),
                 'advantage': torch.zeros(max_len, dtype=torch.float32)
             }
-            gc.collect()
-        
             for k, v in shared_buffers[worker_id].items():
                 if is_deck_static_observation(k):
                     continue
@@ -791,7 +799,7 @@ def worker_process(
 
             return columns
 
-        columns = allocate_columns()
+        columns = None
         chunk_index = 0
         if collection_tasks is not None:
             task_client = CollectionTaskClient(collection_tasks, None if opp_config.get('_quota_idle') else opp_config, telemetry,
@@ -799,7 +807,7 @@ def worker_process(
 
         def flush_chunk():
             """只保存完整提交区，已写出的块不受后续任务失败影响"""
-            nonlocal columns, rollout_cursor, deck_profile_registry, opponent_decks, chunk_index
+            nonlocal columns, rollout_cursor, deck_profile_registry, opponent_decks, chunk_index, exit_code
             nonlocal stats, episode_rewards, episode_lens, deck_records, windbot_records, opening_stats
             steps = rollout_cursor.committed_pos
             if telemetry.ledger is not None:
@@ -815,12 +823,18 @@ def worker_process(
             path = (rollout_chunk_path(iteration, worker_id, collection_token, chunk_index,
                     accepted_source_steps(sources, steps)) if task_client is not None else
                     f'tmp_rollout_iter_{iteration}_worker_{worker_id}.pt')
-            save_worker_rollout(path, columns, steps, worker_id=worker_id,
-                profiles=deck_profile_registry.export() if steps else {}, sources=sources, stats=stats,
-                rewards=episode_rewards, lengths=episode_lens,
-                deck_records=deck_records, windbot_records=windbot_records,
-                opponent_opening_stats=opening_stats,
-                opponent_decks=opponent_decks.export() if steps else None)
+            try:
+                save_worker_rollout(path, columns, steps, worker_id=worker_id,
+                    profiles=deck_profile_registry.export() if steps else {}, sources=sources, stats=stats,
+                    rewards=episode_rewards, lengths=episode_lens,
+                    deck_records=deck_records, windbot_records=windbot_records,
+                    opponent_opening_stats=opening_stats,
+                    opponent_decks=opponent_decks.export() if steps else None)
+            except Exception:
+                # torch.save 也可能将底层写入失败包装成 RuntimeError
+                exit_code = ROLLOUT_WRITE_FAILED
+                raise
+            columns = None
             if task_client is not None:
                 task_client.mark_saved()
             chunk_index += 1
@@ -848,7 +862,6 @@ def worker_process(
             if task_client is not None:
                 if rollout_cursor.collected_steps >= target_steps:
                     flush_chunk()
-                    columns = allocate_columns()
                 next_config = task_client.next_task()
                 if next_config is None:
                     break
@@ -856,6 +869,10 @@ def worker_process(
             else:
                 episode_opp_config, force_rule_episode = select_episode_opponent_config(
                     opp_config, forced_rule_games_remaining)
+
+            # 确认有下一局才分配轨迹池，空闲或刚写完最后一块的 Worker 无需再申请
+            if columns is None:
+                columns = allocate_columns()
 
             perf_ledger = {
                 'steps': 0,
@@ -1809,19 +1826,6 @@ def worker_process(
                     complete_rollout_advantages(traj, final_reward, gamma, gae_lambda,
                                                 bootstrap_value if episode_truncated else 0.0)
 
-                    # 终极内存防爆：预分配连续内存，告别 list 与 torch.cat
-                    if 'columns' not in locals():
-                        # 预先分配足够的空间 (目标步数 + 最大单局步数容错)
-                        max_len = target_steps + MAX_EPISODE_STEPS + 100
-                        columns = {
-                            'obs': {}, 
-                            'action': torch.zeros(max_len, dtype=torch.long),
-                            'log_prob': torch.zeros(max_len, dtype=torch.float16),
-                            'return': torch.zeros(max_len, dtype=torch.float16),
-                            'advantage': torch.zeros(max_len, dtype=torch.float16)
-                        }
-                        ptr = 0 # 内存写入指针
-                    
                     for i, t_data in enumerate(traj):
                         idx = rollout_cursor.episode_start_pos + i
                         columns['action'][idx] = t_data['action']
@@ -1854,10 +1858,12 @@ def worker_process(
                 if stop_worker_after_episode:
                     break
 
-        flush_chunk()
+        if columns is not None:
+            flush_chunk()
         return
 
     except Exception as e:
+        exit_code = exit_code or 1
         # 打印具体的异常名称，MemoryError 不再隐形
         print(f"Worker {worker_id} Died: [{type(e).__name__}] {e}")
         import traceback
@@ -1882,50 +1888,24 @@ def worker_process(
         # [内存安全清理] 显式释放所有大型张量，防止 Windows 内存泄漏
         # =========================================================================
         try:
-            # 1. 清理静态内存池 columns
-            if 'columns' in dir():
-                if columns is not None:
-                    # 先清理 obs 字典内的所有张量
-                    if 'obs' in columns and columns['obs']:
-                        for k in list(columns['obs'].keys()):
-                            columns['obs'][k] = None
-                        columns['obs'].clear()
-                    if 'aux' in columns and columns['aux']:
-                        for k in list(columns['aux'].keys()):
-                            columns['aux'][k] = None
-                        columns['aux'].clear()
-                    # 清理外层张量
-                    for k in list(columns.keys()):
-                        columns[k] = None
-                    columns.clear()
-            
-            # 2. 清理 game_buffer
+            # 释放轨迹列
+            columns = None
+
+            # 释放局内缓存
             if 'game_buffer' in dir() and game_buffer is not None:
                 for k in list(game_buffer.keys()):
                     if game_buffer[k]:
                         game_buffer[k].clear()
                 game_buffer.clear()
             
-            # 3. 清理 batch_data (如果存在)
-            if 'batch_data' in dir() and batch_data is not None:
-                if 'obs' in batch_data:
-                    for k in list(batch_data['obs'].keys()):
-                        batch_data['obs'][k] = None
-                if 'aux' in batch_data:
-                    for k in list(batch_data['aux'].keys()):
-                        batch_data['aux'][k] = None
-                for k in list(batch_data.keys()):
-                    batch_data[k] = None
-                batch_data = None
-            
-            # 4. 清理历史推理会话与 AI 控制器
+            # 释放历史推理会话与控制器
             ort_session_p1 = None
             if 'agent' in dir() and agent is not None:
                 agent = None
             if 'opp_agent' in dir() and opp_agent is not None:
                 opp_agent = None
             
-            # 5. 强制垃圾回收
+            # 强制垃圾回收
             gc.collect()
             
         except Exception as cleanup_err:
@@ -1945,5 +1925,6 @@ def worker_process(
             task_client.close()
         opponent_cache.clear()
         telemetry.finish()
-        print(f"👋 Worker {worker_id} 任务圆满完成，强制释放内存...")
-        os._exit(0)
+        if not exit_code:
+            print(f"👋 Worker {worker_id} 采集结束，释放内存")
+        os._exit(exit_code)

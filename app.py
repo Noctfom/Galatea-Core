@@ -326,7 +326,7 @@ def render_arena_deck_source(prefix, catalog, allow_follow=False):
 # ==========================================
 # 🚀 全局版本控制与智能探测器
 # ==========================================
-LOCAL_VERSION = "3.19.5"  # 当前本地版本号
+LOCAL_VERSION = "3.19.9"  # 当前本地版本号
 REMOTE_VERSION_URL = "https://raw.githubusercontent.com/Noctfom/Galatea-Core/main/version.txt"
 
 @st.cache_data(ttl=10800, show_spinner=False) # 缓存 3 小时，绝不拖慢用户启动速度
@@ -1531,7 +1531,7 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
             t_timeout = st.number_input(_("超时强杀 (Timeout/s)", "Collection Timeout"), 
                                         value=st.session_state.ui_cache['t_timeout'], step=10, 
                                         key="widget_t_timeout", on_change=cache_val, args=('t_timeout',),
-                                        help=_("单个 Worker 采集数据的最长等待时间，防止进程僵死。", "Max time to wait for a worker to collect data."))
+                                        help=_("采集等待上限（秒）。超时后按已保存的轨迹合并。总步数低于目标的 90% 或不足一个小批次时，训练会停止。频繁超时可增大此值或减小总经验池。", "Collection time limit in seconds. On timeout, saved chunks are merged. Training stops below 90% of the target or one full minibatch. Increase this limit or reduce Batch Size for frequent timeouts."))
         with col_r3:
             t_mini = st.number_input(_("切片大小 (Mini Batch)", "Mini Batch"),
                                     value=st.session_state.ui_cache['t_mini'], step=64,
@@ -2356,6 +2356,7 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
                                 _('模型决策', 'Model decisions'): item['audit'].get('model_decisions', 0),
                                 _('回退干预', 'Interventions'): item['audit'].get('interventions', 0),
                                 _('末端仅试一次', 'Leaf tried once'): item['audit'].get('single_leaf_interventions', 0),
+                                _('选卡循环改选', 'Select/unselect changes'): item['audit'].get('type26_changes'),
                                 _('实际改选次数', 'Greedy choice changes'): item['audit'].get('greedy_choices_changed', 0),
                                 _('每千次决策的干预', 'Interventions per 1,000 decisions'): item['interventions_per_1000'],
                                 _('每千次贪心决策的改选', 'Changes per 1,000 greedy decisions'): item['greedy_changes_per_1000']})

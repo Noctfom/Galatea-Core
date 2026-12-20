@@ -34,6 +34,10 @@ class AiBot:
 
     def load_model(self, path, expected_model_id=None, *, record_evaluations=False):
         """严格加载当前检查点，并可核验联盟训练要求的模型 UUID"""
+        # 重用同一控制器时，读取失败也不能沿用上一份录像预测头
+        self.opponent_style_predictor = None
+        self.opponent_style_input_mode = None
+        self.opponent_style_load_error = False
         if not os.path.exists(path):
             print(f"⚠️ 模型文件不存在: {path}")
             return False
@@ -62,19 +66,23 @@ class AiBot:
             self.net = GalateaNet(saved_config).to(self.device)
             restore_model_state_strict(self.net, checkpoint)
             self.net.eval()
-            self.opponent_style_predictor = None
-            self.opponent_style_input_mode = None
-            self.opponent_style_load_error = False
             if record_evaluations:
                 from checkpoint_utils import current_opponent_style_predictor
                 from deck_encoder import OpponentStylePredictor
                 try:
-                    saved = current_opponent_style_predictor(checkpoint)
-                    if saved is not None and saved['update_steps'] > 0:
-                        head = OpponentStylePredictor(self.net.d_model, input_mode=saved.get('input_mode'))
-                        head.load_state_dict(saved['model_state_dict'], strict=True)
-                        self.opponent_style_predictor = head.to(self.device).eval()
-                        self.opponent_style_input_mode = saved.get('input_mode')
+                    opening = self.net.opponent_opening
+                    if opening is not None and opening.ready.item():
+                        # 录像复用已发布的公开证据预测器，关闭策略调制时仍可独立评分
+                        self.opponent_style_predictor = opening.predictor
+                        self.opponent_style_input_mode = opening.predictor.input_mode
+                    else:
+                        # 旧版或尚未发布快照的模型仍可展示独立监督头的预测
+                        saved = current_opponent_style_predictor(checkpoint)
+                        if saved is not None and saved['update_steps'] > 0:
+                            head = OpponentStylePredictor(self.net.d_model, input_mode=saved.get('input_mode'))
+                            head.load_state_dict(saved['model_state_dict'], strict=True)
+                            self.opponent_style_predictor = head.to(self.device).eval()
+                            self.opponent_style_input_mode = saved.get('input_mode')
                 except (TypeError, ValueError, RuntimeError) as error:
                     self.opponent_style_load_error = True
                     print(f'⚠️ [Arena] 无法读取录像用构筑预测头：{error}')

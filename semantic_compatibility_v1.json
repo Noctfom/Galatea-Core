@@ -101,6 +101,30 @@
         "blocks": "source_role_name_order_v1"
       },
       "code_dimension": 384
+    },
+    "f78b9c6ffb028d8a45f69ecdc9f41cde158527cf69d8a6da2698c3b9fea22b74": {
+      "format_version": 1,
+      "semantic_lookup_hash": "f78b9c6ffb028d8a45f69ecdc9f41cde158527cf69d8a6da2698c3b9fea22b74",
+      "card_vocab_hash": "72dd9cfbd8078eeed239ea9fdbbc195f196f38c75f0e80e8734cd443ff031b6e",
+      "card_count": 15250,
+      "category_count": 2225,
+      "category_prefix_hash": "aa71e91a85767cc6884a2b221d5aa8cbcc87625fc1f4c0eeee362fa12961fe71",
+      "requirement_count": 128,
+      "requirement_prefix_hash": "cc332bb81c9a5e75bd7b31d30123a2d50bd95091ac5e75d33d6fca88c3cd7802",
+      "encoder": {
+        "name": "all-MiniLM-L6-v2",
+        "revision": "1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
+        "dimension": 384,
+        "fingerprint": "5bacd20a5635182c87c58dde6e0f5e516c95bd7e5d61f5dfb16cac2aede25348"
+      },
+      "policy": {
+        "version": 1,
+        "max_tokens": 256,
+        "overlap_tokens": 32,
+        "aggregation": "new_token_weighted_mean_l2",
+        "blocks": "source_role_name_order_v1"
+      },
+      "code_dimension": 384
     }
   },
   "category_to_index": {

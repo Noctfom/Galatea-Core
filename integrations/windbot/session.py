@@ -57,7 +57,7 @@ def run_controlled_duel(*, executor, runtime=None, mono=None, opponent_executor=
     from gamestate import DuelState
     from core_message_protocol import is_empty_chain_prompt
     from trajectory_ingest import LinkCaptureWriter, prepare_canonical_decision_snapshot
-    from model_versus import (ArenaBranchRetry, resolve_arena_policy, select_arena_action_index,
+    from model_versus import (ArenaBranchRetry, resolve_arena_policy,
                               report_arena_branch_retry)
     import numpy as np
     import rule_bot
@@ -235,8 +235,10 @@ def run_controlled_duel(*, executor, runtime=None, mono=None, opponent_executor=
                         for peer in peers.values():
                             peer.check_idle()
                         if is_empty_chain_prompt(kind, message[1:]):
+                            retry_policy.end_selection()
                             response = -1
                         elif actor in peers:
+                            retry_policy.end_selection()
                             if expert_sink is not None and kind in MODEL_ACTION_MSGS:
                                 expert_snapshot = prepare_canonical_decision_snapshot(interpreter, env, message, rng)
                             response = peers[actor].respond(message, env)
@@ -266,18 +268,14 @@ def run_controlled_duel(*, executor, runtime=None, mono=None, opponent_executor=
                             visible_prompt = project_selection_payload(kind, message[1:], interpreter.brain.selection_candidate_code)
                             report_arena_branch_retry(retry_policy.enter(state_key, payload=visible_prompt))
                             count = min(len(snapshot.valid_actions), logits.shape[-1])
-                            selected, exhausted = select_arena_action_index(logits[0, :count], set(),
-                                retry_policy.bans.get(state_key, set()),
-                                loop_counts=retry_policy.visits.counts_for(state_key),
+                            selected, _ = retry_policy.select_and_record(
+                                state_key, snapshot, logits[0, :count],
                                 policy_mode=policy_mode, temperature=temperature)
-                            if exhausted:
-                                retry_policy.release_current(state_key)
-                            retry_policy.record(state_key, snapshot, selected, logits[0, :count],
-                                policy_mode=policy_mode, soft_exhausted=exhausted)
                             if logger:
                                 probabilities = torch.softmax(logits[0] / (temperature or 1.0), dim=-1).cpu()
                             response = bot._pack_response(snapshot.valid_actions[selected], kind, message[1:])
                         else:
+                            retry_policy.end_selection()
                             rule_bot.sync_valid_actions(interpreter.brain.current_valid_actions)
                             response = rule_bot.get_rule_decision(actor, kind, message, interpreter.brain)
                         raw_response = gate.submit(ResponseSubmission(request.session_id, request.request_id, actor, response))

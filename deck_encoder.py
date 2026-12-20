@@ -395,6 +395,21 @@ class OpponentEvidenceTable(nn.Module):
     @torch.no_grad()
     @torch.autocast('cpu', enabled=False)
     @torch.autocast('cuda', enabled=False)
+    def encode_visible_groups(self, rows):
+        """按当轮逐卡表重算历史可见卡名组，不保留旧模型的特征或手牌位置"""
+        pooled, counts = [], []
+        for group in zip(*rows):
+            width = max(1, max(map(len, group)))
+            codes = torch.tensor([ids + (0,) * (width - len(ids)) for ids in group],
+                                 dtype=torch.long, device=self.features.device)
+            vectors, count = self._pool(codes, codes.gt(0))
+            pooled.append(vectors)
+            counts.append(count)
+        return torch.cat((*pooled, torch.cat(counts, dim=1).log1p()), dim=1)
+
+    @torch.no_grad()
+    @torch.autocast('cpu', enabled=False)
+    @torch.autocast('cuda', enabled=False)
     def forward(self, batch):
         """同一组内只保留不同卡名，三组均值及种数与独立监督路径一致"""
         from public_observation import HAND_MEMORY_KIND

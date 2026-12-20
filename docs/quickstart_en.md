@@ -318,6 +318,14 @@ shortfalls and initial/participating/current workers. A worker may participate i
 Low-share sources get at least one game; games are not sliced to hit exact quotas. Empty history falls back to
 self-play. At zero RuleBot share, one valid RuleBot game is still added with all its samples, except at 100% WindBot.
 
+<a id="rollout-integrity"></a>
+
+**Collection and recovery**
+
+Both allocation modes require at least 90% of the rollout target and one full minibatch after merging. A 65,536-step target with a 512-step minibatch requires 58,983 accepted steps. Individual sources may fall short, and complete games can exceed their targets.
+
+Before workers start, the trainer estimates disk space for the target number of rollout rows. Allow extra space in the working directory for complete games, file metadata and logs, plus room for checkpoints in the model directory. If space is insufficient, a chunk fails to save or merge, or too few rows arrive, training stops before updating or saving that iteration. Check free space and worker logs. For frequent timeouts, increase `timeout` or reduce `batch_size`, then resume from the last successful checkpoint.
+
 Each worker reuses its environment and at most one historical-model runtime during the iteration. Complete episodes are committed in chunks. PPO begins after all workers finish. Claiming each game has a small CPU messaging cost.
 
 With ONNX export enabled, compatible historical opponents can reuse a state computation between two scoring passes. The historical ONNX entry in the episode log reports reuse counts. The cache uses CPU memory. A changed state triggers a fresh calculation. [Historical opponent state reuse](architecture_en.md#historical-opponent-state-reuse)

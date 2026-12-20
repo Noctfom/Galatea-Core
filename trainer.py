@@ -51,7 +51,7 @@ from ppo_control import (
     policy_shift_statistics,
 )
 from galatea_env import GalateaEnv
-from worker import worker_process
+from worker import ROLLOUT_WRITE_FAILED, worker_process
 from rollout_cursor import (
     COLLECTION_SOURCES, COLLECTION_SLOT_SIZE,
     summarize_collection_slots, accepted_source_steps, SampleQuotaScheduler, saved_collection_counts,
@@ -109,7 +109,7 @@ from deck_trajectory import (
 )
 from deck_encoder import (
     OPPONENT_EVIDENCE_KEYS, OPPONENT_EVIDENCE_MODE, OpponentStylePredictor,
-    encode_current_opening_styles, encode_opponent_evidence,
+    encode_current_opening_styles, encode_opponent_evidence, opponent_evidence_groups,
 )
 from deck_protocol import DECK_PROTOCOL_FORMAT_VERSION, DeckProfile, MAX_DECK_PROFILE_ENTRIES
 from inference_protocol import (
@@ -172,6 +172,164 @@ WORKER_PROCESS_COMMIT_RESERVE_BYTES = 2 * 1024**3
 TRAINER_COMMIT_SAFETY_BYTES = 2 * 1024**3
 
 
+class OpponentStyleCalibration:
+    """用前两轮可见证据校准策略快照，保留监督头与优化器的原始坐标"""
+
+    MAX_GAMES = 128
+    MAX_POINTS = 3
+    RIDGE = 0.1
+
+    def __init__(self):
+        self.history = {}
+
+    @staticmethod
+    def _weights(episodes):
+        """先对同一局的有效时点取平均，再对各局取平均"""
+        _, groups, counts = episodes.unique(return_inverse=True, return_counts=True)
+        return counts[groups].double().reciprocal() / len(counts)
+
+    @classmethod
+    def fit(cls, predictions, targets, episodes):
+        """用历史局的原头输出和监督目标分别求中心，只对中心化差值拟合岭回归"""
+        weights = cls._weights(episodes)
+        x, y = predictions.double(), targets.double()
+        # 常数目标减去加权均值后可能残留舍入误差，不能据此发布仅输出偏置的预测器
+        if torch.equal(y, y[:1].expand_as(y)):
+            return None
+        x_mean, y_mean = weights @ x, weights @ y
+        x, y = x - x_mean, y - y_mean
+        cov = (x.T * weights) @ x
+        energy = cov.trace()
+        if not torch.isfinite(energy) or energy <= 1e-16 or not torch.isfinite(y).all():
+            return None
+        # 按预测总方差归一，保持换一套向量尺度时的正则比例
+        cov.diagonal().add_(cls.RIDGE * energy)
+        factor, info = torch.linalg.cholesky_ex(cov)
+        if info.item():
+            return None
+        matrix = torch.cholesky_solve((x.T * weights) @ y, factor)
+        if torch.isfinite(matrix).all() and matrix.any():
+            return x_mean, y_mean, matrix
+        return None
+
+    @staticmethod
+    def _fold_output(head, fit):
+        """把行向量的仿射校准折入线性层副本，不改动独立监督头或其动量"""
+        x_mean, center, matrix = fit
+        state = head.state_dict()
+        weight, bias = state['layers.2.weight'], state['layers.2.bias']
+        adjusted_weight = (matrix.T @ weight.cpu().double()).to(weight.dtype)
+        adjusted_bias = (center + (bias.cpu().double() - x_mean) @ matrix).to(bias.dtype)
+        if (not torch.isfinite(adjusted_weight).all() or not adjusted_weight.any()
+                or not torch.isfinite(adjusted_bias).all()):
+            return None
+        state['layers.2.weight'] = adjusted_weight.to(weight.device)
+        state['layers.2.bias'] = adjusted_bias.to(bias.device)
+        return state
+
+    @staticmethod
+    def _evenly_spaced(items, limit):
+        if len(items) <= limit:
+            return items
+        return [items[(2 * i + 1) * len(items) // (2 * limit)] for i in range(limit)]
+
+    def _remember(self, iteration, samples, positions, observations, catalog):
+        """只保留代表性拟合局的可见卡名组和独立监督牌表，避免引用跨轮复用的轨迹池"""
+        training = ~samples['heldout'] & torch.isin(samples['episode'], samples['reference_episodes'])
+        selected = positions[training[positions]]
+        by_game = {}
+        for episode, row in zip(samples['episode'][selected].tolist(), samples['rows'][selected].tolist()):
+            by_game.setdefault(episode, []).append(row)
+        profiles, games, rows = [], [], []
+        for episode in self._evenly_spaced(list(by_game), self.MAX_GAMES):
+            points = self._evenly_spaced(by_game[episode], self.MAX_POINTS)
+            games.extend([len(profiles)] * len(points))
+            profiles.append(catalog.profiles[catalog.episodes[episode][3]])
+            rows.extend(points)
+        if rows:
+            visible = opponent_evidence_groups({key: observations[key][rows] for key in OPPONENT_EVIDENCE_KEYS})
+            self.history[iteration] = (profiles, games, visible)
+        return {'Calibration_Saved_Games': len(profiles), 'Calibration_Saved_Rows': len(rows)}
+
+    @torch.no_grad()
+    def publish(self, iteration, model, head, samples, states, observations, catalog, targets, reference):
+        """先取出严格早于本轮的样本，校准成功后原位发布，评分不参与发布选择"""
+        present = states[:, -3:].gt(0).any(dim=-1)
+        positions = (present & samples['mirror'].eq(0)).nonzero().flatten()
+        profiles, games, visible = [], [], []
+        previous = [self.history[i] for i in (iteration - 2, iteration - 1) if i in self.history]
+        for decks, indices, groups in previous:
+            games.extend(len(profiles) + i for i in indices)
+            profiles.extend(decks)
+            visible.extend(groups)
+        self.history = {k: v for k, v in self.history.items() if k == iteration - 1}
+        known = {p.profile_id for p in profiles}
+        metrics = {'Calibration_Fit_Rounds': len(previous), 'Calibration_Fit_Games': len(profiles),
+                   'Calibration_Fit_Rows': len(games), 'Calibration_Fit_Decks': len(known)}
+        metrics.update(self._remember(iteration, samples, positions, observations, catalog))
+        if len(known) < 2:
+            metrics['Calibration_Skipped_Insufficient_History'] = 1
+            return metrics
+
+        # 当轮权重已更新，旧的预测向量和目标向量均不可直接复用
+        missing = {p.profile_id: p for p in profiles if p.profile_id not in targets}
+        current = dict(targets)
+        if missing:
+            current.update(encode_current_opening_styles(model, list(missing.values())))
+        if not known.issubset(current):
+            metrics['Calibration_Skipped_Missing_Target'] = 1
+            return metrics
+        y = torch.stack([current[p.profile_id] for p in profiles])[games]
+        table = model.opponent_opening.evidence
+        batches = [head(table.encode_visible_groups(visible[i:i + 128])).cpu()
+                   for i in range(0, len(visible), 128)]
+        fit = self.fit(torch.cat(batches), y, torch.tensor(games))
+        state = self._fold_output(head, fit) if fit is not None else None
+        if state is None:
+            metrics['Calibration_Skipped_Invalid_Fit'] = 1
+            return metrics
+
+        opening = model.opponent_opening
+        opening.install_predictor(state)
+        metrics.update(Calibration_Published=1, Policy_FiLM_Published=1)
+        if iteration % 10 == 0:
+            test = positions[samples['heldout'][positions]]
+            metrics.update(Calibration_Rows=len(test), Calibration_Games=samples['episode'][test].unique().numel())
+            if len(test):
+                # 直接测量下一轮会用的实际快照，评分失败不能撤销已完成的发布
+                try:
+                    inputs = states[test].to(table.features.device)
+                    raw = head(inputs).cpu().double()
+                    calibrated = opening.predictor(inputs).cpu().double()
+                    metrics.update(self._score(test, samples, catalog, known, raw, fit[1], calibrated, reference))
+                except torch.cuda.OutOfMemoryError:
+                    metrics['Calibration_Score_Skipped_OOM'] = 1
+        return metrics
+
+    def _score(self, test, samples, catalog, known, raw, center, calibrated, reference):
+        """原头、中心和已发布快照共用同一批留出时点"""
+        truth = samples['targets'][samples['target_indices'][test]].double()
+        if not all(torch.isfinite(t).all() for t in (raw, calibrated, truth)):
+            return {'Calibration_Score_Skipped_Nonfinite': 1}
+        episodes = samples['episode'][test]
+        unseen = torch.tensor([catalog.profiles[catalog.episodes[i][3]].profile_id not in known
+                               for i in episodes.tolist()])
+        metrics = {'Calibration_Unseen_Games': episodes[unseen].unique().numel()}
+        for prefix, mask in (('Calibration', torch.ones_like(unseen)), ('Calibration_Unseen', unseen)):
+            if not mask.any():
+                continue
+            weights = self._weights(episodes[mask])
+            for name, value in (('Raw', raw), ('Center', center), ('Adjusted', calibrated),
+                                ('Reference', reference)):
+                if value is not None:
+                    err = (truth - value).square().mean(dim=1)
+                    metrics[f'{prefix}_{name}_MSE'] = (weights @ err[mask]).item()
+            for name in ('Raw', 'Center'):
+                metrics[f'{prefix}_Gain_Over_{name}'] = (
+                    metrics[f'{prefix}_{name}_MSE'] - metrics[f'{prefix}_Adjusted_MSE'])
+        return metrics
+
+
 class OpponentStyleLearner:
     """只用本席可见的对手卡片线索回归同一模型的开局构筑向量"""
 
@@ -184,6 +342,7 @@ class OpponentStyleLearner:
         self.optimizer = optim.Adam(self.head.parameters(), lr=1e-3)
         self.update_steps = 0
         self.reference_decks = []
+        self.calibration = OpponentStyleCalibration()
         if saved is not None:
             self.head.load_state_dict(saved['model_state_dict'], strict=True)
             if 'optimizer_state_dict' in saved:
@@ -422,6 +581,43 @@ def get_windows_commit_status():
             (int(info.CommitLimit) - int(info.CommitTotal)) * page_size,
         ),
     }
+
+
+def check_rollout_space(buffer, target_steps):
+    """按实际落盘的张量估算本轮轨迹所需空间，不预分配文件"""
+    # 每步另存画像索引、动作和三个 float32 标量，静态画像按块去重
+    row_bytes = 4 + 8 + 3 * 4 + AUXILIARY_TARGET_BYTES_PER_STEP
+    row_bytes += sum(t.numel() * t.element_size() for key, t in buffer.items()
+                     if not is_deck_static_observation(key))
+    required = row_bytes * target_steps
+    try:
+        free = psutil.disk_usage('.').free
+    except OSError as error:
+        print(f'⚠️ 无法读取轨迹目录剩余空间，继续采集并检查写入结果，{error}')
+        return
+    if free < required:
+        raise RuntimeError(
+            f'轨迹目录 {os.getcwd()} 可用 {free / 1024**3:.2f} GiB，'
+            f'本轮 {target_steps} 步轨迹张量预计需要 {required / 1024**3:.2f} GiB，'
+            '请释放空间或降低总经验池大小后再启动')
+
+
+def check_rollout_size(iteration, steps, target, mini_batch):
+    """整局收尾允许超额和少量欠额，严重缺失时不能用残批更新或存档"""
+    minimum = max(mini_batch, math.ceil(target * 0.9))
+    if (steps or 0) < minimum:
+        raise RuntimeError(
+            f'第 {iteration} 轮仅合并 {steps or 0}/{target} 步，至少需要 {minimum} 步'
+            '（目标的 90% 且够一个小批次），已停止训练，本轮未更新或存档。'
+            '请检查磁盘空间、Worker 日志及采集超时设置，从最近有效检查点接续')
+
+
+def _remove_rollout(path):
+    """清理本轮临时轨迹，避免清理失败掩盖原始错误"""
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError as error:
+        print(f'⚠️ 无法清理临时轨迹 {path}，{error}')
 
 
 def estimate_rollout_commit_requirement(
@@ -1339,6 +1535,7 @@ class PPOTrainer:
     def _log_opponent_style_metrics(self, metrics):
         """常用指标写入标量面板，完整记录按轮保存在同一事件文件的文本面板"""
         for key in ('All_MSE', 'Heldout_Nonmirror_MSE_Gain', 'Heldout_Nonmirror_Games',
+                    'Calibration_Gain_Over_Raw', 'Calibration_Gain_Over_Center',
                     'Distinct_Deck_Dispersion', 'Policy_FiLM_Strength', 'Update_Steps'):
             if key in metrics:
                 self.writer.add_scalar(f'Opponent_Style_Current/{key}', metrics[key], self.iteration)
@@ -1383,6 +1580,8 @@ class PPOTrainer:
         film = getattr(model, 'opponent_policy_film', None)
         if film is not None or opening is not None:
             metrics.update(Policy_FiLM_Evaluated=0, Policy_FiLM_Published=0)
+        if opening is not None:
+            metrics.update(Calibration_Published=0, Policy_Predictor_Ready_At_Start=int(opening.ready.item()))
         if save_round:
             metrics['Heldout_Games'] = 0
             metrics['Heldout_Nonmirror_Games'] = 0
@@ -1403,8 +1602,15 @@ class PPOTrainer:
             metrics.update(learner.fit(states, samples, (~heldout).nonzero().flatten(),
                                        heldout_positions, reference, catalog))
             if opening is not None and learner.update_steps > previous_steps:
-                opening.install_predictor(learner.head.state_dict())
-                metrics['Policy_FiLM_Published'] = 1
+                # 只在本轮更新结束后替换策略快照，无有效校准时沿用既有权重与就绪状态
+                calibration_start = time.perf_counter()
+                try:
+                    metrics.update(learner.calibration.publish(
+                        self.iteration, model, learner.head, samples, states,
+                        self.merged_memory['obs'], catalog, targets, reference))
+                except torch.cuda.OutOfMemoryError:
+                    metrics['Calibration_Skipped_OOM'] = 1
+                metrics['Calibration_Seconds'] = time.perf_counter() - calibration_start
             metrics['Evidence_Rows'] = int(states[:, -3:].ne(0).any(dim=-1).sum())
         # 留出误差只作诊断，不改变下轮的调制系数
         if opening is not None:
@@ -1706,6 +1912,8 @@ class PPOTrainer:
             pending.discard(worker_id)
 
     def collect_rollouts(self):
+        if self.shared_buffers:
+            check_rollout_space(self.shared_buffers[0], self.update_timesteps)
         self.opponent_deck_catalog = OpponentDeckCatalog()
         graph_runner = getattr(self, 'inference_graph', None)
         if graph_runner is not None:
@@ -1812,6 +2020,7 @@ class PPOTrainer:
 
         # Worker异常或主进程取消时，也要回收其外部对手
         processes = []
+        write_failures = set()
         try:
             collection_deadline = time.monotonic() + self.worker_timeout - 30.0
             for i in range(self.num_workers):
@@ -1839,10 +2048,16 @@ class PPOTrainer:
             start_wait = time.monotonic()
             self.collection_phase_seconds['worker_startup'] = start_wait - phase_start
             while time.monotonic() - start_wait < self.worker_timeout:
-                active_workers = [i for i, p in enumerate(processes) if p.is_alive()]
-                for i in range(len(processes)):
-                    if i not in active_workers:
-                        self._collection_ended_at.setdefault(i, time.monotonic())
+                active_workers = []
+                for i, p in enumerate(processes):
+                    if p.is_alive():
+                        active_workers.append(i)
+                    elif i not in self._collection_ended_at:
+                        self._collection_ended_at[i] = time.monotonic()
+                        if p.exitcode == ROLLOUT_WRITE_FAILED:
+                            write_failures.add(i)
+                if write_failures:
+                    break
                 if quota_mode:
                     self._service_collection_tasks(connections, pending, active_workers, config_for_source)
                 self._publish_collection_progress(active_workers)
@@ -1857,6 +2072,8 @@ class PPOTrainer:
                     print(f'⏳ [Trainer] Worker未完成采集，正在终止并回收进程')
                     p.terminate()
                 p.join(timeout=5.0)
+                if p.exitcode == ROLLOUT_WRITE_FAILED:
+                    write_failures.add(i)
                 self._collection_ended_at.setdefault(i, time.monotonic())
                 try:
                     p.close()
@@ -1879,13 +2096,8 @@ class PPOTrainer:
         self._publish_collection_progress(force=True)
         accepted_counts = dict.fromkeys(COLLECTION_SOURCES, 0)
         
-        orphan_tmps = glob.glob(f"tmp_rollout_iter_{self.iteration}_worker_*.pt.tmp")
-        for f in orphan_tmps:
-            try:
-                os.remove(f)
-                print(f"🧹 [清理] 已回收被强制截断的临时残骸: {f}")
-            except Exception as e:
-                print(f"⚠️ [清理] 无法删除临时残骸 {f}: {e}")
+        for path in glob.glob(f"tmp_rollout_iter_{self.iteration}_worker_*.pt.tmp"):
+            _remove_rollout(path)
 
         # =========================================================================
         # [内存安全回收] 强制等待系统回收 Worker 进程的内存
@@ -1917,6 +2129,12 @@ class PPOTrainer:
                 if os.path.exists(tmp_file):
                     file_list.append(tmp_file)
 
+        if write_failures:
+            for path in file_list:
+                _remove_rollout(path)
+            raise RuntimeError(
+                f'第 {self.iteration} 轮 Worker {sorted(write_failures)} 保存轨迹失败，已停止训练，'
+                f'本轮未更新或存档。请检查 {os.getcwd()} 的磁盘空间、写权限及 Worker 日志')
         if not file_list:
             self._finish_collection_metrics(accepted_counts, 0)
             self.collection_phase_seconds['merge'] = time.monotonic() - phase_start
@@ -1949,13 +2167,13 @@ class PPOTrainer:
 
         # 逐文件加载并直接注入预分配的静态内存池，避免一次性加载全部数据导致内存暴涨
         for i, f in enumerate(file_list):
+            data = None
             try:
                 # 1. 仅将当前 1 个 Worker 的数据加载到物理内存
                 data = torch.load(f, map_location='cpu', weights_only=True)
                 windbot_records.extend(data.get('windbot_records', []))
                 s = data['action'].shape[0]
                 if s == 0:
-                    os.remove(f)
                     continue
                 profile_remap = self.deck_profile_catalog.merge_bundle(
                     data['deck_profiles']
@@ -2033,11 +2251,8 @@ class PPOTrainer:
                     print(f"⚠️ 警告: 采集步数({cursor+s})超过缓冲容量({self.max_buffer_steps})，自动截断！")
                     s = self.max_buffer_steps - cursor
                     if s <= 0: 
-                        del data
-                        for remain_f in file_list[i:]:
-                            try: os.remove(remain_f)
-                            except Exception as e: 
-                                print(f"[trainer]⚠️ 清理残余文件 {remain_f} 失败: {e}")
+                        for remaining in file_list[i + 1:]:
+                            _remove_rollout(remaining)
                         break
 
                 # 5. 零拷贝游标注入
@@ -2072,16 +2287,17 @@ class PPOTrainer:
                         accepted_counts[source] += count
                 except (ValueError, TypeError) as error:
                     print(f'⚠️ 采集来源统计无法归类，已保留有效训练样本: {error}')
-                
-                # 6. 阅后即焚：彻底断开引用，强制回收这几百MB内存，并删掉硬盘文件
-                del data
-                try: os.remove(f)
-                except Exception as e: print(f"[trainer]⚠️ 清理残余文件 {f} 失败: {e}")
 
-                gc.collect()
-                
-            except Exception as e:
-                print(f"❌ 读取/合并文件 {f} 失败: {e}") # 拒绝静默报错
+            except Exception as error:
+                for remaining in file_list[i + 1:]:
+                    _remove_rollout(remaining)
+                raise RuntimeError(
+                    f'第 {self.iteration} 轮轨迹 {f} 读取或合并失败，本轮未更新或存档，{error}'
+                ) from error
+            finally:
+                # 张量随当前块引用释放，避免逐块扫描整个 Python 堆
+                del data
+                _remove_rollout(f)
 
         self._write_windbot_metrics(windbot_records)
         self._write_windbot_history([r for r in windbot_records if r.get('opening_arm') != 'oracle'])
@@ -2182,7 +2398,6 @@ class PPOTrainer:
             except Exception as e:
                 print(f"⚠️ [WebUI] CSV 数据库写入冲突: {e}")
 
-        self.global_step += cursor
         self._report_memory_status("轨迹合并后")
 
         return cursor # 核心改动：不再返回内存大字典，而是返回有效步数
@@ -3014,31 +3229,29 @@ class PPOTrainer:
                     self.iteration,
                 )
 
-            # 2. 优化 (只有当样本足够时才更新)
-            if total_steps is not None and total_steps >= self.mini_batch_size:
-                self._publish_runtime(force=True, phase='updating')
-                policy_update_start = time.monotonic()
-                self.update_policy(total_steps)
-                audit = getattr(self, 'last_ppo_update_audit', None)
-                if audit is not None:
-                    self._publish_runtime(force=True, ppo={'optimizer_updates': audit.optimizer_updates,
-                        'epochs_started': audit.epochs_started, 'requested_epochs': audit.requested_epochs,
-                        'kl_stopped': audit.kl_stopped})
-                self.writer.add_scalar(
-                    'Performance/PPO_Update_Seconds',
-                    time.monotonic() - policy_update_start,
-                    self.iteration,
-                )
-                # 下一轮会从索引 0 覆盖有效前缀，保留固定池可避免 Windows 反复提交/释放大块内存。
-                self.optimizer.zero_grad(set_to_none=True)
-                if self.device.type == 'cuda':
-                    torch.cuda.empty_cache()
-                print("♻️ [内存调度] PPO 静态合并池将跨轮复用，下一轮从头覆盖有效样本区")
-                self._report_memory_status("PPO 更新后")
+            # 确认整轮可用后再累计步数、更新模型和进入存档流程
+            check_rollout_size(self.iteration, total_steps, self.update_timesteps, self.mini_batch_size)
+            self.global_step += total_steps
+            self._publish_runtime(force=True, phase='updating')
+            policy_update_start = time.monotonic()
+            self.update_policy(total_steps)
+            audit = getattr(self, 'last_ppo_update_audit', None)
+            if audit is not None:
+                self._publish_runtime(force=True, ppo={'optimizer_updates': audit.optimizer_updates,
+                    'epochs_started': audit.epochs_started, 'requested_epochs': audit.requested_epochs,
+                    'kl_stopped': audit.kl_stopped})
+            self.writer.add_scalar(
+                'Performance/PPO_Update_Seconds',
+                time.monotonic() - policy_update_start,
+                self.iteration,
+            )
+            # 下一轮覆盖有效前缀，复用静态池以减少 Windows 内存提交开销
+            self.optimizer.zero_grad(set_to_none=True)
+            if self.device.type == 'cuda':
+                torch.cuda.empty_cache()
+            print("♻️ [内存调度] PPO 静态合并池将跨轮复用，下一轮从头覆盖有效样本区")
+            self._report_memory_status("PPO 更新后")
 
-            else:
-                print(f"⚠️ 样本不足 ({total_steps if total_steps else 0} < {self.mini_batch_size})，跳过本轮训练")
-            
             # 3. 保存 (打包保存)
             if self.iteration % 10 == 0:
                 self._publish_runtime(force=True, phase='saving')

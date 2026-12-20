@@ -84,7 +84,7 @@ Semantics: exact tokens → static Lua slots/384D code vectors → trainable pro
 Backbone: numeric/categorical/public relations → Transformer (layered FiLM + SwiGLU)
 Context: 12 chain entries, 8 recent activations, 16 transitions, public hints/known deck positions
 Deck: 8 shared queries → self_opening_style and self_current_style → FiLM / shared state / planner
-Opponent opening estimate: cards visible to the observer → three groups of card features → predictor → training metrics / replay
+Opponent opening estimate: cards visible to the observer → three groups of card features → supervised predictor → calibrated policy snapshot → policy / replay
 Opponent conditioning: predicted opening style → independent projections → layered FiLM / shared state / planner
 Outputs: action-matching policy + value; 128D plan_latent through independent bounded gates
 Training-only: action-conditioned auxiliary heads + goal decoder (not standard ONNX outputs)
@@ -437,13 +437,23 @@ After PPO, the trainer uses the same weights to encode card features and opening
 
 The trainer selects up to 256 games at evenly spaced positions among the accepted game segments with a usable opening deck target. Every tenth iteration, it sets aside about a fifth of this group as whole-game holdouts. It uses additional fitting slots first for opponent decklists missing from the fit, then for other evenly spaced games. Fitting and evaluation together use at most 512 games and 3,072 decision states per iteration. Only fitting games from the original evenly spaced group supply decklists for the next blind reference. [Game selection and budget](../deck_trajectory.py#L314)
 
-Each fitting game contributes the seat’s first committed decision, up to four from decisions 2–64 and up to four from decision 65 onward. The trainer divides each available range into intervals and rotates the sampled position within each interval. Short and truncated games contribute only decisions that occurred. The budget covers every available phase in each selected game before distributing extra points across games in turn. Each game has equal weight in the overall and per-phase errors. Holdout games retain the first decision and one rotating point in each available later phase. [Sampling](../deck_trajectory.py#L383) · [Error weighting](../trainer.py#L212)
+Each fitting game contributes the seat’s first committed decision, up to four from decisions 2–64 and up to four from decision 65 onward. The trainer divides each available range into intervals and rotates the sampled position within each interval. Short and truncated games contribute only decisions that occurred. The budget covers every available phase in each selected game before distributing extra points across games in turn. Each game has equal weight in the overall and per-phase errors. Holdout games retain the first decision and one rotating point in each available later phase. [Sampling](../deck_trajectory.py#L383) · [Error weighting](../trainer.py#L371)
+
+**How a prediction reaches the policy**
+
+At the end of iteration 100, PPO has finished and the independent predictor has taken its supervised step. To [fit the correction](../trainer.py#L175), the trainer re-encodes both visible evidence and complete opening targets from iterations 98 and 99 with the current model. It keeps up to 128 known nonmirror games per iteration from the evenly spaced fitting group, with up to three points per game that contain evidence. Each game has equal weight. Iteration 100 supplies samples for later corrections only. The rolling window stores three groups of visible card IDs and separate supervision lists in process memory.
+
+For a raw row vector `p`, the estimate is `mean_target + (p − mean_prediction) W`. The ridge penalty equals 0.1 times the total weighted prediction variance. The trainer folds this transformation into a copy of the final linear layer and publishes the predictor in the policy. The supervised head and its Adam state keep learning independently. Collection and PPO in iteration 101 share the same snapshot. The policy needs no additional input or per-decision layer.
+
+One prior iteration can suffice if it supplies at least two distinct opponent lists across eligible games. Missing targets, degenerate fits or insufficient history leave the previous predictor weights in place. Resuming restores the deployed predictor from the policy weights and rebuilds the window in memory. A fresh model starts with the predicted contribution inactive until its first successful publication. Training only on mirrors can leave the snapshot unchanged indefinitely.
+
+Every tenth iteration, [paired gains](tensorboard_metrics_en.md#12-predicting-opponent-deck-style) compare the new snapshot, the supervised head and the fitted target mean on nonmirror holdouts with evidence. The holdout applies to the prediction task. PPO can use the same games. Scores never decide whether to publish or adjust conditioning strength.
 
 The PTH entry `opponent_style_predictor` stores `target_mode=current_opening_public_v2`, `input_mode=visible_cards_v1`, predictor weights, the separate optimizer and up to 64 recent reference decklists. Matching records resume training. The old shared-state predictor used different inputs, so migration starts this predictor afresh. Policy and PPO optimizer restoration follow their existing rules. BC carries the predictor forward. Initializing PPO from weights resets optimizer state.
 
 **Interaction with policy conditioning**
 
-On each decision the policy uses the observer’s evidence, a fixed table of card features and the predictor snapshot for the current rollout. After PPO the trainer refreshes the table. A successful predictor update supplies the next snapshot. PPO trains the projections without sending gradients to the predictor. With no trained snapshot or no evidence, the predicted contribution is zero. Replays can still score the empty-input estimate.
+On each decision the policy uses the observer’s evidence, a fixed table of card features and the predictor snapshot for the current rollout. After PPO the trainer refreshes the table. A successful calibration updates the policy predictor in place. PPO trains the projections without sending gradients to the predictor. With no trained snapshot or no evidence, the predicted contribution is zero. Replays can still score the empty-input estimate.
 
 The [opponent opening branch](../galatea_net.py) has its own weights and contributes at the same three points as the observer’s opening style. A new or migrated branch starts with zero contribution.
 
@@ -469,7 +479,7 @@ Legacy inference keeps the original network. Resuming training removes the share
 
 **Arena replay**
 
-With prediction recording enabled and the opposing opening Main and Extra lists available, a PTH with the card predictor evaluates every recorded event and decision from its own seat. Each observer encodes the actual opposing opening list once for scoring. The replay plots mean squared error across vector coordinates. The estimate can remain unchanged through a decision handoff if the evidence stays the same. Shared-state predictors record errors only on their own decisions. Different models may have different representation spaces, so comparisons across seats cannot establish playing strength. [Metrics and baselines](tensorboard_metrics_en.md#12-predicting-opponent-deck-style)
+With prediction recording enabled and the opposing opening Main and Extra lists available, a PTH with the card predictor evaluates every recorded event and decision from its own seat. Recordings use the deployed predictor whenever it is ready, including when conditioning is disabled. Older models and models awaiting publication can use a trained independent head for scoring. Each observer encodes the actual opposing opening list once for scoring. The replay plots mean squared error across vector coordinates. The estimate can remain unchanged through a decision handoff if the evidence stays the same. Shared-state predictors record errors only on their own decisions. Different models may have different representation spaces, so comparisons across seats cannot establish playing strength. [Metrics and baselines](tensorboard_metrics_en.md#12-predicting-opponent-deck-style)
 
 ### V4 Player and Categorical Global State
 

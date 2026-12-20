@@ -182,6 +182,8 @@ Win rates include terminal wins, draws and losses. Truncations and aborts have s
 
 An intervention starts when five closed returns accumulate at an entry. The single-leaf count tracks interventions where the same deepest action occurred only once in that window. A changed choice counts a decision where the soft restriction changed the legal greedy first choice. One intervention can change more than one choice. Rates per thousand use the model's decisions.
 
+“Select/unselect changes” counts switches to untried replies during repeated material selection. A switch that alters the original greedy first choice also counts toward “Greedy choice changes”. The two counts can overlap. Older reports leave this field blank.
+
 ##### 🛠️ Rules Self-Check (Stress Test)
 
 High-speed pure RuleBot battles to verify engine and script stability.
@@ -590,6 +592,8 @@ rejection; exhausted soft restrictions retain the least-visited legal choice. Th
 in the actual duel without rewinding Core, simulating futures or adding queries/model forwards.
 The decision limit remains in place.
 
+**Repeated selection and deselection (Type 26)** apply from the 16th consecutive selection at the same seat, visible board and prompt context. If the model would select or deselect using a reply already accepted at least five times in the exact same visible menu, it tries an untried legal reply. Greedy takes the highest score among those replies. Both sampling modes resample among them at their original temperature. When no untried reply remains, the original choice stands. Finish and Cancel compete on equal terms and always stand when selected directly. Copies at different positions count separately. A seat change, visible progress, a new prompt context, another decision or an accepted exit ends the sequence. This applies to model players in Arena, fixed benchmarks and controlled WindBot duels. Main training retains its existing sampling and repetition penalties.
+
 `greedy` selects the highest filtered logit for deterministic stress checks. `training` samples from
 the same `Categorical(logits)` distribution used during training at fixed T=1.0. `deployment` uses
 an adjustable temperature: lower values approach greedy behavior while higher values explore more.
@@ -609,7 +613,7 @@ Results include model hashes, per-game outcomes, abort rate, seat splits, infere
 temperature, and a 95% Wilson
 interval for P0 win rate. Plans are under `arena_benchmarks/plans/` and results under
 `arena_benchmarks/results/`; changed deck contents invalidate an old plan.
-New results record `loop_policy=leaf_first_v2`, a threshold of five and the candidate proposal version. When comparing results, distinguish v2, v1 and files that predate the retry-policy field. The seed fixes the
+New results record `loop_policy=leaf_first_v3`, a threshold of five and the candidate proposal version. When comparing results, distinguish v3, v2, v1 and files that predate the retry-policy field. The seed fixes the
 schedule and framework RNG sources, but different hardware or inference backends may still have
 low-level numerical nondeterminism.
 
