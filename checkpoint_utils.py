@@ -289,9 +289,19 @@ def _opening_style_shapes(config):
 
 def _validate_opening_style_weights(config, weights):
     """开局分支独立于对手调制版本，校验元数据时也能发现缺失或错配的张量"""
+    version = self_style_version(config)
+    cards = {key for key in weights if key.startswith('opening_cards.')}
+    if version < 2 and cards:
+        raise ValueError('检查点包含未标记的自身开局逐卡权重')
+    if version == 2 and (
+        cards != {'opening_cards.entity_gate', 'opening_cards.action_gate'}
+        or any(not torch.is_tensor(weights[k]) or weights[k].shape != (config.get('d_model', 512),)
+               for k in cards)
+    ):
+        raise ValueError('检查点的自身开局逐卡权重不完整或维度不符')
     prefix = 'opening_style.'
     keys = {key[len(prefix):] for key in weights if key.startswith(prefix)}
-    if not self_style_version(config):
+    if not version:
         if keys:
             raise ValueError('检查点包含未标记的自身开局风格权重')
         return
@@ -605,6 +615,13 @@ def restore_model_state_strict(model, checkpoint):
             defaults[key] = torch.zeros_like(defaults[key])
         defaults['enabled'] = torch.full_like(defaults['enabled'], float(checkpoint.get('opponent_style_film', True)))
         weights.update({f'opponent_opening.{key}': value for key, value in defaults.items()})
+    cards = getattr(model, 'opening_cards', None)
+    if cards is not None and self_style_version(checkpoint['net_config']) < 2:
+        if any(key.startswith('opening_cards.') for key in weights):
+            raise ValueError('旧策略标记与检查点中的自身开局逐卡权重不符')
+        # 旧模型已有逐卡注意力参数，只需为两条新出口补零
+        weights = {**weights, **{f'opening_cards.{key}': torch.zeros_like(value)
+                                for key, value in cards.state_dict().items()}}
     model.load_state_dict(weights, strict=True)
     if opponent is not None:
         if migrate_opponent:
@@ -646,6 +663,10 @@ def restore_training_optimizer(optimizer, model, checkpoint):
     source_version = opponent_film_version(checkpoint.get('net_config', {}))
     if opponent is not None and source_version != 2:
         new_params.extend(opponent.parameters())
+    cards = getattr(model, 'opening_cards', None)
+    keep_cards = cards is not None and self_style_version(checkpoint['net_config']) >= 2
+    if cards is not None and not keep_cards:
+        new_params.extend(cards.parameters())
     if new_params:
         groups = state["param_groups"]
         if len(groups) != 1 or len(optimizer.param_groups) != 1:
@@ -654,21 +675,25 @@ def restore_training_optimizer(optimizer, model, checkpoint):
         old_ids = groups[0]["params"]
         current_ids = {id(p) for p in current}
         appended = [id(p) for p in new_params if id(p) in current_ids]
-        kept = len(current) - len(appended)
-        retained_ids = list(range(kept))
+        # 已有逐卡出口时，新增的对手分支会插在两个旧门之前，必须把旧门的动量移到新尾部
+        end_ids = [id(p) for p in cards.parameters() if id(p) in current_ids] if keep_cards else []
+        kept = len(current) - len(appended) - len(end_ids)
+        retained_ids = dict(enumerate(range(kept)))
         retired = 0
         if opponent is not None and source_version == 1:
             # v1 在子系列和己方开局分支之前注册两个投影，PPO 还登记四个冻结预测参数，BC 不登记
             retired = 6 if id(next(opponent.predictor.parameters())) in current_ids else 2
             tail = {id(p) for name, p in model.named_parameters()
                     if name.startswith(('subseries.', 'opening_style.'))}
-            retained_ids = [i + retired if id(p) in tail else i for i, p in enumerate(current[:kept])]
-        if (old_ids != list(range(kept + retired))
-                or [id(p) for p in current[kept:]] != appended
+            retained_ids = {i: i + retired if id(p) in tail else i for i, p in enumerate(current[:kept])}
+        for i in range(len(end_ids)):
+            retained_ids[kept + len(appended) + i] = kept + retired + i
+        if (old_ids != list(range(kept + retired + len(end_ids)))
+                or [id(p) for p in current[kept:]] != appended + end_ids
                 or not set(state["state"]).issubset(old_ids)):
             raise ValueError("旧检查点的 Adam 参数顺序与策略迁移不符")
         # 部分参数未收到梯度，没有状态条目，不能按 state 的遍历顺序匹配
-        slots = {index: state['state'][old_id] for index, old_id in enumerate(retained_ids)
+        slots = {index: state['state'][old_id] for index, old_id in retained_ids.items()
                  if old_id in state['state']}
         state = {**state, 'state': slots, "param_groups": [{**groups[0], "params": list(range(len(current)))}]}
         if migrate_embeddings:

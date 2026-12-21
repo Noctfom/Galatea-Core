@@ -167,7 +167,7 @@ Continuous targets are actor-relative: LP delta/8000 and zone-count delta/5, bot
 
 ## 6. Planning: latent goals and policy integration
 
-Logging: [trainer.py](../trainer.py#L3125). Computation: [goal_planner.py](../goal_planner.py#L196). Integration: [galatea_net.py](../galatea_net.py#L1189). Related functionality: [planning paths and training boundaries](architecture_en.md#opening-decks-and-deck-encoding).
+Logging: [trainer.py](../trainer.py#L3125). Computation: [goal_planner.py](../goal_planner.py#L201). Integration: [galatea_net.py](../galatea_net.py#L1416). Related functionality: [planning paths and training boundaries](architecture_en.md#opening-decks-and-deck-encoding).
 
 These charts measure a **future-oriented summary of the current position**. Unlike the action-conditioned auxiliary heads, the planner does not read which action was actually selected. State and deck context produce a vector informative about future resources, outcomes, and remaining length. Neighbouring-pair consistency measures continuity; cross-sample variation measures whether different positions remain distinguishable.
 
@@ -381,7 +381,7 @@ Each policy forward pass and the trainer’s later sampling use the same nine ob
 2. Known cards in the opponent’s deck and cards known to have at least one copy in their hand.
 3. Previously revealed cards that may still be in the opponent’s hand.
 
-Each group contributes the mean static features of its distinct cards and `ln(1 + distinct count)`. Empty groups contribute zeros. The predictor input omits positions, reveal order, copy counts, the current decision maker, the player’s decklist and legal actions. The policy reads per-card features cached for this round. The trainer later extracts features for sampled rows without rerunning the backbone. Only the independent predictor receives gradients from this loss. [Observation sampling](../trainer.py#L1509) · [Grouping and encoding](../deck_encoder.py#L290) · [Opening targets](../deck_encoder.py#L513)
+Each group contributes the mean static features of its distinct cards and `ln(1 + distinct count)`. Empty groups contribute zeros. The predictor input omits positions, reveal order, copy counts, the current decision maker, the player’s decklist and legal actions. The policy reads per-card features cached for this round. The trainer later extracts features for sampled rows without rerunning the backbone. Only the independent predictor receives gradients from this loss. [Observation sampling](../trainer.py#L1509) · [Grouping and encoding](../deck_encoder.py#L300) · [Opening targets](../deck_encoder.py#L516)
 
 **Check holdout gain first, then test the contribution of the cards.** Open **Text → Opponent_Style_Details/Round** at the same evaluation iteration as the scalar chart. Both `Heldout_*` comparisons evaluate the supervised predictor before calibration on the same nonmirror holdout games.
 
@@ -416,7 +416,7 @@ In **Text → Opponent_Style_Details/Round**, all of the following fields start 
 - `Raw_MSE`, `Center_MSE`, `Adjusted_MSE` and `Reference_MSE` compare the original head, calibration target mean, corrected output and up to 64 historical lists. The last requires an available reference. `Unseen_Games` and other `Unseen_*` fields use only exact opening lists absent from the calibration sample. Similar builds and previous training exposure remain possible.
 - `Seconds` is included in the fit timer. `Skipped_Insufficient_History` means the preceding two iterations supplied fewer than two distinct eligible opponent lists. `Skipped_Missing_Target`, `Skipped_Invalid_Fit` and `Skipped_OOM` indicate unavailable targets, a degenerate or invalid fit, or insufficient GPU memory before publication. `Score_Skipped_Nonfinite` and `Score_Skipped_OOM` affect only evaluation after publication
 
-**Coefficient and actual influence.** The `opponent_style_film_strength` field in `Configuration/Runtime` reports the coefficient allowed at startup. The opponent opening vector enters layered FiLM, shared state and planning at the same points as the learner’s own opening vector, with independent parameters. The 0.25 coefficient multiplies the bounded opponent contributions. It cannot be interpreted as a 25% share of decision influence. The new gates and both projections start at zero. Learned weights and currently visible evidence determine the actual effect. [Opening branch](../galatea_net.py#L405) · [Layered conditioning](../galatea_net.py#L1039) · [State and planning](../galatea_net.py#L1096)
+**Coefficient and actual influence.** The `opponent_style_film_strength` field in `Configuration/Runtime` reports the coefficient allowed at startup. The opponent opening vector enters layered FiLM, shared state and planning at the same points as the learner’s own opening vector, with independent parameters. The 0.25 coefficient multiplies the bounded opponent contributions. It cannot be interpreted as a 25% share of decision influence. The new gates and both projections start at zero. Learned weights and currently visible evidence determine the actual effect. [Opening branch](../galatea_net.py#L437) · [Layered conditioning](../galatea_net.py#L1081) · [State and planning](../galatea_net.py#L1147)
 
 | TensorBoard tag | What is recorded |
 |---|---|

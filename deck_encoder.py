@@ -170,12 +170,15 @@ class DeckEncoder(nn.Module):
         entries = self._profile_entries(card_features, section, initial_count, remaining_count, valid_mask)
         return self._read_entries(entries, remaining_count, valid_mask, return_per_card)
 
-    def encode_styles(self, card_features, section, initial_count, remaining_count, valid_mask) -> SelfDeckStyles:
-        """共享逐卡投影，保留单路的批次大小以避免混合精度下拼批引入数值差异"""
+    def encode_styles(
+        self, card_features, section, initial_count, remaining_count, valid_mask, *, return_opening_cards=False,
+    ) -> SelfDeckStyles | tuple[SelfDeckStyles, torch.Tensor]:
+        """共享静态投影，逐卡回写只读取开局数量和开局关系，不随抽牌或耗尽改变"""
         entries = self._profile_entries(card_features, section, initial_count, remaining_count, valid_mask)
-        opening = self._read_entries(entries, initial_count, valid_mask, return_per_card=False)[0]
+        opening, _, cards = self._read_entries(entries, initial_count, valid_mask, return_per_card=return_opening_cards)
         current = self._read_entries(entries, remaining_count, valid_mask, return_per_card=False)[0]
-        return SelfDeckStyles(opening, current)
+        styles = SelfDeckStyles(opening, current)
+        return (styles, cards) if return_opening_cards else styles
 
     def _read_entries(self, entries, remaining_count, valid_mask, return_per_card):
         """零余量保留耗尽信息，只有原本无效的条目会被遮蔽"""
@@ -217,7 +220,7 @@ class DeckEncoder(nn.Module):
 
         per_card_features = None
         if return_per_card:
-            # 当前策略只消费风格；组卡上层显式请求时才支付逐卡回写开销
+            # 由每个条目查询整副牌汇聚出的关系，单独读风格时跳过此步
             card_context, _ = self.card_cross_attention(
                 card_tokens,
                 latents,

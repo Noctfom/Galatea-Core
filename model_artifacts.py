@@ -721,6 +721,10 @@ def _onnx_update_examples(network):
         batch['current_context_code'][:, 2] = tokens[0]
         # 导出时同时覆盖对手公开卡、已知牌库与确定或可能在手的公开记忆
         batch['card_owner_role'][:, :count] = 2
+        if network.opening_cards is not None:
+            # 同时核对有逐卡表示的己方来源和不应注入的对手实体
+            batch['card_owner_role'][:, 0] = 1
+            batch['act_card_idx'][:, 0, 0] = 0
         batch['known_deck_flags'][:, 1, 0] = 1
         batch['known_deck_idx'][:, 1, 0] = tokens[0]
         batch['current_context_mask'][:, 3:5] = True

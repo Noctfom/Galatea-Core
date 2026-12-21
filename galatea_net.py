@@ -34,7 +34,8 @@ from protocol_schema import (
     self_style_version,
 )
 from deck_encoder import DeckCardFeatures, DeckEncoder, OpponentEvidenceTable, OpponentStylePredictor, SelfDeckStyles
-from deck_protocol import OPPONENT_EVIDENCE_MODE
+from card_vocab import FIRST_CARD_TOKEN_ID
+from deck_protocol import DeckSection, OPPONENT_EVIDENCE_MODE
 from event_encoder import EventHistoryEncoder
 from public_context_encoder import PublicContextEncoder
 from auxiliary_heads import StructuredAuxiliaryHeads, scale_auxiliary_backbone_gradient
@@ -212,8 +213,10 @@ class LayeredFiLMGenerator(nn.Module):
         """返回 `[B, layer, attention/ffn, gamma/beta, d_model]` 原始参数"""
         shared = self.condition_proj(condition).unsqueeze(1).unsqueeze(1)
         layer_context = shared * self.layer_scale
-        gamma, beta = self.output_proj(layer_context).chunk(2, dim=-1)
-        return torch.stack((gamma, beta), dim=3)
+        # 投影末维已按缩放、平移连续排列，直接拆出参数维，避免重新堆叠整批数据
+        return self.output_proj(layer_context).reshape(
+            condition.shape[0], self.n_layers, FILM_SUBLAYER_COUNT, FILM_PARAMETER_COUNT, self.d_model
+        )
 
 class GalateaTransformerBlock(nn.Module):
     """单层游戏王思考核心：融合 FiLM 宏观调控、SwiGLU 门控逻辑 与 极速 SDPA"""
@@ -378,6 +381,35 @@ class CandidateSetScorer(nn.Module):
         return (scores * self.scale).tanh().masked_fill(~(mask & (count > 1)), 0)
 
 
+class OpeningCardCondition(nn.Module):
+    """按可见卡号和原持有者把己方开局逐卡表示对齐到实体槽"""
+
+    def __init__(self, width):
+        super().__init__()
+        self.entity_gate = nn.Parameter(torch.zeros(width))
+        self.action_gate = nn.Parameter(torch.zeros(width))
+
+    def forward(self, batch, features):
+        ids = batch['card_idx']
+        section = batch['deck_profile_section']
+        valid = (
+            batch['deck_profile_mask'].bool()
+            & batch['deck_profile_initial_count'].gt(0)
+            & (section.eq(int(DeckSection.MAIN)) | section.eq(int(DeckSection.EXTRA)))
+        )
+        # 同名副本共享构筑条目，跨区歧义、未知归属或只有控制权都不能确认为己方牌
+        matches = ids.unsqueeze(-1).eq(batch['deck_profile_card_idx'].unsqueeze(1)) & valid.unsqueeze(1)
+        eligible = (
+            batch['padding_mask'].bool()
+            & batch['card_owner_role'].eq(1)
+            & ids.ge(FIRST_CARD_TOKEN_ID)
+            & matches.sum(dim=-1).eq(1)
+        )
+        index = matches.float().argmax(dim=-1)
+        aligned = features.gather(1, index.unsqueeze(-1).expand(-1, -1, features.shape[-1]))
+        return aligned.masked_fill(~eligible.unsqueeze(-1), 0)
+
+
 class SelfOpeningStyle(nn.Module):
     """为开局构筑提供独立的分层调制、共享状态与规划投影"""
 
@@ -406,6 +438,14 @@ class OpponentOpeningStyle(SelfOpeningStyle):
     """对手与己方开局画像使用独立参数，在相同位置汇合"""
 
     SCALE = 0.25
+
+    @staticmethod
+    def bounded_projection(projected):
+        """训练时保留高精度激活用于反传，前向仍按原精度汇入共享状态和规划器"""
+        # 低精度 tanh 提前舍入到正负一会使局部梯度归零，推理无需保存反传中间量
+        if torch.is_grad_enabled() and projected.dtype in (torch.bfloat16, torch.float16):
+            return torch.tanh(projected.float()).to(projected.dtype)
+        return torch.tanh(projected)
 
     def __init__(self, width, n_layers, vocab_size):
         super().__init__(width, n_layers)
@@ -781,6 +821,8 @@ class GalateaNet(DeckCardFeatures, nn.Module):
             OpponentOpeningStyle(self.d_model, self.n_layers, self.vocab_size)
             if opponent_film_version(config) == 2 else None
         )
+        # 逐卡出口放在已有模块之后，接续时保留旧优化器的参数顺序
+        self.opening_cards = OpeningCardCondition(self.d_model) if self_style_version(config) >= 2 else None
 
     def refresh_opponent_evidence(self):
         """装载权重或完成一轮更新后重建可见卡片缓存"""
@@ -1083,12 +1125,19 @@ class GalateaNet(DeckCardFeatures, nn.Module):
             batch_dict['phase'][:, 0].long()
         )
         # 新模型共用逐卡投影，旧模型保持单路读取
-        self_opening_style = profile_valid = opening_plan = None
+        self_opening_style = profile_valid = opening_plan = opening_cards = None
         if self.opening_style is None:
             self_current_style = self.encode_self_current_style(batch_dict)
             style_state = self_current_style
         else:
-            self_opening_style, self_current_style = self.encode_self_styles(batch_dict)
+            if self.opening_cards is None:
+                self_opening_style, self_current_style = self.encode_self_styles(batch_dict)
+            else:
+                styles, features = self.deck_encoder.encode_styles(
+                    *self._deck_profile_inputs(batch_dict), return_opening_cards=True,
+                )
+                self_opening_style, self_current_style = styles
+                opening_cards = self.opening_cards(batch_dict, features)
             profile_valid = batch_dict['deck_profile_mask'].bool().any(dim=1)
             opening_state, opening_plan = self.opening_style(self_opening_style, auxiliary_backbone_scale)
             style_state = self_current_style + opening_state
@@ -1097,8 +1146,8 @@ class GalateaNet(DeckCardFeatures, nn.Module):
             branch = self.opponent_opening
             opponent_style, opponent_active = branch.estimate(batch_dict)
             state, plan = branch(opponent_style, auxiliary_backbone_scale)
-            style_state = style_state + branch.SCALE * torch.tanh(state)
-            opening_plan = opening_plan + branch.SCALE * torch.tanh(plan)
+            style_state = style_state + branch.SCALE * branch.bounded_projection(state)
+            opening_plan = opening_plan + branch.SCALE * branch.bounded_projection(plan)
         film_context = torch.cat(
             [batch_dict['global'], phase_context],
             dim=-1,
@@ -1172,6 +1221,8 @@ class GalateaNet(DeckCardFeatures, nn.Module):
             + x_race + x_attr + x_setcode + x_reason + x_status
             + x_owner + x_counter + x_sem + x_zone + x_position
         )
+        if opening_cards is not None:
+            x_base = x_base + opening_cards * self.opening_cards.entity_gate.tanh()
         public_context = 0
         if 'hint_mask' in batch_dict:
             host_context, public_state_context = self.encode_public_context(batch_dict)
@@ -1401,6 +1452,9 @@ class GalateaNet(DeckCardFeatures, nn.Module):
 
         # 原本 memory 是 [B, 120, 512]，现在变成 [B, 121, 512]
         padding_vec = torch.zeros(B, 1, D, device=memory.device)
+        if opening_cards is not None:
+            # 只在动作塔复用实体指针，保留多选和排序的聚合方式，空指针不按动作卡名补猜
+            memory = memory + opening_cards * self.opening_cards.action_gate.tanh()
         memory_padded = torch.cat([memory, padding_vec], dim=1)
 
         # 3. 直接从原始 memory [B, 120, 512] 中捞取，彻底规避 4D 梯度爆炸

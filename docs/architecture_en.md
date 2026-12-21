@@ -328,9 +328,9 @@ A card included three times and drawn once in the opening hand contributes count
 
 The current profile tracks identities and sections present at the start. The dynamic `deck_idx/deck_mask` sequence separately represents additions and moves into new sections. The profile alone cannot identify cards in hand, set cards or their destinations. Both representations describe the observing player's own deck. Regular decisions estimate the opposing opening style from visible cards.
 
-Each entry combines its card token, race, attribute, set codes and a masked mean of valid Lua code vectors. Eight learned queries read the unordered entries. The aggregate style is permutation invariant. For per-card features, `encode_deck_profile(batch)` returns the current style, a fixed set of relation vectors and features aligned with the input order. Standard inference skips per-card writeback.
+Each entry combines its card token, race, attribute, set codes and a masked mean of valid Lua code vectors. Eight learned queries read the unordered entries. The aggregate style is permutation invariant. For per-card features, `encode_deck_profile(batch)` returns the current style, a fixed set of relation vectors and features aligned with the input order. Requests for style alone skip per-card writeback.
 
-The model configuration field `self_style_version` selects the forward path. A missing field or zero selects current-only inference. Version 1 computes both representations together on each forward pass. For example, when all three copies of a card have left the deck, the model sees the opening count and the depleted current count. The mean of dynamic remaining-card features stays available separately.
+The model configuration field `self_style_version` selects the forward path. A missing field or zero selects current-only inference. Versions 1 and 2 compute both representations together on each forward pass. For example, when all three copies of a card have left the deck, the model sees the opening count and the depleted current count. The mean of dynamic remaining-card features stays available separately.
 
 | Destination | Current profile | Opening construction |
 |---|---|---|
@@ -339,6 +339,15 @@ The model configuration field `self_style_version` selects the forward path. A m
 | Goal planner | Existing deck projection | Independent 128D projection added to the current projection before planner fusion |
 
 The opening state and planning projections start with zero weights and have no bias. All three added paths initially contribute zero when upgrading an existing model. Training learns their influence. The opening planning projection shares the planner's gradient clipping. The existing schedule scales planning gradients on their way back to the encoder.
+
+**Opening card representations** (`self_style_version=2`). Each opening entry queries the eight opening relation vectors. The encoder adds that context to the entry, normalizes it and projects it to model width. The same card can have different representations in different decks. For a fixed model and opening list, drawing the last copy leaves this representation unchanged. The current profile still tracks depletion.
+
+An entity receives a representation only if its identity is visible, the observing player originally owned it and its token matches exactly one opening Main or Extra Deck entry. Copies share the same entry. Changing control preserves original ownership. Ambiguous entries, unknown ownership and unmatched entities receive zero.
+
+- The entity gate adds the card representation before board relations are encoded. This can affect the shared state, value and policy
+- The action gate adds a separate contribution before the action head gathers entities. Multiple `act_card_idx` slots retain their original aggregation and sort weights. An empty pointer never falls back to a name match. Actions without pointers still use the board and deck summaries
+
+Each gate learns one `tanh` coefficient per model dimension. Both start at zero when resuming older checkpoints. The first backward pass trains the gates. Once open, they pass task gradients to the card attention layer. There is no individual card score label. The vectors alone cannot estimate the win rate change from a substitution. Both paths stay active when layered FiLM is disabled.
 
 Workers disable deck FiLM for 10% of training duels. Both branches use one `deck_film_mask` per duel. Central inference and PPO replay the same mask. Direct paths to the shared state and planner remain active when modulation is disabled. Arena and deployment enable deck FiLM by default.
 
@@ -431,7 +440,7 @@ Each observer estimates the opponent’s opening style from three groups of card
 
 Possession gives no exact opening count. For example, a public search followed by a concealed set can leave a card in the third group. Each group uses distinct model card IDs and excludes reserved IDs, generated tokens and missing static entries. The same card can appear in different groups. After a move the original owner may be unavailable until the next query. Chain and prompt entries can fill the context before hand memory fits. Only the current observation supplies evidence.
 
-The predictor reuses the current model’s card ID, race, attribute, set codes and Lua features. It concatenates three group means (zero for empty groups) and three log-transformed counts of distinct IDs, using `log(1 + count)`. At model width 512 the resulting 1,539 features pass through a 128-unit hidden layer with SiLU and a 512-unit output layer. Empty input leaves only the learned prior. The predictor excludes the decision maker, prompts, the observer’s decklist, candidates, play history and shared state. [Extraction and encoding](../deck_encoder.py#L290)
+The predictor reuses the current model’s card ID, race, attribute, set codes and Lua features. It concatenates three group means (zero for empty groups) and three log-transformed counts of distinct IDs, using `log(1 + count)`. At model width 512 the resulting 1,539 features pass through a 128-unit hidden layer with SiLU and a 512-unit output layer. Empty input leaves only the learned prior. The predictor excludes the decision maker, prompts, the observer’s decklist, candidates, play history and shared state. [Extraction and encoding](../deck_encoder.py#L300)
 
 After PPO, the trainer uses the same weights to encode card features and opening targets. The independent predictor receives at most one optimizer step per iteration, with both features and targets detached. The predictor still learns from visible cards during oracle games.
 
@@ -462,6 +471,8 @@ The [opponent opening branch](../galatea_net.py) has its own weights and contrib
 - The planner adds `0.25 × tanh(opponent planning projection)` to the opening input for goals and decisions
 
 The coefficient bounds individual contributions at the point of addition. Changes in action probabilities depend on learned weights. Holdout errors never adjust the coefficient. This branch estimates the opening deck only.
+
+During mixed-precision training, the opponent state and planning projections compute `tanh` in FP32 and cast the result back before addition. Backpropagation uses the saved FP32 activation so early rounding to ±1 in BF16 or FP16 causes fewer zero gradients. The derivative still becomes small near saturation. Inference precision, the coefficient and predictor training are unchanged.
 
 **Training groups**
 

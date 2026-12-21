@@ -167,7 +167,7 @@
 
 ## 6. Planning：目标隐变量与策略接入
 
-记录：[trainer.py 规划诊断](../trainer.py#L3125)；计算：[goal_planner.py](../goal_planner.py#L196)；接入：[galatea_net.py](../galatea_net.py#L1189)。相关功能：[规划路径与训练边界](architecture.md#开局构筑与卡组编码)。
+记录：[trainer.py 规划诊断](../trainer.py#L3125)；计算：[goal_planner.py](../goal_planner.py#L201)；接入：[galatea_net.py](../galatea_net.py#L1416)。相关功能：[规划路径与训练边界](architecture.md#开局构筑与卡组编码)。
 
 这里衡量的是**当前局面的未来摘要**。与辅助头先给定已执行动作不同，规划器不预先读取这次实际选了哪个动作；它从场面和卡组条件提取对未来资源、终局和剩余长度有预测力的向量。相邻决策的一致性反映这个摘要是否延续，跨样本差异反映不同场面是否被区分。
 
@@ -380,7 +380,7 @@ WindBot 单局启动时间含准备资源、启动进程和握手，已计入 `C
 2. 本席已知的对手牌库中的卡，以及能确认对手手中至少还有一张的卡。
 3. 曾经公开、现在可能仍在对手手中的卡。
 
-各组分别去重，计算静态卡片特征均值和 `ln(1 + 种数)`，空组填零。预测头输入不含位置、出现顺序、重复张数、当前决策者、己方牌表或合法动作。策略使用本轮缓存的逐卡特征。事后拟合按抽样行提取特征，无需重跑策略主干，只有独立预测头接受该项误差的梯度。[取样观测](../trainer.py#L1509) · [分组与编码](../deck_encoder.py#L290) · [开局目标](../deck_encoder.py#L513)
+各组分别去重，计算静态卡片特征均值和 `ln(1 + 种数)`，空组填零。预测头输入不含位置、出现顺序、重复张数、当前决策者、己方牌表或合法动作。策略使用本轮缓存的逐卡特征。事后拟合按抽样行提取特征，无需重跑策略主干，只有独立预测头接受该项误差的梯度。[取样观测](../trainer.py#L1509) · [分组与编码](../deck_encoder.py#L300) · [开局目标](../deck_encoder.py#L516)
 
 **先看留出增益，再核对卡片是否有用。** 打开 **Text → Opponent_Style_Details/Round**，选择与标量图相同的评估轮。两项 `Heldout_*` 增益都评估校准前的独立监督头，使用同一批非镜像留出局。
 
@@ -415,7 +415,7 @@ WindBot 单局启动时间含准备资源、启动进程和握手，已计入 `C
 - `Raw_MSE`、`Center_MSE`、`Adjusted_MSE`、`Reference_MSE` 依次对应原头、校准目标均值、校准输出、原有最多 64 局历史牌表均值。最后一项需要可用的参考牌表。`Unseen_Games` 及其他 `Unseen_*` 字段只计校准样本中未出现的完整开局牌表，仍可能见过相近构筑或在更早训练中见过同一副牌。
 - `Seconds` 为本轮额外用时，已计入拟合耗时。`Skipped_Insufficient_History` 表示前两轮合格的对手牌表不足两种。`Skipped_Missing_Target`、`Skipped_Invalid_Fit`、`Skipped_OOM` 分别表示缺少目标、拟合退化或数值无效、发布前显存不足。`Score_Skipped_Nonfinite` 和 `Score_Skipped_OOM` 只影响发布后的评分
 
-**系数与实际作用。** `Configuration/Runtime` 的 `opponent_style_film_strength` 是启动配置允许的系数。对手开局向量通过独立参数进入分层 FiLM、共享状态和规划，与己方开局向量的接入位置相同。0.25 乘在经过限幅的对手分支输出上。它不能换算成“对手影响占 25%”。新分支的门值和两条投影从零起步，实际影响还取决于学到的权重与当前可见证据。[开局分支](../galatea_net.py#L405) · [分层调制](../galatea_net.py#L1039) · [状态与规划](../galatea_net.py#L1096)
+**系数与实际作用。** `Configuration/Runtime` 的 `opponent_style_film_strength` 是启动配置允许的系数。对手开局向量通过独立参数进入分层 FiLM、共享状态和规划，与己方开局向量的接入位置相同。0.25 乘在经过限幅的对手分支输出上。它不能换算成“对手影响占 25%”。新分支的门值和两条投影从零起步，实际影响还取决于学到的权重与当前可见证据。[开局分支](../galatea_net.py#L437) · [分层调制](../galatea_net.py#L1081) · [状态与规划](../galatea_net.py#L1147)
 
 | TensorBoard 标签 | 记录方式 |
 |---|---|

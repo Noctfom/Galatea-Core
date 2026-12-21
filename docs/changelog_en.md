@@ -4,6 +4,16 @@
 
 ---
 
+## [v3.20.0] - 2026-12-21
+
+- [Opening card representations](architecture_en.md#opening-decks-and-deck-encoding) enter policy learning through separate entity and action gates. The model uses visible card tokens, original ownership, opening relations and existing action pointers
+- New and resumed training use `self_style_version=2`. Older models keep their original inference paths. Resuming initializes the new gates to zero and migrates Adam state. New checkpoints need matching ONNX exports. Observation and checkpoint formats stay unchanged
+
+## [v3.19.10] - 2026-12-21
+
+- Mixed-precision training retains FP32 activations for the opponent opening state and planning projections to reduce zero gradients caused by rounding. The conditioning coefficient, parameters and inference behavior are unchanged
+- Layered FiLM reuses the projected scale and shift data without copying the batch into a stacked tensor. Existing PTH checkpoints can resume training and existing ONNX exports remain compatible
+
 ## [v3.19.9] - 2026-12-21
 
 - Arena and controlled WindBot model players [try untried legal replies](features_en.md#leaf-first-arena-retries) during repeated selection and deselection. Direct Finish and Cancel choices stand

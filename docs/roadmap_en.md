@@ -1,6 +1,6 @@
 # 🗺️ Development Roadmap
 
-> Applies to v3.19.9. Checked items have landed; unchecked items are TODOs. Full V4 deployment does not mean deck-building/BO3 or long-run acceptance is complete.
+> Applies to v3.20.0. Checked items have landed; unchecked items are TODOs. Full V4 deployment does not mean deck-building/BO3 or long-run acceptance is complete.
 
 ## Collection scheduling and runtime visibility
 
@@ -30,6 +30,9 @@ See the [V4 Protocol Implementation Specification](protocol_v4_implementation_en
 - [x] 3.19.7 tests a correction fitted on earlier games against the original predictor and the mean on matching visible evidence
 - [x] 3.19.8 publishes calibrated opponent predictions for the next rollout and reuses the policy snapshot for arena replays
 - [x] 3.19.9 tries untried legal replies during repeated selection and deselection in Arena
+- [x] 3.19.10 improves gradient precision for opponent deck projections and removes redundant copies in layered FiLM
+- [x] 3.20.0 Train per-card representations conditioned on the player's opening deck during duels
+- [ ] 3.20.1 Check per-card coverage and gradients and reduce rollout and training costs
 - [ ] Expand the roster with documented training-family holdouts and more independent deals to measure small strength changes and cross-family generalization
 - [ ] Measure generalization to unfamiliar builds during resumed training and compare policy strength with opponent FiLM on and off using equal collection budgets and paired deals with swapped seats
 - [ ] Define verifiable candidates and missing labels for hidden cards and opponent reactions. Distinguish a legal response opportunity from an actual activation and verify input visibility from the acting seat
