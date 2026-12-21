@@ -75,7 +75,7 @@
 
 ## 2. League：训练内对局胜率
 
-相关实现见 [联盟统计](../trainer.py#L2327) 和 [Worker 对局结算](../worker.py#L448)。参阅[联盟训练机制](architecture.md#联盟训练机制)、[竞技场固定基准与推理模式](features.md#启动与监控中枢)。
+相关实现见 [联盟统计](../trainer.py#L2343) 和 [Worker 对局结算](../worker.py#L448)。参阅[联盟训练机制](architecture.md#联盟训练机制)、[竞技场固定基准与推理模式](features.md#启动与监控中枢)。
 
 以下纵轴均为 **胜局数 / 计入该组的对局数**，范围 0～1。First/Second 按训练席 `train_p_id` 的先后手划分。下表计入训练席有提交样本的常规预测局和关闭构筑 FiLM 的对局，排除获得对手真实开局风格的对照局（`Oracle`）。平局与可信截断只计入分母，异常局回滚后不提交。WindBot 专项胜率的分母另见第 11 节。
 
@@ -96,7 +96,7 @@
 
 ## 3. Rollout：采集结果与终止情况
 
-本节的奖励、长度和终止统计覆盖所有提交样本的组，包括真值组。耗时、提交步数和 PPO 更新也保留这些样本。参阅[采集汇总](../trainer.py#L2349)、[Worker 奖励与 GAE](../worker.py#L129)、[训练流程](architecture.md#训练流程)、[PPO 更新控制](quickstart.md#ppo-更新控制)。
+本节的奖励、长度和终止统计覆盖所有提交样本的组，包括真值组。耗时、提交步数和 PPO 更新也保留这些样本。参阅[采集汇总](../trainer.py#L2365)、[Worker 奖励与 GAE](../worker.py#L129)、[训练流程](architecture.md#训练流程)、[PPO 更新控制](quickstart.md#ppo-更新控制)。
 
 | 图表 | 纵轴与记录方式 | 走向与限制 |
 |---|---|---|
@@ -117,7 +117,7 @@
 
 ## 4. Auxiliary_Targets：标签覆盖与事件分布
 
-记录：[trainer.py 标签审计](../trainer.py#L2370)；计算：[summarize_auxiliary_targets](../auxiliary_targets.py#L357)；原事件：[event_history.py](../event_history.py#L326)。相关功能：[事件与公开提示](public_observations.md)、[网络与辅助目标](architecture.md#开局构筑与卡组编码)。
+记录：[trainer.py 标签审计](../trainer.py#L2386)；计算：[summarize_auxiliary_targets](../auxiliary_targets.py#L357)；原事件：[event_history.py](../event_history.py#L326)。相关功能：[事件与公开提示](public_observations.md)、[网络与辅助目标](architecture.md#开局构筑与卡组编码)。
 
 前四项分母是本轮合并的训练样本行数；后五项分母是其中 **NEXT_DECISION 标签有效的样本行数**。纵轴都是 0～1 的比例，不是预测准确率，不直接参与奖励。
 
@@ -137,7 +137,7 @@
 
 ## 5. Auxiliary_Train：结构化预测学习
 
-记录：[trainer.py 联合 Loss 与诊断](../trainer.py#L2955)；计算：[auxiliary_heads.py](../auxiliary_heads.py#L233)。相关功能：[辅助头与梯度隔离](architecture.md#开局构筑与卡组编码)。
+记录：[trainer.py 联合 Loss 与诊断](../trainer.py#L2973)；计算：[auxiliary_heads.py](../auxiliary_heads.py#L233)。相关功能：[辅助头与梯度隔离](architecture.md#开局构筑与卡组编码)。
 
 这里衡量的是**后果预测**：选定一个动作后，会不会取消、出现何类消息、改变多少资源，以及最后是否获胜、多久结束。这不是评判该动作“符不符合某个人工最优规则”，也不会把预测准确率加进对局奖励。
 
@@ -167,7 +167,7 @@
 
 ## 6. Planning：目标隐变量与策略接入
 
-记录：[trainer.py 规划诊断](../trainer.py#L3125)；计算：[goal_planner.py](../goal_planner.py#L201)；接入：[galatea_net.py](../galatea_net.py#L1416)。相关功能：[规划路径与训练边界](architecture.md#开局构筑与卡组编码)。
+记录：[trainer.py 规划诊断](../trainer.py#L3154)；计算：[goal_planner.py](../goal_planner.py#L201)；接入：[galatea_net.py](../galatea_net.py#L1446)。相关功能：[规划路径与训练边界](architecture.md#开局构筑与卡组编码)。
 
 这里衡量的是**当前局面的未来摘要**。与辅助头先给定已执行动作不同，规划器不预先读取这次实际选了哪个动作；它从场面和卡组条件提取对未来资源、终局和剩余长度有预测力的向量。相邻决策的一致性反映这个摘要是否延续，跨样本差异反映不同场面是否被区分。
 
@@ -207,7 +207,7 @@ Histograms 的值轴是张量数值，桶高是该区间的元素计数，叠层
 
 ## 7. Train：当前小批的 PPO 联合更新
 
-记录与计算：[trainer.py](../trainer.py#L3046)；偏移计算：[ppo_control.py](../ppo_control.py#L20)。对应方案：[PPO 框架](architecture.md#ppo-训练框架)、[KL 提前停止](architecture.md#kl-提前停止如何解读)。
+记录与计算：[trainer.py](../trainer.py#L3073)；偏移计算：[ppo_control.py](../ppo_control.py#L20)。对应方案：[PPO 框架](architecture.md#ppo-训练框架)、[KL 提前停止](architecture.md#kl-提前停止如何解读)。
 
 **Policy** 是“各合法动作的选择概率”，**Value** 是“当前状态的预计训练回报”，并不是胜率。GAE advantage（优势）估计一个已采样动作相对价值基线好或坏多少；策略更新提高正优势动作的概率、降低负优势动作的概率。价值头拟合的是 GAE 构建的回报目标，目标包含后续奖励和价值估计，不只是真实终局的 ±1。参数解释见 [PPO 更新控制](quickstart.md#ppo-更新控制)。
 
@@ -230,9 +230,21 @@ KL 衡量策略改变的幅度，不衡量改变后的优劣；低 KL 可能表�
 
 高 Explained_Variance 也不能直接说明“AI 预测终局准确 95%”：GAE return 自带价值 bootstrap，且这里在训练样本上测量。终局分类准确率、回报回归解释率、对局胜率是三个不同概念。
 
+### 己方开局逐卡表示
+
+| 曲线 | 记录方式 | 怎样看 |
+| --- | --- | --- |
+| `Train/Opening_Card_Gradient_Norm` | 每 20 个优化步，与其他 Train 指标同一横轴。记录联合损失回传到逐卡注意力和输出归一化的 L2 范数，已去掉混合精度缩放，尚未裁剪，不含两个门 | 新门从零开始时首次反传可以为零。门已打开且多轮仍接近零时，核对候选覆盖和梯度。短时尖峰要结合主干梯度和 KL 判断 |
+| `Opening_Cards/Context_RMS` | 按训练轮次，每逢第 10 轮且发生过 PPO 更新，在更新后计算。对同卡、同分区、同开局张数的表示做组内中心化，经实体门与动作门加权后计算均方根，取各组中位数 | 衡量同一卡在不同开局构筑中的绝对变化。随门一起增长可能只是放大了输出 |
+| `Opening_Cards/Context_Ratio` | 每组的上述差异除以本组过门后、未中心化的总均方根，排除总量为零的组，再取中位数 | 在卡池可比时，与绝对差异同步上升，说明构筑差异占比也在增加。若占比上升而绝对差异下降，先检查总量是否收缩 |
+
+每次从该轮样本引用的己方牌表中等距选取至多 64 个索引，按编码去重，每组至少横跨两份构筑。两个门的贡献合并计算，不按出牌频率加权。缺少可比组时不画差异，门全为零时不画占比。**Text** 中的 `Opening_Cards/Details` 记录构筑数、可比组数、非零组数、两个门的均方根、过门前的差异与过门后的总量。若显示 `Skipped_OOM`，本轮因显存不足跳过测量。
+
+比较长训趋势时先核对构筑来源和可比组数。两条差异曲线长期收窄、门值稳定时，可用同一批牌表复核。差异越大未必越好，是否改变出招、提高胜率还要另做配对对局。这些统计不会给卡片设置分值或参与损失。
+
 ## 8. PPO_Update：整轮更新控制与实际复用
 
-统计定义：[PPOUpdateAudit](../ppo_control.py#L47)；触发顺序：[trainer.py](../trainer.py#L2990)。相关功能：[PPO 训练框架](architecture.md#ppo-训练框架)、[KL 功能解释](architecture.md#kl-提前停止如何解读)。
+统计定义：[PPOUpdateAudit](../ppo_control.py#L47)；触发顺序：[trainer.py](../trainer.py#L3008)。相关功能：[PPO 训练框架](architecture.md#ppo-训练框架)、[KL 功能解释](architecture.md#kl-提前停止如何解读)。
 
 | 图表 | 纵轴与记录方式 | 走向与限制 |
 |---|---|---|
@@ -264,7 +276,7 @@ KL 衡量策略改变的幅度，不衡量改变后的优劣；低 KL 可能表�
 
 ## 9. Performance 与 Configuration
 
-记录：[collect_rollouts](../trainer.py#L1914)、[run_training_loop](../trainer.py#L3192)、[配置文本](../trainer.py#L1195)。对应方案：[CPU/CUDA 中央推理](architecture.md#中央批量推理服务)、[CUDA 语义聚合边界](architecture.md#cuda-语义直接聚合)。
+记录：[collect_rollouts](../trainer.py#L1930)、[run_training_loop](../trainer.py#L3222)、[配置文本](../trainer.py#L1195)。对应方案：[CPU/CUDA 中央推理](architecture.md#中央批量推理服务)、[CUDA 语义聚合边界](architecture.md#cuda-语义直接聚合)。
 
 | 图表/文本 | 纵轴或内容 | 走向与限制 |
 |---|---|---|
@@ -331,7 +343,7 @@ WindBot 单局启动时间含准备资源、启动进程和握手，已计入 `C
 
 ## 11. WindBot主训练对手指标
 
-启用 WindBot 训练对手时，主 PPO 的事件文件每轮记录一次该来源的对局统计。镜像与常规池按每局实际抽中的模式分开。`Configuration/WindBot` 中的 `mirror_probability` 是开局抽样概率，50% 也可以得到不同的完成局数。混合选法在配置中记为 `mixed`，逐局 CSV 用 `mirror` 或 `training-pool` 标识实际模式，包括已抽取模式的启动失败局。[统计汇总](../trainer.py#L1711) · [Worker 对局结算](../worker.py)
+启用 WindBot 训练对手时，主 PPO 的事件文件每轮记录一次该来源的对局统计。镜像与常规池按每局实际抽中的模式分开。`Configuration/WindBot` 中的 `mirror_probability` 是开局抽样概率，50% 也可以得到不同的完成局数。混合选法在配置中记为 `mixed`，逐局 CSV 用 `mirror` 或 `training-pool` 标识实际模式，包括已抽取模式的启动失败局。[统计汇总](../trainer.py#L1727) · [Worker 对局结算](../worker.py)
 
 本节的完成局数、胜率、平局率、执行器分组和逐局 CSV 均排除真值组。失败、截断、提交步数、响应次数和耗时覆盖所有组。因此 `Games_Completed`、`Games_Aborted` 与 `Games_Truncated` 的和会漏掉真值组完成局，不能用来估算总开局数。
 
@@ -380,7 +392,7 @@ WindBot 单局启动时间含准备资源、启动进程和握手，已计入 `C
 2. 本席已知的对手牌库中的卡，以及能确认对手手中至少还有一张的卡。
 3. 曾经公开、现在可能仍在对手手中的卡。
 
-各组分别去重，计算静态卡片特征均值和 `ln(1 + 种数)`，空组填零。预测头输入不含位置、出现顺序、重复张数、当前决策者、己方牌表或合法动作。策略使用本轮缓存的逐卡特征。事后拟合按抽样行提取特征，无需重跑策略主干，只有独立预测头接受该项误差的梯度。[取样观测](../trainer.py#L1509) · [分组与编码](../deck_encoder.py#L300) · [开局目标](../deck_encoder.py#L516)
+各组分别去重，计算静态卡片特征均值和 `ln(1 + 种数)`，空组填零。预测头输入不含位置、出现顺序、重复张数、当前决策者、己方牌表或合法动作。策略使用本轮缓存的逐卡特征。事后拟合按抽样行提取特征，无需重跑策略主干，只有独立预测头接受该项误差的梯度。[取样观测](../trainer.py#L1509) · [分组与编码](../deck_encoder.py#L364) · [开局目标](../deck_encoder.py#L580)
 
 **先看留出增益，再核对卡片是否有用。** 打开 **Text → Opponent_Style_Details/Round**，选择与标量图相同的评估轮。两项 `Heldout_*` 增益都评估校准前的独立监督头，使用同一批非镜像留出局。
 
@@ -415,7 +427,7 @@ WindBot 单局启动时间含准备资源、启动进程和握手，已计入 `C
 - `Raw_MSE`、`Center_MSE`、`Adjusted_MSE`、`Reference_MSE` 依次对应原头、校准目标均值、校准输出、原有最多 64 局历史牌表均值。最后一项需要可用的参考牌表。`Unseen_Games` 及其他 `Unseen_*` 字段只计校准样本中未出现的完整开局牌表，仍可能见过相近构筑或在更早训练中见过同一副牌。
 - `Seconds` 为本轮额外用时，已计入拟合耗时。`Skipped_Insufficient_History` 表示前两轮合格的对手牌表不足两种。`Skipped_Missing_Target`、`Skipped_Invalid_Fit`、`Skipped_OOM` 分别表示缺少目标、拟合退化或数值无效、发布前显存不足。`Score_Skipped_Nonfinite` 和 `Score_Skipped_OOM` 只影响发布后的评分
 
-**系数与实际作用。** `Configuration/Runtime` 的 `opponent_style_film_strength` 是启动配置允许的系数。对手开局向量通过独立参数进入分层 FiLM、共享状态和规划，与己方开局向量的接入位置相同。0.25 乘在经过限幅的对手分支输出上。它不能换算成“对手影响占 25%”。新分支的门值和两条投影从零起步，实际影响还取决于学到的权重与当前可见证据。[开局分支](../galatea_net.py#L437) · [分层调制](../galatea_net.py#L1081) · [状态与规划](../galatea_net.py#L1147)
+**系数与实际作用。** `Configuration/Runtime` 的 `opponent_style_film_strength` 是启动配置允许的系数。对手开局向量通过独立参数进入分层 FiLM、共享状态和规划，与己方开局向量的接入位置相同。0.25 乘在经过限幅的对手分支输出上。它不能换算成“对手影响占 25%”。新分支的门值和两条投影从零起步，实际影响还取决于学到的权重与当前可见证据。[开局分支](../galatea_net.py#L467) · [分层调制](../galatea_net.py#L1112) · [状态与规划](../galatea_net.py#L1179)
 
 | TensorBoard 标签 | 记录方式 |
 |---|---|
@@ -442,7 +454,7 @@ WindBot 单局启动时间含准备资源、启动进程和握手，已计入 `C
 
 ### 开局风格分组与胜率
 
-启用对手开局分支后，每局为训练席抽一次组别，整局沿用。自对局的另一席始终按自己的可见信息行动。三组轨迹都参与 PPO，更新时沿用采集时的组别与输入。**每组只计训练席提交过至少一行样本且收到 Core 终局的对局**。平局计入分母，截断和回滚排除。组别按开局概率抽取，完成局比例和样本行比例都可能偏离该概率。[抽组与计数](../worker.py#L415) · [按轮汇总](../trainer.py#L1692)
+启用对手开局分支后，每局为训练席抽一次组别，整局沿用。自对局的另一席始终按自己的可见信息行动。三组轨迹都参与 PPO，更新时沿用采集时的组别与输入。**每组只计训练席提交过至少一行样本且收到 Core 终局的对局**。平局计入分母，截断和回滚排除。组别按开局概率抽取，完成局比例和样本行比例都可能偏离该概率。[抽组与计数](../worker.py#L415) · [按轮汇总](../trainer.py#L1708)
 
 | TensorBoard 标签 | 读法 |
 |---|---|

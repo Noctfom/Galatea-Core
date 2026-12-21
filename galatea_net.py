@@ -13,6 +13,7 @@ from data_types import (
     ACTION_RESPONSE_BUCKETS,
     ACTION_SIGNATURE_BYTES,
     ACTION_TARGET_SLOTS,
+    ActionOperation,
     CHAIN_CONTEXT_DIM,
     CARD_NUMERIC_FEATURE_DIM,
     CARD_RELATION_TYPE_COUNT,
@@ -381,33 +382,62 @@ class CandidateSetScorer(nn.Module):
         return (scores * self.scale).tanh().masked_fill(~(mask & (count > 1)), 0)
 
 
+def _gather_rows(table, indices):
+    """单席推理按行读取，避免历史 ONNX 为每个特征维度展开相同的行号"""
+    if table.shape[0] == 1:
+        return table[0].index_select(0, indices[0]).unsqueeze(0)
+    return table.gather(1, indices.unsqueeze(-1).expand(-1, -1, table.shape[-1]))
+
+
 class OpeningCardCondition(nn.Module):
     """按可见卡号和原持有者把己方开局逐卡表示对齐到实体槽"""
 
-    def __init__(self, width):
+    def __init__(self, width, *, extra_sources=False):
         super().__init__()
+        self.extra_sources = extra_sources
         self.entity_gate = nn.Parameter(torch.zeros(width))
         self.action_gate = nn.Parameter(torch.zeros(width))
 
-    def forward(self, batch, features):
-        ids = batch['card_idx']
+    @staticmethod
+    def _profile_tokens(batch):
         section = batch['deck_profile_section']
         valid = (
             batch['deck_profile_mask'].bool()
             & batch['deck_profile_initial_count'].gt(0)
             & (section.eq(int(DeckSection.MAIN)) | section.eq(int(DeckSection.EXTRA)))
         )
-        # 同名副本共享构筑条目，跨区歧义、未知归属或只有控制权都不能确认为己方牌
-        matches = ids.unsqueeze(-1).eq(batch['deck_profile_card_idx'].unsqueeze(1)) & valid.unsqueeze(1)
-        eligible = (
-            batch['padding_mask'].bool()
-            & batch['card_owner_role'].eq(1)
-            & ids.ge(FIRST_CARD_TOKEN_ID)
-            & matches.sum(dim=-1).eq(1)
-        )
-        index = matches.float().argmax(dim=-1)
-        aligned = features.gather(1, index.unsqueeze(-1).expand(-1, -1, features.shape[-1]))
+        return batch['deck_profile_card_idx'].masked_fill(~valid, 0)
+
+    @staticmethod
+    def _match(tokens, ids):
+        # 先在短牌表上处理有效性，再分别匹配实体与动作，避免动作输入进入历史局面缓存
+        matches = ids.unsqueeze(-1).eq(tokens.unsqueeze(1))
+        unique = matches.sum(dim=-1, dtype=torch.int32).eq(1) & ids.ge(FIRST_CARD_TOKEN_ID)
+        return matches.float().argmax(dim=-1), unique
+
+    def forward(self, batch, features, tokens=None):
+        # 同名副本共享开局条目，未知归属或只有控制权都不能确认为己方牌
+        if tokens is None:
+            tokens = self._profile_tokens(batch)
+        index, unique = self._match(tokens, batch['card_idx'])
+        eligible = unique & batch['padding_mask'].bool() & batch['card_owner_role'].eq(1)
+        aligned = _gather_rows(features, index)
         return aligned.masked_fill(~eligible.unsqueeze(-1), 0)
+
+    def extra_source_indices(self, batch, tokens=None):
+        """只关联本席额外区特殊召唤的开局卡类，保留所有原始实体指针和效果槽"""
+        if tokens is None:
+            tokens = self._profile_tokens(batch)
+        index, unique = self._match(tokens, batch['act_code'])
+        # 区域编码 7 对应额外卡组，指针的空槽值等于实体容量
+        eligible = (
+            unique & batch['act_mask'].bool() & batch['player_context'][:, :1].eq(1)
+            & batch['act_type'].eq(1) & batch['act_operation'].eq(int(ActionOperation.SPECIAL_SUMMON))
+            & batch['act_controller'].eq(1) & batch['act_location'].eq(7)
+            & batch['act_card_idx'].eq(batch['card_idx'].shape[1]).all(dim=-1)
+            & batch['deck_profile_section'].gather(1, index).eq(int(DeckSection.EXTRA))
+        )
+        return index.masked_fill(~eligible, -1)
 
 
 class SelfOpeningStyle(nn.Module):
@@ -822,7 +852,8 @@ class GalateaNet(DeckCardFeatures, nn.Module):
             if opponent_film_version(config) == 2 else None
         )
         # 逐卡出口放在已有模块之后，接续时保留旧优化器的参数顺序
-        self.opening_cards = OpeningCardCondition(self.d_model) if self_style_version(config) >= 2 else None
+        version = self_style_version(config)
+        self.opening_cards = OpeningCardCondition(self.d_model, extra_sources=version >= 3) if version >= 2 else None
 
     def refresh_opponent_evidence(self):
         """装载权重或完成一轮更新后重建可见卡片缓存"""
@@ -1137,7 +1168,8 @@ class GalateaNet(DeckCardFeatures, nn.Module):
                     *self._deck_profile_inputs(batch_dict), return_opening_cards=True,
                 )
                 self_opening_style, self_current_style = styles
-                opening_cards = self.opening_cards(batch_dict, features)
+                profile_tokens = self.opening_cards._profile_tokens(batch_dict)
+                opening_cards = self.opening_cards(batch_dict, features, profile_tokens)
             profile_valid = batch_dict['deck_profile_mask'].bool().any(dim=1)
             opening_state, opening_plan = self.opening_style(self_opening_style, auxiliary_backbone_scale)
             style_state = self_current_style + opening_state
@@ -1241,20 +1273,17 @@ class GalateaNet(DeckCardFeatures, nn.Module):
         flat_relation_idx = relation_idx.clamp(0, card_count).reshape(
             batch_size, card_count * relation_count
         )
-        gathered_relations = torch.gather(
-            relation_source,
-            1,
-            flat_relation_idx.unsqueeze(-1).expand(-1, -1, self.d_model),
-        ).reshape(batch_size, card_count, relation_count, self.d_model)
+        gathered_relations = _gather_rows(relation_source, flat_relation_idx)
         relation_mask = (
             relation_type.ne(0) & relation_idx.ge(0) & relation_idx.lt(card_count)
         ).unsqueeze(-1)
-        relation_vectors = gathered_relations + self.card_relation_type_embed(
-            relation_type
+        # 在独立的行读取结果上完成加法和遮罩，再恢复关系维度，避免反向传播复制整个视图
+        gathered_relations.add_(self.card_relation_type_embed(relation_type.flatten(1)))
+        gathered_relations.mul_(relation_mask.flatten(1, 2))
+        x_relation = gathered_relations.view(batch_size, card_count, relation_count, self.d_model).sum(dim=-2) / (
+            relation_mask.sum(dim=-2).clamp(min=1).to(gathered_relations.dtype)
         )
-        x_relation = (relation_vectors * relation_mask).sum(dim=-2) / (
-            relation_mask.sum(dim=-2).clamp(min=1).to(relation_vectors.dtype)
-        )
+        del gathered_relations
         x = x_base + x_relation
         seq_len = x.shape[1]
         x = x + self.pos_embed[:, :seq_len, :]
@@ -1445,22 +1474,23 @@ class GalateaNet(DeckCardFeatures, nn.Module):
         B, A, M = act_card_idx.shape
         D = self.d_model
         
-        # 1. 把索引展平 [B, 120, 5] -> [B, 600]
-        flat_idx = act_card_idx.view(B, A * M)
-        # 2. 扩充最后一个维度对接 d_model -> [B, 400, 512]
-        flat_idx_expanded = flat_idx.unsqueeze(-1).expand(-1, -1, D)
-
-        # 原本 memory 是 [B, 120, 512]，现在变成 [B, 121, 512]
+        # 动作塔复用已有实体表示，空槽始终指向全零行
         padding_vec = torch.zeros(B, 1, D, device=memory.device)
+        pointers = act_card_idx
         if opening_cards is not None:
-            # 只在动作塔复用实体指针，保留多选和排序的聚合方式，空指针不按动作卡名补猜
-            memory = memory + opening_cards * self.opening_cards.action_gate.tanh()
-        memory_padded = torch.cat([memory, padding_vec], dim=1)
-
-        # 3. 直接从原始 memory [B, 120, 512] 中捞取，彻底规避 4D 梯度爆炸
-        gathered_flat = torch.gather(memory_padded, 1, flat_idx_expanded) # [B, 400, 512]
-        # 4. 重新捏回需要的形状 -> [B, 120, 5, 512]
-        gathered_vecs = gathered_flat.view(B, A, M, D)
+            action_gate = self.opening_cards.action_gate.tanh()
+            memory = memory + opening_cards * action_gate
+        if self.opening_cards is not None and self.opening_cards.extra_sources:
+            # 在零行后附加开局条目，只有无指针特召的首槽可引用，效果绑定仍查原始指针
+            memory_padded = torch.cat([memory, padding_vec, features * action_gate], dim=1)
+            extra = self.opening_cards.extra_source_indices(batch_dict, profile_tokens)
+            # 原始实体指针不能直接引用追加行，越界时只读零行
+            original = act_card_idx.clamp_max(memory.shape[1])
+            first = torch.where(extra.ge(0), extra + memory.shape[1] + 1, original[..., 0])
+            pointers = torch.cat([first.unsqueeze(-1), original[..., 1:]], dim=-1)
+        else:
+            memory_padded = torch.cat([memory, padding_vec], dim=1)
+        gathered_flat = _gather_rows(memory_padded, pointers.reshape(B, A * M))
         # =========================================================
 
         is_sort = (batch_dict['act_type'] == 25).unsqueeze(-1).unsqueeze(-1).float() # [B, 120, 1, 1]
@@ -1469,7 +1499,9 @@ class GalateaNet(DeckCardFeatures, nn.Module):
         # 巧妙融合：如果是 25，应用权重；如果不是，全部按 1.0 (等价于 Sum Pooling)
         w = is_sort * weights + (1.0 - is_sort) * 1.0
         
-        target_card_vecs = (gathered_vecs * w).sum(dim=2) # [B, 120, 512]
+        # 仅改写取出的候选副本，主干、逐卡表和排序权重仍可独立复用
+        target_card_vecs = gathered_flat.mul_(w.flatten(1, 2)).view(B, A, M, D).sum(dim=2)
+        del gathered_flat
 
         type_vecs = self.act_type_embed(batch_dict['act_type']) 
         desc_vecs = self.desc_embed(batch_dict['act_desc'])     
@@ -1510,11 +1542,7 @@ class GalateaNet(DeckCardFeatures, nn.Module):
                 safe_source_entity_ids * x_sem_slots.shape[2]
                 + safe_slot_ids
             )
-            action_effect_vecs = torch.gather(
-                flat_slots,
-                1,
-                flat_effect_ids[..., None].expand(-1, -1, D),
-            )
+            action_effect_vecs = _gather_rows(flat_slots, flat_effect_ids)
             action_effect_vecs = self.final_slot_norm(action_effect_vecs)
             action_effect_vecs = action_effect_vecs * known_effects.unsqueeze(-1)
 

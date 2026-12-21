@@ -75,7 +75,7 @@ For example, `coverage_terminal=0.8` means 80% of training rows have terminal la
 
 ## 2. League: training game win rates
 
-See [league aggregation](../trainer.py#L2327), [worker settlement](../worker.py#L448), [league training](architecture_en.md#league-training-mechanism) and [Arena benchmarks and policy modes](features_en.md#launch--monitor-hub).
+See [league aggregation](../trainer.py#L2343), [worker settlement](../worker.py#L448), [league training](architecture_en.md#league-training-mechanism) and [Arena benchmarks and policy modes](features_en.md#launch--monitor-hub).
 
 All values below are **wins / games counted in the group**, in [0,1]. First/Second identifies the learner’s seat (`train_p_id`). This table includes normal prediction and deck-FiLM-off games with committed learner rows. It excludes games where the learner received the actual opponent opening style (`Oracle`). Draws and valid truncations count only in the denominator. Aborted games roll back. See Section 11 for the separate WindBot denominator.
 
@@ -96,7 +96,7 @@ A group with no counted games has no win-rate point for that iteration. Older ru
 
 ## 3. Rollout: collection outcomes and termination
 
-Reward, length and termination statistics cover all groups with committed samples, including oracle games. Collection time, accepted steps and PPO updates also include these games. See [aggregation](../trainer.py#L2349), [worker rewards and GAE](../worker.py#L129), [training loop](architecture_en.md#training-loop) and [PPO controls](quickstart_en.md).
+Reward, length and termination statistics cover all groups with committed samples, including oracle games. Collection time, accepted steps and PPO updates also include these games. See [aggregation](../trainer.py#L2365), [worker rewards and GAE](../worker.py#L129), [training loop](architecture_en.md#training-loop) and [PPO controls](quickstart_en.md).
 
 | Chart | Y-axis and aggregation | Interpretation and limits |
 |---|---|---|
@@ -117,7 +117,7 @@ Self and historical matches include both model seats’ decisions in `ep_steps`.
 
 ## 4. Auxiliary_Targets: coverage and event distribution
 
-Logging: [trainer.py label audit](../trainer.py#L2370). Computation: [summarize_auxiliary_targets](../auxiliary_targets.py#L357). Events: [event_history.py](../event_history.py#L326). Related functionality: [events and public hints](public_observations_en.md), [network and auxiliary targets](architecture_en.md#opening-decks-and-deck-encoding).
+Logging: [trainer.py label audit](../trainer.py#L2386). Computation: [summarize_auxiliary_targets](../auxiliary_targets.py#L357). Events: [event_history.py](../event_history.py#L326). Related functionality: [events and public hints](public_observations_en.md), [network and auxiliary targets](architecture_en.md#opening-decks-and-deck-encoding).
 
 The first four denominators are merged training-row counts. The last five denominators are **rows with valid NEXT_DECISION labels**. All values are proportions in [0,1], not prediction accuracy or reward.
 
@@ -137,7 +137,7 @@ Bits can coexist and need not sum to 1. coverage_terminal=0.9663 means about 96.
 
 ## 5. Auxiliary_Train: structured predictive learning
 
-Logging: [trainer.py joint loss and diagnostics](../trainer.py#L2955). Computation: [auxiliary_heads.py](../auxiliary_heads.py#L233). Related functionality: [auxiliary heads and gradient boundaries](architecture_en.md#opening-decks-and-deck-encoding).
+Logging: [trainer.py joint loss and diagnostics](../trainer.py#L2973). Computation: [auxiliary_heads.py](../auxiliary_heads.py#L233). Related functionality: [auxiliary heads and gradient boundaries](architecture_en.md#opening-decks-and-deck-encoding).
 
 These charts measure **consequence prediction**: after a specified action, will cancellation occur, which messages appear, how do resources change, and how and when does the game end? They do not score agreement with a hand-written optimal strategy or convert prediction accuracy into game reward.
 
@@ -167,7 +167,7 @@ Continuous targets are actor-relative: LP delta/8000 and zone-count delta/5, bot
 
 ## 6. Planning: latent goals and policy integration
 
-Logging: [trainer.py](../trainer.py#L3125). Computation: [goal_planner.py](../goal_planner.py#L201). Integration: [galatea_net.py](../galatea_net.py#L1416). Related functionality: [planning paths and training boundaries](architecture_en.md#opening-decks-and-deck-encoding).
+Logging: [trainer.py](../trainer.py#L3154). Computation: [goal_planner.py](../goal_planner.py#L201). Integration: [galatea_net.py](../galatea_net.py#L1446). Related functionality: [planning paths and training boundaries](architecture_en.md#opening-decks-and-deck-encoding).
 
 These charts measure a **future-oriented summary of the current position**. Unlike the action-conditioned auxiliary heads, the planner does not read which action was actually selected. State and deck context produce a vector informative about future resources, outcomes, and remaining length. Neighbouring-pair consistency measures continuity; cross-sample variation measures whether different positions remain distinguishable.
 
@@ -207,7 +207,7 @@ Histogram value axes contain tensor values, bucket heights count elements, and s
 
 ## 7. Train: current mini-batch PPO joint update
 
-Logging/computation: [trainer.py](../trainer.py#L3046). Policy shift: [ppo_control.py](../ppo_control.py#L20). Related design: [PPO framework](architecture_en.md#ppo-training-framework), [KL early stopping](architecture_en.md#interpreting-kl-early-stopping).
+Logging/computation: [trainer.py](../trainer.py#L3073). Policy shift: [ppo_control.py](../ppo_control.py#L20). Related design: [PPO framework](architecture_en.md#ppo-training-framework), [KL early stopping](architecture_en.md#interpreting-kl-early-stopping).
 
 **Policy** is the probability distribution over legal actions; **Value** is expected training return, not win probability. GAE advantage estimates whether a sampled action was better or worse than the value baseline. Policy updates increase positive-advantage action probabilities and decrease negative-advantage probabilities. Value fits GAE return targets combining later rewards and estimated values, not just terminal ±1 outcomes. See [PPO controls](quickstart_en.md#ppo-update-controls).
 
@@ -230,9 +230,21 @@ KL measures the magnitude of change, not its quality. Low KL can mean stability 
 
 High explained variance is not “95% terminal prediction accuracy”: GAE targets include value bootstrapping and this measures training samples. Outcome-classification accuracy, return-regression explained variance, and game win rate are different quantities.
 
+### Opening card representations
+
+| Metric | Measurement | Interpretation |
+| --- | --- | --- |
+| `Train/Opening_Card_Gradient_Norm` | Every 20 optimizer steps, on the Train axis. L2 norm of joint loss gradients for card attention and output normalization, after unscaling and before clipping. Excludes both gates | The first backward pass can yield zero with new gates. If gradients stay near zero with open gates, check candidate coverage and the gradient path. Compare spikes with backbone gradients and KL |
+| `Opening_Cards/Context_RMS` | Every tenth iteration after a successful PPO update. Within each group of matching card token, section and opening count, center the vectors across decks and compute their RMS after applying the entity and action gates. Report the median over groups | Measures the absolute variation of a card across opening decks. Rising gate magnitudes alone can raise this value |
+| `Opening_Cards/Context_Ratio` | Divide each group’s variation by the RMS of its uncentered gated vectors. Take the median across groups with positive denominators | For similar deck pools, increases in both metrics indicate that deck variation also gained relative weight. If the ratio rises while absolute variation falls, check for a shrinking denominator |
+
+Each measurement samples up to 64 evenly spaced indices from the player's profiles referenced that iteration and deduplicates encoded lists. Each group spans at least two decks. Both gates contribute equally regardless of play frequency. Variation needs comparable groups and the ratio needs nonzero output. **Text** under `Opening_Cards/Details` reports deck and group counts, active groups, gate RMS values, raw variation and gated total magnitude. `Skipped_OOM` indicates insufficient GPU memory for this measurement.
+
+Compare deck sources and group counts before reading trends. If both measures keep falling with stable gates, retest on a fixed sample. Larger distances alone do not establish stronger play. Use paired games to check decisions and outcomes. These diagnostics have no effect on the loss.
+
 ## 8. PPO_Update: iteration controls and actual reuse
 
-Definitions: [PPOUpdateAudit](../ppo_control.py#L47). Ordering: [trainer.py](../trainer.py#L2990). Related functionality: [PPO framework](architecture_en.md#ppo-training-framework), [KL explanation](architecture_en.md#interpreting-kl-early-stopping).
+Definitions: [PPOUpdateAudit](../ppo_control.py#L47). Ordering: [trainer.py](../trainer.py#L3008). Related functionality: [PPO framework](architecture_en.md#ppo-training-framework), [KL explanation](architecture_en.md#interpreting-kl-early-stopping).
 
 | Chart | Y-axis and aggregation | Interpretation and limits |
 |---|---|---|
@@ -264,7 +276,7 @@ For example, an iteration with Effective_Epochs≈1.05, Completed=1, Started=2 c
 
 ## 9. Performance and Configuration
 
-Sources: [collect_rollouts](../trainer.py#L1914), [run_training_loop](../trainer.py#L3192), [configuration text](../trainer.py#L1195). Related design: [central inference](architecture_en.md#central-batched-inference-service), [CUDA semantic allocation boundaries](architecture_en.md#direct-cuda-semantic-aggregation).
+Sources: [collect_rollouts](../trainer.py#L1930), [run_training_loop](../trainer.py#L3222), [configuration text](../trainer.py#L1195). Related design: [central inference](architecture_en.md#central-batched-inference-service), [CUDA semantic allocation boundaries](architecture_en.md#direct-cuda-semantic-aggregation).
 
 | Chart/text | Y-axis or contents | Interpretation and limits |
 |---|---|---|
@@ -332,7 +344,7 @@ cannot be replaced by action accuracy. See [explicit workflow and cache usage](c
 
 ## 11. WindBot main-training opponent metrics
 
-Enabling WindBot opponents records match statistics in the main PPO event file at each rollout merge. Each game contributes to its actual mirror or regular-pool mode. `Configuration/WindBot` records `mirror_probability` at game start. A value of 50% can yield different completed-game counts. Mixed selection uses `mixed` in the run configuration and `mirror` or `training-pool` in each game’s CSV row, including startup failures after mode selection. [Trainer aggregation](../trainer.py#L1711) · [Worker settlement](../worker.py)
+Enabling WindBot opponents records match statistics in the main PPO event file at each rollout merge. Each game contributes to its actual mirror or regular-pool mode. `Configuration/WindBot` records `mirror_probability` at game start. A value of 50% can yield different completed-game counts. Mixed selection uses `mixed` in the run configuration and `mirror` or `training-pool` in each game’s CSV row, including startup failures after mode selection. [Trainer aggregation](../trainer.py#L1727) · [Worker settlement](../worker.py)
 
 Completed-game counts, win and draw rates, executor breakdowns and the per-game CSV exclude the oracle group. Failures, truncations, accepted steps, response counts and timing cover all groups. The sum of `Games_Completed`, `Games_Aborted` and `Games_Truncated` therefore omits completed oracle games and can understate the number of starts.
 
@@ -381,7 +393,7 @@ Each policy forward pass and the trainer’s later sampling use the same nine ob
 2. Known cards in the opponent’s deck and cards known to have at least one copy in their hand.
 3. Previously revealed cards that may still be in the opponent’s hand.
 
-Each group contributes the mean static features of its distinct cards and `ln(1 + distinct count)`. Empty groups contribute zeros. The predictor input omits positions, reveal order, copy counts, the current decision maker, the player’s decklist and legal actions. The policy reads per-card features cached for this round. The trainer later extracts features for sampled rows without rerunning the backbone. Only the independent predictor receives gradients from this loss. [Observation sampling](../trainer.py#L1509) · [Grouping and encoding](../deck_encoder.py#L300) · [Opening targets](../deck_encoder.py#L516)
+Each group contributes the mean static features of its distinct cards and `ln(1 + distinct count)`. Empty groups contribute zeros. The predictor input omits positions, reveal order, copy counts, the current decision maker, the player’s decklist and legal actions. The policy reads per-card features cached for this round. The trainer later extracts features for sampled rows without rerunning the backbone. Only the independent predictor receives gradients from this loss. [Observation sampling](../trainer.py#L1509) · [Grouping and encoding](../deck_encoder.py#L364) · [Opening targets](../deck_encoder.py#L580)
 
 **Check holdout gain first, then test the contribution of the cards.** Open **Text → Opponent_Style_Details/Round** at the same evaluation iteration as the scalar chart. Both `Heldout_*` comparisons evaluate the supervised predictor before calibration on the same nonmirror holdout games.
 
@@ -416,7 +428,7 @@ In **Text → Opponent_Style_Details/Round**, all of the following fields start 
 - `Raw_MSE`, `Center_MSE`, `Adjusted_MSE` and `Reference_MSE` compare the original head, calibration target mean, corrected output and up to 64 historical lists. The last requires an available reference. `Unseen_Games` and other `Unseen_*` fields use only exact opening lists absent from the calibration sample. Similar builds and previous training exposure remain possible.
 - `Seconds` is included in the fit timer. `Skipped_Insufficient_History` means the preceding two iterations supplied fewer than two distinct eligible opponent lists. `Skipped_Missing_Target`, `Skipped_Invalid_Fit` and `Skipped_OOM` indicate unavailable targets, a degenerate or invalid fit, or insufficient GPU memory before publication. `Score_Skipped_Nonfinite` and `Score_Skipped_OOM` affect only evaluation after publication
 
-**Coefficient and actual influence.** The `opponent_style_film_strength` field in `Configuration/Runtime` reports the coefficient allowed at startup. The opponent opening vector enters layered FiLM, shared state and planning at the same points as the learner’s own opening vector, with independent parameters. The 0.25 coefficient multiplies the bounded opponent contributions. It cannot be interpreted as a 25% share of decision influence. The new gates and both projections start at zero. Learned weights and currently visible evidence determine the actual effect. [Opening branch](../galatea_net.py#L437) · [Layered conditioning](../galatea_net.py#L1081) · [State and planning](../galatea_net.py#L1147)
+**Coefficient and actual influence.** The `opponent_style_film_strength` field in `Configuration/Runtime` reports the coefficient allowed at startup. The opponent opening vector enters layered FiLM, shared state and planning at the same points as the learner’s own opening vector, with independent parameters. The 0.25 coefficient multiplies the bounded opponent contributions. It cannot be interpreted as a 25% share of decision influence. The new gates and both projections start at zero. Learned weights and currently visible evidence determine the actual effect. [Opening branch](../galatea_net.py#L467) · [Layered conditioning](../galatea_net.py#L1112) · [State and planning](../galatea_net.py#L1179)
 
 | TensorBoard tag | What is recorded |
 |---|---|
@@ -443,7 +455,7 @@ In **Text → Opponent_Style_Details/Round**, all of the following fields start 
 
 ### Opening style groups and win rates
 
-With opponent opening conditioning enabled, the learner draws one group per game. In self-play the other seat always acts on its own observations. All three groups contribute to PPO, which reuses the group and inputs from collection. **Each group counts only games with a Core terminal and at least one committed learner row.** Draws count in the denominator. Truncations and rollbacks are excluded. The shares of completions and training rows may differ from the assignment probabilities. [Assignment and counting](../worker.py#L415) · [Aggregation by iteration](../trainer.py#L1692)
+With opponent opening conditioning enabled, the learner draws one group per game. In self-play the other seat always acts on its own observations. All three groups contribute to PPO, which reuses the group and inputs from collection. **Each group counts only games with a Core terminal and at least one committed learner row.** Draws count in the denominator. Truncations and rollbacks are excluded. The shares of completions and training rows may differ from the assignment probabilities. [Assignment and counting](../worker.py#L415) · [Aggregation by iteration](../trainer.py#L1708)
 
 | TensorBoard tag | Interpretation |
 |---|---|

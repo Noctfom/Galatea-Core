@@ -245,6 +245,70 @@ class DeckEncoder(nn.Module):
         return deck_style, latent_outputs, per_card_features
 
 
+@torch.no_grad()
+def opening_card_statistics(model, profiles, references):
+    """同卡、同分区、同投入量跨开局构筑比较，每份构筑和每组卡各计一次"""
+    from card_vocab import FIRST_CARD_TOKEN_ID
+    from deck_protocol import DeckSection
+
+    # 只选本轮采集样本引用的己方构筑，静态表已合并异画，按实际编码去重
+    seen, rows, groups = set(), [], {}
+    columns = ('deck_profile_card_idx', 'deck_profile_section', 'deck_profile_initial_count')
+    candidates = references.unique(sorted=True)
+    if len(candidates) > 64:
+        candidates = candidates[torch.linspace(0, len(candidates) - 1, 64).round().long()]
+    for row in candidates.tolist():
+        valid = profiles['deck_profile_mask'][row].nonzero().flatten().tolist()
+        entries = [(col, tuple(int(profiles[k][row, col]) for k in columns)) for col in valid]
+        signature = tuple(sorted(key for _, key in entries))
+        if not signature or signature in seen:
+            continue
+        seen.add(signature)
+        for col, key in entries:
+            token, section, copies = key
+            if token >= FIRST_CARD_TOKEN_ID and section in (DeckSection.MAIN, DeckSection.EXTRA) and copies > 0:
+                groups.setdefault(key, []).append((len(rows), col))
+        rows.append(row)
+
+    shared = [entries for entries in groups.values() if len(entries) > 1]
+    gates = torch.stack([model.opening_cards.entity_gate, model.opening_cards.action_gate]).float().tanh()
+    gate_rms = gates.square().mean(dim=1).sqrt().cpu().tolist()
+    report = dict(Decks=len(rows), Comparable_Groups=len(shared),
+                  Entity_Gate_RMS=gate_rms[0], Action_Gate_RMS=gate_rms[1])
+    if not shared:
+        return report
+
+    cards = []
+    for start in range(0, len(rows), 16):
+        selected = rows[start:start + 16]
+        batch = {k: v[selected].to(gates.device) for k, v in profiles.items()}
+        features = model.deck_encoder(*model._deck_profile_inputs(batch, opening=True), return_per_card=True)[2]
+        cards.append(features.float().cpu())
+
+    # 先按同一卡类去均值，避免把不同卡名本身的距离当成构筑差异
+    positions = torch.tensor([pair for group in shared for pair in group])
+    values = torch.cat(cards)[positions[:, 0], positions[:, 1]]
+    sizes = torch.tensor([len(group) for group in shared])
+    index = torch.repeat_interleave(torch.arange(len(shared)), sizes)
+
+    def means(x):
+        return x.new_zeros((len(shared), x.shape[1])).index_add_(0, index, x) / sizes[:, None]
+
+    variance = means((values - means(values)[index]).square())
+    energy = means(values.square())
+    # 两条门的平方取均值等价于拼接两个分支后计算均方，省去双份向量
+    weights = gates.cpu().square().mean(dim=0)
+    signal = (variance * weights).mean(dim=1).sqrt()
+    total = (energy * weights).mean(dim=1).sqrt()
+    positive = total > 0
+    report.update(Raw_Context_RMS=variance.mean(dim=1).sqrt().quantile(0.5).item(),
+                  Context_RMS=signal.quantile(0.5).item(), Total_RMS=total.quantile(0.5).item(),
+                  Active_Groups=int(positive.sum()))
+    if positive.any():
+        report['Context_Ratio'] = (signal[positive] / total[positive]).quantile(0.5).item()
+    return report
+
+
 class DeckCardFeatures:
     """策略及其开局构筑标签共用的静态卡片特征"""
 

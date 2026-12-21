@@ -293,7 +293,7 @@ def _validate_opening_style_weights(config, weights):
     cards = {key for key in weights if key.startswith('opening_cards.')}
     if version < 2 and cards:
         raise ValueError('检查点包含未标记的自身开局逐卡权重')
-    if version == 2 and (
+    if version >= 2 and (
         cards != {'opening_cards.entity_gate', 'opening_cards.action_gate'}
         or any(not torch.is_tensor(weights[k]) or weights[k].shape != (config.get('d_model', 512),)
                for k in cards)

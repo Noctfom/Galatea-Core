@@ -672,6 +672,8 @@ def _onnx_update_examples(network):
     import torch
     from feature_encoder import GalateaEncoder
     from gamestate import DuelState
+    from data_types import ActionOperation
+    from deck_protocol import DeckSection
     from public_observation import HAND_MEMORY_KIND
 
     empty = GalateaEncoder().encode(DuelState((), (), (), ()).get_snapshot(), player_id=0)
@@ -725,6 +727,15 @@ def _onnx_update_examples(network):
             # 同时核对有逐卡表示的己方来源和不应注入的对手实体
             batch['card_owner_role'][:, 0] = 1
             batch['act_card_idx'][:, 0, 0] = 0
+            if network.opening_cards.extra_sources and len(examples) == 2 and count >= 2:
+                # 对照无指针的己方额外区特召，验证导出保留了开局来源匹配
+                batch['player_context'][:, 0] = 1
+                batch['deck_profile_section'][:, 1] = int(DeckSection.EXTRA)
+                batch['act_card_idx'][:, 1].fill_(batch['card_idx'].shape[1])
+                batch['act_type'][:, 1] = 1
+                batch['act_operation'][:, 1] = int(ActionOperation.SPECIAL_SUMMON)
+                batch['act_controller'][:, 1] = 1
+                batch['act_location'][:, 1] = 7
         batch['known_deck_flags'][:, 1, 0] = 1
         batch['known_deck_idx'][:, 1, 0] = tokens[0]
         batch['current_context_mask'][:, 3:5] = True

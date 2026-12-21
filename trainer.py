@@ -109,7 +109,7 @@ from deck_trajectory import (
 )
 from deck_encoder import (
     OPPONENT_EVIDENCE_KEYS, OPPONENT_EVIDENCE_MODE, OpponentStylePredictor,
-    encode_current_opening_styles, encode_opponent_evidence, opponent_evidence_groups,
+    encode_current_opening_styles, encode_opponent_evidence, opponent_evidence_groups, opening_card_statistics,
 )
 from deck_protocol import DECK_PROTOCOL_FORMAT_VERSION, DeckProfile, MAX_DECK_PROFILE_ENTRIES
 from inference_protocol import (
@@ -1543,6 +1543,22 @@ class PPOTrainer:
         payload = json.dumps(details, sort_keys=True, indent=2, allow_nan=False)
         self.writer.add_text('Opponent_Style_Details/Round', f'```json\n{payload}\n```', self.iteration)
 
+    def _log_opening_cards(self, profiles, total_steps):
+        """复用本轮静态表，只在更新完成后度量逐卡表示，不额外采集对局"""
+        model = getattr(self.agent.net, '_orig_mod', self.agent.net)
+        if getattr(model, 'opening_cards', None) is None or profiles is None:
+            return
+        try:
+            metrics = opening_card_statistics(model, profiles, self.merged_memory['deck_profile_index'][:total_steps])
+        except torch.cuda.OutOfMemoryError:
+            metrics = {'Skipped_OOM': 1}
+        for key in ('Context_RMS', 'Context_Ratio'):
+            if key in metrics and math.isfinite(metrics[key]):
+                self.writer.add_scalar(f'Opening_Cards/{key}', metrics[key], self.iteration)
+        details = {key: value if math.isfinite(value) else str(value) for key, value in metrics.items()}
+        payload = json.dumps(details, sort_keys=True, indent=2, allow_nan=False)
+        self.writer.add_text('Opening_Cards/Details', f'```json\n{payload}\n```', self.iteration)
+
     def _fit_opponent_style_round(self, total_steps):
         """在 PPO 临时张量释放后固定当期参数，重算目标、基线与分阶段抽样的可见状态"""
         catalog = self.opponent_deck_catalog
@@ -2649,9 +2665,11 @@ class PPOTrainer:
             self.agent.net.train()
             previous_step = self.train_step
             try:
-                self._update_policy_training(total_steps)
+                profiles = self._update_policy_training(total_steps)
             finally:
                 self.agent.net.eval()
+            if self.train_step > previous_step and getattr(self, 'iteration', 0) % 10 == 0:
+                self._log_opening_cards(profiles, total_steps)
             if getattr(self, 'opponent_deck_catalog', None) is not None:
                 self.optimizer.zero_grad(set_to_none=True)
                 if self.train_step > previous_step:
@@ -2728,7 +2746,7 @@ class PPOTrainer:
             and "deck_profile_remaining_count" in cpu_obs
         )
         device_deck_metadata = None
-        device_profile_lookup = None
+        profile_lookup = device_profile_lookup = None
         profile_references = None
         if rebuild_static_deck_fields or rebuild_static_profile_fields:
             if self.deck_profile_catalog is None:
@@ -3031,6 +3049,15 @@ class PPOTrainer:
                 for parameter in inactive_film_parameters:
                     parameter.grad = None
                 self.scaler.unscale_(self.optimizer)
+                card_norm = None
+                if should_log_diagnostics and getattr(base_network, 'opening_cards', None) is not None:
+                    # 复用既有日志频率，在主干裁剪之前读取逐卡回写层，排除两个出口门
+                    encoder = base_network.deck_encoder
+                    norms = [p.grad.detach().float().norm()
+                             for module in (encoder.card_cross_attention, encoder.card_output_norm)
+                             for p in module.parameters() if p.grad is not None]
+                    if norms:
+                        card_norm = torch.stack(norms).norm()
                 gradient_norm = nn.utils.clip_grad_norm_(base_parameters, 0.5)
                 planning_gradient_norm = (
                     nn.utils.clip_grad_norm_(planning_parameters, 1.0)
@@ -3056,6 +3083,7 @@ class PPOTrainer:
                             gradient_norm,
                             device=loss.device,
                         ).detach().float(),
+                        *((card_norm,) if card_norm is not None else ()),
                     )).cpu().tolist()
                     diagnostic_names = (
                         'Total_Loss',
@@ -3066,6 +3094,7 @@ class PPOTrainer:
                         'Clip_Fraction',
                         'Explained_Variance',
                         'Gradient_Norm',
+                        *(('Opening_Card_Gradient_Norm',) if card_norm is not None else ()),
                     )
                     log_step = self.train_step
                     for metric_name, metric_value in zip(
@@ -3188,6 +3217,7 @@ class PPOTrainer:
                 value,
                 getattr(self, 'iteration', 0),
             )
+        return profile_lookup
 
     def run_training_loop(
         self,

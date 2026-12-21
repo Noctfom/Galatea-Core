@@ -12,7 +12,7 @@ independent imitation still requires separate startup.
 
 | Item | Current stable | V4 target | Switch point |
 | --- | ---: | ---: | --- |
-| Framework | 3.20.0 | 3.x, then 4.0.0 after the deck-building/BO3 layer | Per release stage |
+| Framework | 3.20.1 | 3.x, then 4.0.0 after the deck-building/BO3 layer | Per release stage |
 | Observation revision | 19 (116 inputs) | Independent of the model protocol | Input fields, shapes or encoding semantics change |
 | Model Protocol | 4 | 4 | Switched when exact card identity landed |
 | Checkpoint Format | 3 | 3 | Required V4 metadata has landed |
@@ -134,7 +134,7 @@ Dual-profile models use three low-rank generators for global context, `self_curr
 
 `0.5 * tanh(global_raw + tanh(deck_gate) * current_raw + tanh(opening_gate) * opening_raw)`
 
-Versions 1 and 2 of `net_config.self_style_version` enable both deck paths. A zero or missing field omits the opening term. Version 2 also adds opening card features to entities and actions through independent zero-initialized gates outside layered FiLM. All three versions use the same 116 inputs and observation revision 19. Workers disable deck modulation for 10% of training duels. Central inference and PPO share a single `deck_film_mask` per duel. Both direct paths to the shared state and planner remain active.
+Versions 1, 2 and 3 of `net_config.self_style_version` enable both deck paths. A zero or missing field omits the opening term. Versions 2 and 3 also add opening card features to entities and actions through independent zero-initialized gates outside layered FiLM. Version 3 also uses the action gate for eligible Special Summon candidates from the player’s Extra Deck without entity pointers. All four versions use the same 116 inputs and observation revision 19. Workers disable deck modulation for 10% of training duels. Central inference and PPO share a single `deck_film_mask` per duel. Both direct paths to the shared state and planner remain active.
 
 With `opponent_film_version=2` a separate opponent opening generator adds `0.25 * tanh(opponent_gate) * tanh(opponent_raw)` inside the outer `tanh` above. It shares `deck_film_mask` and excludes predictions without evidence or a trained head. The opponent state and planning projections are independent of this mask. Oracle training games replace the estimate with a private vector of the same width on the learning seat. Public inputs stay unchanged. See [opponent opening conditioning](architecture_en.md#predicting-opponent-deck-style-during-play).
 

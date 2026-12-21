@@ -4,6 +4,11 @@
 
 ---
 
+## [v3.20.1] - 2026-12-21
+
+- The action gate now covers uniquely identified Special Summons from the player's Extra Deck without entity pointers. Training uses `self_style_version=3` and preserves learned gates on resume. Inference respects the saved version
+- Training records card branch gradients and absolute and relative variation of the same card across opening decks. Single-seat inference gathers features by row. Training reuses relation and action buffers to reduce peak memory
+
 ## [v3.20.0] - 2026-12-21
 
 - [Opening card representations](architecture_en.md#opening-decks-and-deck-encoding) enter policy learning through separate entity and action gates. The model uses visible card tokens, original ownership, opening relations and existing action pointers

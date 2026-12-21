@@ -82,7 +82,7 @@ MODEL_PROTOCOL_VERSION = 4
 PROTOCOL_SCHEMA_REVISION = 19
 CANDIDATE_CONTEXT_VERSION = 1
 OPPONENT_FILM_VERSION = 2
-SELF_STYLE_VERSION = 2
+SELF_STYLE_VERSION = 3
 
 
 def candidate_context_version(config):
@@ -99,14 +99,14 @@ def opponent_film_version(config):
     if type(version) is not int or version not in (0, 1, OPPONENT_FILM_VERSION):
         raise ValueError(f"unsupported opponent_film_version: {version!r}")
     if version == 2 and not self_style_version(config):
-        raise ValueError("对手开局风格调制要求 self_style_version 为 1 或 2")
+        raise ValueError("对手开局风格调制要求 self_style_version 为 1、2 或 3")
     return version
 
 
 def self_style_version(config):
-    """0 只读当前画像，1 区分开局和当前，2 同时读取己方开局逐卡表示"""
+    """0 只读当前画像，1 双路，2 增加逐卡表示，3 补充无实体指针的己方额外特召"""
     version = config.get("self_style_version", 0)
-    if type(version) is not int or version not in (0, 1, SELF_STYLE_VERSION):
+    if type(version) is not int or version not in (0, 1, 2, SELF_STYLE_VERSION):
         raise ValueError(f"unsupported self_style_version: {version!r}")
     return version
 
