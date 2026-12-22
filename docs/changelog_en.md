@@ -4,6 +4,11 @@
 
 ---
 
+## [v3.21.7] - 2026-12-22
+
+- Each seat’s visible history now scales LP changes and clips zone changes and chain depths once per window. The encoder reuses the 41 bits for identical visible card types and Link Arrows
+- All 119 inputs retain observation revision 27. Existing revision 27 ONNX exports and compatible PTH checkpoints remain usable. No changes to the policy, value function, sampling or GAE
+
 ## [v3.21.6] - 2026-12-22
 
 - Type 26 history keeps the removed card as the source. Removing the last card leaves zero targets. A remaining card with an unknown identity keeps its location without borrowing the removed card’s name

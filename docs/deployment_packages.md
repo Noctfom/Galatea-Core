@@ -1,6 +1,6 @@
 # GKG部署包：共享内容与导入规范
 
-> 适用于 Galatea-Core v3.21.6。社区工具和 Link 读取器均可使用本文公开的容器合同。
+> 适用于 Galatea-Core v3.21.7。社区工具和 Link 读取器均可使用本文公开的容器合同。
 
 PTH 的 `net_config.self_style_version` 和 ONNX 的 `galatea.self_style_version` 标明己方构筑的计算方式。缺失或 0 表示只读当前画像，1 表示同时读取开局构筑和当前画像，2 在双路基础上加入己方开局逐卡表示，3 还将可唯一确认的己方额外区特殊召唤候选接入动作门。同一轮次的 PTH 和 ONNX 必须匹配。ONNX 客户端需按[观测修订 27](public_observations.md#visible-history)提供 119 项输入。PTH 若在 `net_config` 中带有 `legacy_turn_fact_layout=absent_v1`，表示仅刷新过资产信息，仍用旧权重布局，读取时须为两条回合属性投影补零。`legacy_chain_fact_layout=absent_v1` 独立标记缺少链节投影的旧权重。载入时按固定初始化恢复入口投影，出口投影清零。
 

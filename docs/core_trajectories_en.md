@@ -1,6 +1,6 @@
 # Canonical Core trajectories, AI predictions and external ingestion
 
-This document applies to **v3.21.6**, model protocol **4**, checkpoint format **3** and observation revision **27**. See [visible history per seat](public_observations_en.md#visible-history) for selection event targets.
+This document applies to **v3.21.7**, model protocol **4**, checkpoint format **3** and observation revision **27**. See [visible history per seat](public_observations_en.md#visible-history) for selection event targets.
 Canonical traces and prediction replay arrived in 3.13.1, fixed Core decoding in 3.13.2,
 public observations in 3.13.3, and external ingestion/quality gates in 3.13.5.
 Independent `TRAJECTORY_SCHEMA_VERSION=2` in `core_trajectory.py` adds

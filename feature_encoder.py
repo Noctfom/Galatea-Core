@@ -4,7 +4,7 @@
 
 from collections import Counter
 from copy import copy
-from functools import cached_property
+from functools import cached_property, lru_cache
 
 import torch
 import numpy as np
@@ -111,6 +111,13 @@ def visible_chain_target(target, player_id):
         int(target.get('current_location', -1)) if tracked else -1,
         tracked, visible, int(target.get('code', 0)) if visible else 0,
     )
+
+
+@lru_cache(maxsize=512)
+def _visible_card_flags(card_type, link_marker):
+    """仅复用当前可见类型和连接标记的位展开，不缓存实体状态"""
+    return (tuple(float((card_type >> idx) & 1) for idx in range(32))
+            + tuple(float((link_marker >> idx) & 1) for idx in range(9)))
 
 
 class GalateaEncoder:
@@ -530,15 +537,15 @@ class GalateaEncoder:
         )
         event_lp_delta = np.zeros(
             (TRANSITION_EVENT_HISTORY_SIZE, TRANSITION_EVENT_LP_DIM),
-            dtype=np.float16,
+            dtype=np.float32,
         )
         event_zone_delta = np.zeros(
             (TRANSITION_EVENT_HISTORY_SIZE, 2 * TRANSITION_ZONE_COUNT),
-            dtype=np.int8,
+            dtype=np.int64,
         )
         event_chain = np.zeros(
             (TRANSITION_EVENT_HISTORY_SIZE, TRANSITION_EVENT_CHAIN_DIM),
-            dtype=np.uint8,
+            dtype=np.int64,
         )
         event_counts = np.zeros(
             (TRANSITION_EVENT_HISTORY_SIZE, TRANSITION_EVENT_COUNT_DIM),
@@ -607,37 +614,23 @@ class GalateaEncoder:
                 )
                 event_target_mask[index, target_index] = True
 
-            lp_delta = [event.lp_delta_p0, event.lp_delta_p1]
-            zone_delta = list(event.zone_deltas)
-            if player_id == 1:
-                lp_delta.reverse()
-                zone_delta = (
-                    zone_delta[TRANSITION_ZONE_COUNT:]
-                    + zone_delta[:TRANSITION_ZONE_COUNT]
-                )
-            event_lp_delta[index] = np.clip(
-                np.asarray(lp_delta, dtype=np.float32) / 8000.0,
-                -8.0,
-                8.0,
-            ).astype(np.float16)
-            event_zone_delta[index] = np.clip(
-                np.asarray(zone_delta, dtype=np.int64),
-                -127,
-                127,
-            ).astype(np.int8)
-            event_chain[index] = np.clip(
-                [
-                    event.chain_depth_before,
-                    event.chain_depth_after,
-                    event.max_chain_depth,
-                ],
-                0,
-                255,
+            event_lp_delta[index] = event.lp_delta_p0, event.lp_delta_p1
+            event_zone_delta[index] = event.zone_deltas
+            event_chain[index] = (
+                event.chain_depth_before, event.chain_depth_after, event.max_chain_depth
             )
             event_counts[index] = [
                 min(int(event.target_count), 255),
                 min(int(event.message_count), 255),
             ]
+
+        # 按窗口统一换席和裁剪，保留原有的浮点计算精度
+        if player_id == 1:
+            event_lp_delta = event_lp_delta[:, ::-1]
+            event_zone_delta = np.roll(event_zone_delta, TRANSITION_ZONE_COUNT, axis=1)
+        event_lp_delta = np.clip(event_lp_delta / 8000.0, -8.0, 8.0).astype(np.float16)
+        event_zone_delta = np.clip(event_zone_delta, -127, 127).astype(np.int8)
+        event_chain = np.clip(event_chain, 0, 255).astype(np.uint8)
 
         arrays = {
             "event_mask": event_mask,
@@ -1298,8 +1291,8 @@ class GalateaEncoder:
                     used_eff_0, used_eff_1, used_eff_2, used_eff_3, used_eff_4, used_eff_5, used_eff_6, used_eff_7,
                     visible_rank / 13.0, visible_link_rating / 8.0,
                 ]
-                feat = feat_numeric + [1.0 if (visible_type & (1<<idx)) else 0.0 for idx in range(32)] + [1.0 if (visible_link_marker & (1<<idx)) else 0.0 for idx in range(9)]
-                card_feats[i] = feat
+                feat_numeric.extend(_visible_card_flags(visible_type, visible_link_marker))
+                card_feats[i] = feat_numeric
 
                 card_races[i], card_attrs[i], card_setcodes[i] = model_card_metadata(
                     visible_race, visible_attr, visible_setcodes

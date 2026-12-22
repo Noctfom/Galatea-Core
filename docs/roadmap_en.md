@@ -1,6 +1,6 @@
 # 🗺️ Development Roadmap
 
-> Applies to v3.21.6. Checked items have landed; unchecked items are TODOs. Full V4 deployment does not mean deck-building/BO3 or long-run acceptance is complete.
+> Applies to v3.21.7. Checked items have landed; unchecked items are TODOs. Full V4 deployment does not mean deck-building/BO3 or long-run acceptance is complete.
 
 ## Collection scheduling and runtime visibility
 
@@ -43,6 +43,7 @@ See the [V4 Protocol Implementation Specification](protocol_v4_implementation_en
 - [x] 3.21.4 Keep each seat’s latest 16 visible transitions so private selections cannot displace the other seat’s history
 - [x] 3.21.5 Try alternative leaf choices in Arena after two identical Type 26 select/unselect or cancel cycles
 - [x] 3.21.6 Keep the removed card as the Type 26 event source and record zero targets when the selection becomes empty
+- [x] 3.21.7 Batch history clipping by seat and reuse the bit expansion of visible card types and Link Arrows
 - [ ] Compare resources and outcomes across continuations from the same decision to evaluate how the policy uses ongoing effects
 - [ ] Expand the roster with documented training-family holdouts and more independent deals to measure small strength changes and cross-family generalization
 - [ ] Measure generalization to unfamiliar builds during resumed training and compare policy strength with opponent FiLM on and off using equal collection budgets and paired deals with swapped seats
