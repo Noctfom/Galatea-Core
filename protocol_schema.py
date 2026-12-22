@@ -37,12 +37,14 @@ from deck_encoder import DECK_LATENT_COUNT, DECK_SECTION_COUNT
 from deck_protocol import MAX_DECK_PROFILE_ENTRIES, DeckSection
 from data_types import (
     ACTION_OPERATION_COUNT,
+    ACTION_TARGET_SLOTS,
     CARD_ADDITIONAL_OVERLAY_SLOTS,
     CARD_COUNTER_SLOTS,
     CARD_COUNTER_TYPE_BYTES,
     CARD_RELATION_SLOTS,
     CARD_REASON_BYTES,
     CARD_STATUS_BITS,
+    TURN_NAME_BYTES,
     FIELD_ZONE_BITS,
     FIELD_ZONE_BYTES,
     GLOBAL_FEATURE_DIM,
@@ -79,7 +81,7 @@ class ObservationProtocolMismatchError(ValueError):
 
 
 MODEL_PROTOCOL_VERSION = 4
-PROTOCOL_SCHEMA_REVISION = 19
+PROTOCOL_SCHEMA_REVISION = 23
 CANDIDATE_CONTEXT_VERSION = 1
 OPPONENT_FILM_VERSION = 2
 SELF_STYLE_VERSION = 3
@@ -193,6 +195,17 @@ def _schema_descriptor(card_vocabulary):
             "card_inputs": ["card_zone", "card_position"],
             "chain_inputs": ["c_zone", "c_position"],
             "action_inputs": ["act_location", "act_position"],
+        },
+        "turn_facts": {
+            "card_turn_facts": [120, 1 + TURN_NAME_BYTES],
+            "act_turn_facts": [120, 1 + ACTION_TARGET_SLOTS, TURN_NAME_BYTES],
+            "storage": "uint8",
+            "entry": "controller_zone_unknown_0_this_turn_1_earlier_2_no_opponent_hand",
+            "activation": "MSG70_trigger_controller_original_card_model_identity_reset_40_162",
+            "name_bytes": ["self_flags", "self_slot_mask", "opponent_flags", "opponent_slot_mask"],
+            "flags": ["observed", "repeated", "unbound_slot"],
+            "slots": "exact_zero_based_lsb_first_8",
+            "action_rows": "visible_action_code_then_aligned_explicit_target_codes",
         },
         "public_card_state": {
             "source": "public_legacy_ygopro_core_query_card",
@@ -339,6 +352,21 @@ def _schema_descriptor(card_vocabulary):
             "direct_deck_intent_path": True,
         },
         "action_semantics": {
+            "selection_state": {
+                "material_sets": "15_20_23_multi_sort_aligned_targets_before_limit_omit_wire",
+                "mandatory": "23_mandatory_and_optional_sorted_separately",
+                "extra_instances": "visible_state_tiebreak_and_signature_including_unselect_focus",
+                "extra_moves": "shift_sparse_slots_drop_facedown_tracking_on_shuffle",
+                "sort_card": "25_reply_rank_per_original_index",
+            },
+            "unordered_extra": {
+                "scope": ["11_special_summon", "15_select_card", "26_select_unselect"],
+                "sequence": "zero_in_action_and_transition_for_extra_only",
+                "response": "omit_extra_menu_indices_and_select_card_macro_wire",
+                "targets": "controller_zone_nonextra_sequence_position_visible_code_before_truncation",
+                "signature": "omit_extra_sequence_and_extra_entity_slot",
+                "entities": "visible_order_per_owner_zero_sequence_remap_references",
+            },
             "operation_input": {
                 "name": "act_operation",
                 "shape": [120],
@@ -505,9 +533,41 @@ def _protocol_descriptor_hash(descriptor):
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _revision_22_descriptor(card_vocabulary):
+    """重建尚未加入本次入区时间和同名发动记录的观测描述"""
+    descriptor = _schema_descriptor(card_vocabulary)
+    descriptor['schema_revision'] = 22
+    descriptor.pop('turn_facts')
+    return descriptor
+
+
+def _revision_21_descriptor(card_vocabulary):
+    """重建连锁结束时额外区提示按内核到达顺序编码的观测描述"""
+    descriptor = _revision_22_descriptor(card_vocabulary)
+    descriptor['schema_revision'] = 21
+    descriptor['transition_history']['event_protocol'].pop('extra_hint_removal_order')
+    return descriptor
+
+
+def _revision_20_descriptor(card_vocabulary):
+    """重建普通多选仍保留生成顺序的观测描述"""
+    descriptor = _revision_21_descriptor(card_vocabulary)
+    descriptor['schema_revision'] = 20
+    descriptor['action_semantics'].pop('selection_state')
+    return descriptor
+
+
+def _revision_19_descriptor(card_vocabulary):
+    """重建额外卡组候选仍带协议序号的旧观测描述"""
+    descriptor = _revision_20_descriptor(card_vocabulary)
+    descriptor['schema_revision'] = 19
+    descriptor['action_semantics'].pop('unordered_extra')
+    return descriptor
+
+
 def _revision_18_descriptor(card_vocabulary):
     """重建种族、属性与系列仍按旧表取模时的观测描述"""
-    descriptor = _schema_descriptor(card_vocabulary)
+    descriptor = _revision_19_descriptor(card_vocabulary)
     descriptor['schema_revision'] = 18
     descriptor.pop('card_features')
     return descriptor
@@ -555,13 +615,15 @@ def observation_protocol_update(container, *, card_vocabulary=None):
     vocabulary = card_vocabulary or get_default_card_vocabulary()
     source = container.get('protocol_schema_revision')
     if (container.get('model_protocol_version') != MODEL_PROTOCOL_VERSION
-            or type(source) is not int or source not in (14, 15, 16, 17, 18)):
+            or type(source) is not int or source not in (14, 15, 16, 17, 18, 19, 20, 21, 22)):
         return None
     if source == 14:
         previous = _revision_14_schema_hash(vocabulary)
     else:
         describe = {15: _revision_15_descriptor, 16: _revision_16_descriptor,
-                    17: _revision_17_descriptor, 18: _revision_18_descriptor}[source]
+                    17: _revision_17_descriptor, 18: _revision_18_descriptor,
+                    19: _revision_19_descriptor, 20: _revision_20_descriptor,
+                    21: _revision_21_descriptor, 22: _revision_22_descriptor}[source]
         previous = _protocol_descriptor_hash(describe(vocabulary))
     if container.get('protocol_schema_hash') != previous:
         return None
@@ -572,9 +634,14 @@ def observation_protocol_update(container, *, card_vocabulary=None):
         "runtime_protocol_schema_hash": _protocol_descriptor_hash(_schema_descriptor(vocabulary)),
         "status": {14: "current_context_input_extension", 15: "position_free_public_hand_memory",
                    16: "receiver_visible_selection_candidates", 17: "alternate_art_projection",
-                   18: "card_feature_encoding"}[source],
+                   18: "card_feature_encoding", 19: "unordered_extra_selection",
+                   20: "selection_state_and_sort_order", 21: "extra_hint_removal_order",
+                   22: "visible_card_turn_facts"}[source],
         "weights_preserved": True,
-        "message": "实体保留原卡号，模型归并确认的异画，种族和属性按位拆分旧权重，子系列分支从零输出开始，旧 ONNX 需从对应 PTH 重导出",
+        "message": ("" if source >= 19 else "模型合并确认的异画，种族和属性按位拆分旧权重，子系列补充向量从零输出开始，")
+                   + ("" if source >= 21 else "额外区个体状态、多选组合和排序应答已更新，")
+                   + ("" if source >= 22 else "连锁结束时的同组额外区提示撤销已按序号整理，原模型出招可能变化，")
+                   + "新增可见卡片的入区时间和同名发动记录，新增投影从零开始，旧 ONNX 需从对应 PTH 重导出",
     }
 
 

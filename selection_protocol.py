@@ -4,12 +4,37 @@ import io
 import struct
 from math import gcd
 
+from game_constants import LocationInfo, Zone
+
 
 CORE_RESPONSE_BUFFER_SIZE = 512
 CANCEL_RESPONSE = b"\xff\xff\xff\xff"
 SELECTION_RESPONSE_MSGS = frozenset({15, 20, 23, 26})
-MATERIAL_PROPOSAL_REVISION = 2
+MATERIAL_PROPOSAL_REVISION = 4
 PRIVATE_CARD_SELECTION_MSGS = frozenset({15, 20, 26})
+
+
+def is_extra_location(raw):
+    """只识别独立额外区，空指针和叠放素材不参与处理"""
+    return raw is not None and raw >= 0 and (raw >> 8) & 0xff == Zone.EXTRA
+
+
+def selection_target_order(msg_type, locations, codes, *, mandatory=0, states=(), values=()):
+    """仅整理一次提交中的无序素材，必选素材留在前段，输入须已按本席可见性投影"""
+    if msg_type not in (15, 20, 23, 26) or not locations:
+        return None
+    if (msg_type == 26 or len(locations) == 1) and not any(map(is_extra_location, locations)):
+        return None
+
+    def key(index):
+        controller, zone, sequence, position = LocationInfo.decode(locations[index])
+        code = codes[index] if index < len(codes) else 0
+        state = states[index] if index < len(states) else ()
+        value = values[index] if index < len(values) else 0
+        return (msg_type == 23 and index >= mandatory, controller, zone,
+                0 if zone == Zone.EXTRA else sequence, position, code, state, value)
+
+    return sorted(range(len(locations)), key=key)
 
 
 def project_selection_payload(msg_type, payload, resolve_code=None):

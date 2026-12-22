@@ -12,8 +12,8 @@ independent imitation still requires separate startup.
 
 | Item | Current stable | V4 target | Switch point |
 | --- | ---: | ---: | --- |
-| Framework | 3.20.1 | 3.x, then 4.0.0 after the deck-building/BO3 layer | Per release stage |
-| Observation revision | 19 (116 inputs) | Independent of the model protocol | Input fields, shapes or encoding semantics change |
+| Framework | 3.21.0 | 3.x, then 4.0.0 after the deck-building/BO3 layer | Per release stage |
+| Observation revision | 23 (118 inputs) | Independent of the model protocol | Input fields, shapes or encoding semantics change |
 | Model Protocol | 4 | 4 | Switched when exact card identity landed |
 | Checkpoint Format | 3 | 3 | Required V4 metadata has landed |
 | Trajectory Schema | 2 (core_trajectory.py) | Independent of model/checkpoint versions | Raw trajectory format changes |
@@ -21,7 +21,7 @@ independent imitation still requires separate startup.
 
 These versions are independent. Once Model Protocol 4 is enabled, it remains fixed throughout V4 development. Field inventories, tensor shapes, and `protocol_schema_hash` prevent intermediate artifacts from being mixed.
 
-Compatible PTH checkpoints with a known revision 14–18 contract can resume training. Re-export older ONNX graphs from their matching PTH files. Exact replay and caches still require the original observation identity. See [continuation and replay](public_observations_en.md#continuation-and-replay).
+Compatible PTH checkpoints with a known revision 14–22 contract can resume training. Re-export older ONNX graphs from their matching PTH files. Exact replay and caches still require the original observation identity. See [continuation and replay](public_observations_en.md#continuation-and-replay).
 
 V4 trains from scratch. V3 weights, optimizer/scaler state, and historical opponent pools are not migrated. V3 models and Link remain supported by the archived V3 runtime.
 
@@ -134,7 +134,7 @@ Dual-profile models use three low-rank generators for global context, `self_curr
 
 `0.5 * tanh(global_raw + tanh(deck_gate) * current_raw + tanh(opening_gate) * opening_raw)`
 
-Versions 1, 2 and 3 of `net_config.self_style_version` enable both deck paths. A zero or missing field omits the opening term. Versions 2 and 3 also add opening card features to entities and actions through independent zero-initialized gates outside layered FiLM. Version 3 also uses the action gate for eligible Special Summon candidates from the player’s Extra Deck without entity pointers. All four versions use the same 116 inputs and observation revision 19. Workers disable deck modulation for 10% of training duels. Central inference and PPO share a single `deck_film_mask` per duel. Both direct paths to the shared state and planner remain active.
+Versions 1, 2 and 3 of `net_config.self_style_version` enable both deck paths. A zero or missing field omits the opening term. Versions 2 and 3 also add opening card features to entities and actions through independent zero-initialized gates outside layered FiLM. Version 3 also uses the action gate for eligible Special Summon candidates from the player’s Extra Deck without entity pointers. All four versions use the same 118 inputs and observation revision 23. Workers disable deck modulation for 10% of training duels. Central inference and PPO share a single `deck_film_mask` per duel. Both direct paths to the shared state and planner remain active.
 
 With `opponent_film_version=2` a separate opponent opening generator adds `0.25 * tanh(opponent_gate) * tanh(opponent_raw)` inside the outer `tanh` above. It shares `deck_film_mask` and excludes predictions without evidence or a trained head. The opponent state and planning projections are independent of this mask. Oracle training games replace the estimate with a private vector of the same width on the learning seat. Public inputs stay unchanged. See [opponent opening conditioning](architecture_en.md#predicting-opponent-deck-style-during-play).
 

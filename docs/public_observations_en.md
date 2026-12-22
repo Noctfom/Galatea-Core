@@ -1,6 +1,6 @@
 # Public observations, prompts and chain context
 
-> The current contract uses Model Protocol V4, checkpoint format 3 and observation revision 19 with 116 inputs. Historical sections describe each feature at its introduction.
+> The current contract uses Model Protocol V4, checkpoint format 3 and observation revision 23 with 118 inputs. Historical sections describe each feature at its introduction.
 
 ## Card codes in a duel and in the model
 
@@ -17,8 +17,42 @@ Deck profiles, remaining decks, visible cards and declaration actions use the sa
 
 Each card has up to four 16-bit set codes. The low 12 bits identify the family and the upper four identify its subseries. The network pairs the two within each slot before pooling across slots. Lua effect conditions follow the same convention. Individual Lua race and attribute constants share vectors with board observations. Each of `RACE_ALL` and `ATTRIBUTE_ALL` has its own row.
 
+### Extra Deck and selection order
+
+The engine uses slot numbers to address cards. Compare actions by card, operation, visible state and targets. The same card may require a different reply after reordering.
+
+- For Extra Deck Special Summons (Type 11), material selection (Types 15, 20 and 23) and selection or deselection (Type 26), Extra Deck sequence features in actions and history are zero. Keep field slots, known Main Deck positions, controllers, battle positions and multiplicity. After an insertion or removal, shift tracked Extra Deck entities. A shuffle clears face-down positions and retains face-up cards
+- Sort multi-card sets for Types 15, 20 and 23 before keeping five explicit targets. Keep mandatory Type 23 cards first, sorting each group separately by controller, zone, non-Extra sequence, position and visible card code. Use visible instance state and material value to resolve ties. Move references, codes and values together. Record the first target as the source. Preserve the full set in the action signature without the wire permutation
+- Keep the sequence of Type 26 operations. For a result set containing Extra Deck cards, use the same ordering within that set. Track the selected or deselected card separately. Distinguish finishing from cancelling. For Extra Deck copies, retain visible differences such as used effects in the action signature even beyond the fifth target
+- Order tied Type 15 Extra Deck candidates by visible information. Candidate budgets and random sampling still apply. Hidden identities cannot participate in ordering. Remap relations, hint hosts and action references to the new entity slots
+- Type 25 is ordered. For original cards A, B, C and a desired order B, C, A, reply with `[2, 0, 1]`, the new rank of each original card. Type 21 keeps its separate ordering convention
+
+### Extra Deck hint removals
+
+When a chain ends (Type 74), Core may remove several copies of a hint in different orders. The model orders the first uninterrupted group of Extra Deck description removals (Type 160, subtype 7) by slot number. The controller, position byte and description must match. A different public event or decision ends the group. Private notices do not split it.
+
+For example, slots `6, 3, 11, 2` and `2, 11, 6, 3` both become `2, 3, 6, 11`. Repeated removals keep their multiplicity. Slot timestamps stay in place. Only the first eight notices fit in each transition after ordering. Further notices set `MESSAGE_OVERFLOW`. The actual hint references and raw captures still follow the original packets. A different packet order can still fail exact replay.
+
+<a id="turn-facts"></a>
+### Zone entry and activations this turn
+
+A card can enter the Graveyard without activating. Another copy can activate while an older copy remains in the Graveyard. The model receives these two facts separately.
+
+| Input | Layout per observation |
+| --- | --- |
+| `card_turn_facts` | `uint8[120,5]` aligned with `card_idx`. The first byte records entry into the current seat and zone. 0 means unknown, 1 this turn, 2 earlier. The other four bytes describe activations |
+| `act_turn_facts` | `uint8[120,6,4]`. Row 0 follows `act_code`. Rows 1–5 follow the ordered, visible `act_target_code` slots. Each row describes activations. Entity pointers can also supply the target’s entry time |
+
+The four bytes give the viewer’s flags and slot mask, then the opponent’s flags and slot mask. Flag bits 0, 1 and 2 indicate an observed activation, a repeated activation, and at least one unbound effect. Slots 0–7 map to bits 0–7. An opponent’s Ash Blossom entering the Graveyard after one activation with description zero yields `[1,0,0,5,0]`. Negation leaves this record intact. Zero flags mean no activation was observed. They say nothing about legality.
+
+- Use the trigger controller and card code from public Type 70. Share identity only for confirmed artwork variants in the vocabulary. Keep distinct printed effects separate, even for names shared by rule. Temporary name changes never rewrite history. Clear on Type 40, reset or Type 162
+- A flip or reposition within one seat and zone preserves entry time. Moving to another zone or seat starts a new interval. Initial draws belong to turn 0. A query alone cannot date entry. Lose the timestamp when shuffling breaks the match. Never expose an opposing hand card’s entry time, even on temporary reveal
+- A tracked copy keeps its used effect slots when it changes position within the same seat and zone and its known card code matches. A shuffle that breaks this link clears the individual record. Public activations for that card identity remain available for the turn
+- Unidentified, hidden and padding rows carry zeros. Only visible cards and candidates receive these facts. Persistent negation, resolution and usage restrictions require separate evidence
+
 ### Continuation and replay
 
+- Validated PTH checkpoints from revisions 19–22 can start fresh rollouts with revision 23. Added projections start at zero and existing parameters retain Adam moments. Corrected indexing in continuous zones can change per-copy usage flags. Link encoders must match revision 23 and candidate generation revision 4
 - After vocabulary, semantic and observation checks, PTH checkpoints from revisions 14–18 initialize each new row from the old card feature table. Formerly shared rows start with identical values and can learn independently. Existing Adam moments follow the same mapping. Subseries contributions start at zero. Full masks and corrected declarations can change a model’s choices.
 - Re-export older ONNX graphs from the matching PTH under **Update Manager → ONNX Engine Update**. Older compiled tables lack subseries data. Core rebuilds them automatically when the complete knowledge base, code vectors and index are available. Deployments with compiled assets alone need a matching table and catalog.
 - Encoded trajectories and imitation caches require their original observation contract. A complete raw capture can be encoded again only if the engine, database, loaded card data, Lua scripts, vocabulary and semantic assets match and replay verifies messages, seats, responses and the terminal result. The recorded card codes remain intact.
@@ -127,7 +161,7 @@ Lua parsing preserves `public_hint_parent_desc_ids` while source is available; c
 
 The legacy vector collapse was confirmed in3.13.4 as missing/empty-source generation plus key-only reuse, not coarse hashes. The trusted rebuild produced26,092 distinct vectors for27,647 slots, with27 explicitly incomplete static origins. These are dated rebuild evidence, not fixed quality requirements; inspect current assets through Code Semantic Quality or `semantic-check`. See [provenance repairs and activation](code_semantics_en.md).
 
-The common23-field specification stores IDs/categories/parameters, not expanded vectors:128 current hints,256 positions per deck, and8 ordered notifications per event across16 events. Public coordinates retain full8-bit sequence/material indices. Hint overflow rejects incomplete observations; event-notification overflow keeps the first8 and sets MESSAGE_OVERFLOW.
+The common23-field specification stores IDs/categories/parameters, not expanded vectors:128 current hints,256 positions per deck, and8 ordered notifications per event across16 events. Public coordinates retain full8-bit sequence/material indices. Hint overflow rejects incomplete observations; event-notification overflow keeps the first eight after ordering and sets MESSAGE_OVERFLOW.
 
 A maximum128-dimensional lightweight branch pools hints/known positions. Host residuals enter the existing120-card backbone; dynamic global context joins policy/value/shared planning, without changing stable DeckProfile/style or exposing Side. Ordered notifications use the existing event encoder. Zero-initialized bounded gates preserve initial outputs for identical shared weights, but learning these new facts can subsequently change strategy. Empty pools are safe; identity IDs are not numeric magnitudes and elapsed age uses log scaling.
 

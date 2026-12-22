@@ -12,6 +12,10 @@ CARD_RELATION_TYPE_COUNT = 5
 CARD_ADDITIONAL_OVERLAY_SLOTS = 15
 CARD_COUNTER_SLOTS = 8
 CARD_STATUS_BITS = 3
+# 每席两个字节记录发动标志和已知效果槽，卡片另有一个入区时间字节
+TURN_NAME_BYTES = 4
+CARD_TURN_FEATURE_DIM = 2 + 2 * (3 + 8)
+ACTION_TURN_FEATURE_DIM = 2 * (CARD_TURN_FEATURE_DIM - 2)
 FIELD_ZONE_BITS = 32
 CARD_REASON_BYTES = 4
 CARD_COUNTER_TYPE_BYTES = 2
@@ -218,6 +222,7 @@ class CardEntity:
     counter_items: list = field(default_factory=list)
     relation_indices: list = field(default_factory=list)
     relation_types: list = field(default_factory=list)
+    entered_zone_turn: int = -1  # 本次进入当前区域的回合，未知时不推测
 
 @dataclass
 class GameAction:
@@ -335,3 +340,5 @@ class GameSnapshot:
     opponent_hand_memory: tuple = ((), ())
     # 仅供局内查重，记录两个决策点之间已经发生的公开进展
     loop_public_progress: int = 0
+    # 仅记录本回合公开发动的原卡密，两个席位分别保留标志及已证实的效果槽
+    turn_activations: dict = field(default_factory=dict)

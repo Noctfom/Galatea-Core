@@ -1,6 +1,6 @@
 # 🗺️ Development Roadmap
 
-> Applies to v3.20.1. Checked items have landed; unchecked items are TODOs. Full V4 deployment does not mean deck-building/BO3 or long-run acceptance is complete.
+> Applies to v3.21.0. Checked items have landed; unchecked items are TODOs. Full V4 deployment does not mean deck-building/BO3 or long-run acceptance is complete.
 
 ## Collection scheduling and runtime visibility
 
@@ -33,6 +33,11 @@ See the [V4 Protocol Implementation Specification](protocol_v4_implementation_en
 - [x] 3.19.10 improves gradient precision for opponent deck projections and removes redundant copies in layered FiLM
 - [x] 3.20.0 Train per-card representations conditioned on the player's opening deck during duels
 - [x] 3.20.1 Check per-card coverage and gradients and reduce rollout and training costs
+- [x] 3.20.2 Separate Extra Deck slot numbers from model features for Special Summons, selection and deselection
+- [x] 3.20.3 Track successive Extra Deck moves and distinct copies, and distinguish material sets from explicit ordering
+- [x] 3.20.4 Stabilize the order of matching Extra Deck hint removals after a chain ends
+- [x] 3.21.0 Record visible zone entry and turn activations for each seat on cards and action candidates
+- [ ] Associate resolved chain links with public card movements and distinguish effects that persist across turns
 - [ ] Expand the roster with documented training-family holdouts and more independent deals to measure small strength changes and cross-family generalization
 - [ ] Measure generalization to unfamiliar builds during resumed training and compare policy strength with opponent FiLM on and off using equal collection budgets and paired deals with swapped seats
 - [ ] Define verifiable candidates and missing labels for hidden cards and opponent reactions. Distinguish a legal response opportunity from an actual activation and verify input visibility from the acting seat

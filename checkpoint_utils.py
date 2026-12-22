@@ -10,6 +10,7 @@ from pathlib import Path
 
 import torch
 
+from data_types import ACTION_TURN_FEATURE_DIM, CARD_TURN_FEATURE_DIM
 from deck_protocol import OPPONENT_EVIDENCE_MODE
 from protocol_schema import (
     CANDIDATE_CONTEXT_VERSION,
@@ -34,6 +35,8 @@ OPPONENT_EVIDENCE_TARGET_MODE = 'current_opening_public_v2'
 DEFAULT_MODEL_PREFIX = "galatea"
 MAX_CHECKPOINT_FILE_BYTES = 32 * 1024 * 1024 * 1024
 LEGACY_CARD_EMBEDDING_LAYOUT = 'modulo_v1'
+LEGACY_TURN_FACT_LAYOUT = 'absent_v1'
+_TURN_PROJECTIONS = {'card_turn_proj': CARD_TURN_FEATURE_DIM, 'action_turn_proj': ACTION_TURN_FEATURE_DIM}
 # 旧表行数和可单独表示的位数，末行另留给 Lua 的全种族或全属性条件
 _CARD_EMBEDDING_ROWS = {'race_embed.weight': (30, 26), 'attr_embed.weight': (10, 7)}
 
@@ -269,6 +272,16 @@ def uses_legacy_card_embeddings(config):
     return type(revision) is int and 14 <= revision <= 18
 
 
+def uses_legacy_turn_facts(config):
+    """重导出会刷新协议号，仍需辨认原文件中没有回合属性投影的旧布局"""
+    if 'legacy_turn_fact_layout' in config:
+        if config['legacy_turn_fact_layout'] != LEGACY_TURN_FACT_LAYOUT:
+            raise ValueError('检查点的回合属性布局标记无效')
+        return True
+    revision = config.get('protocol_schema_revision')
+    return type(revision) is int and 14 <= revision <= 22
+
+
 def _opening_style_shapes(config):
     """双方开局分支具有相同的分层调制、场面和规划投影形状"""
     # v1 的分层投影宽度和规划维度为固定值，读取外部检查点时无需构造网络
@@ -317,6 +330,16 @@ def _validate_policy_weights(checkpoint):
     config = checkpoint['net_config']
     weights = checkpoint['model_state_dict']
     _validate_opening_style_weights(config, weights)
+    legacy_turn = uses_legacy_turn_facts(config)
+    present_turn = {k for k in weights if k.startswith(('card_turn_proj.', 'action_turn_proj.'))}
+    if present_turn or 'card_status_proj.weight' in weights:
+        shapes = {} if legacy_turn else {f'{k}.weight': (config.get('d_model', 512), size)
+                                        for k, size in _TURN_PROJECTIONS.items()}
+        if present_turn != shapes.keys() or any(
+            not torch.is_tensor(weights[k]) or tuple(weights[k].shape) != shape
+            for k, shape in shapes.items()
+        ):
+            raise ValueError('检查点的回合属性投影与权重布局不符')
     legacy = uses_legacy_card_embeddings(config)
     if any(name in weights for name in _CARD_EMBEDDING_ROWS):
         for name, (old_rows, bits) in _CARD_EMBEDDING_ROWS.items():
@@ -622,6 +645,12 @@ def restore_model_state_strict(model, checkpoint):
         # 旧模型已有逐卡注意力参数，只需为两条新出口补零
         weights = {**weights, **{f'opening_cards.{key}': torch.zeros_like(value)
                                 for key, value in cards.state_dict().items()}}
+    if uses_legacy_turn_facts(checkpoint.get('net_config', {})):
+        # 只给确实没有该输入的旧模型补零，新模型缺失参数仍由严格加载报错
+        if any(key.startswith(('card_turn_proj.', 'action_turn_proj.')) for key in weights):
+            raise ValueError('旧回合属性布局不应包含回合属性投影')
+        weights = {**weights, **{f'{name}.weight': torch.zeros_like(getattr(model, name).weight)
+                                for name in _TURN_PROJECTIONS if hasattr(model, name)}}
     model.load_state_dict(weights, strict=True)
     if opponent is not None:
         if migrate_opponent:
@@ -636,6 +665,7 @@ def training_network_config(config):
     """为新训练或接续训练选择当前策略头，推理仍按文件中记录的架构"""
     normalized = apply_current_protocol_metadata(config)
     normalized.pop('legacy_card_embedding_layout', None)
+    normalized.pop('legacy_turn_fact_layout', None)
     normalized["candidate_context_version"] = CANDIDATE_CONTEXT_VERSION
     normalized["opponent_film_version"] = OPPONENT_FILM_VERSION
     normalized["self_style_version"] = SELF_STYLE_VERSION
@@ -667,6 +697,8 @@ def restore_training_optimizer(optimizer, model, checkpoint):
     keep_cards = cards is not None and self_style_version(checkpoint['net_config']) >= 2
     if cards is not None and not keep_cards:
         new_params.extend(cards.parameters())
+    if uses_legacy_turn_facts(checkpoint.get('net_config', {})):
+        new_params.extend(getattr(model, name).weight for name in _TURN_PROJECTIONS if hasattr(model, name))
     if new_params:
         groups = state["param_groups"]
         if len(groups) != 1 or len(optimizer.param_groups) != 1:
@@ -674,22 +706,22 @@ def restore_training_optimizer(optimizer, model, checkpoint):
         current = optimizer.param_groups[0]["params"]
         old_ids = groups[0]["params"]
         current_ids = {id(p) for p in current}
-        appended = [id(p) for p in new_params if id(p) in current_ids]
-        # 已有逐卡出口时，新增的对手分支会插在两个旧门之前，必须把旧门的动量移到新尾部
-        end_ids = [id(p) for p in cards.parameters() if id(p) in current_ids] if keep_cards else []
-        kept = len(current) - len(appended) - len(end_ids)
-        retained_ids = dict(enumerate(range(kept)))
+        # 新层可能同时出现在旧逐卡门的前后，跳过新参数后按原注册顺序恢复旧编号
+        added = {id(p) for p in new_params}
+        retained_ids = {}
         retired = 0
+        tail = set()
         if opponent is not None and source_version == 1:
             # v1 在子系列和己方开局分支之前注册两个投影，PPO 还登记四个冻结预测参数，BC 不登记
             retired = 6 if id(next(opponent.predictor.parameters())) in current_ids else 2
             tail = {id(p) for name, p in model.named_parameters()
-                    if name.startswith(('subseries.', 'opening_style.'))}
-            retained_ids = {i: i + retired if id(p) in tail else i for i, p in enumerate(current[:kept])}
-        for i in range(len(end_ids)):
-            retained_ids[kept + len(appended) + i] = kept + retired + i
-        if (old_ids != list(range(kept + retired + len(end_ids)))
-                or [id(p) for p in current[kept:]] != appended + end_ids
+                    if name.startswith(('subseries.', 'opening_style.', 'opening_cards.',
+                                        'card_turn_proj.', 'action_turn_proj.'))}
+        for index, param in enumerate(current):
+            if id(param) not in added:
+                retained_ids[index] = len(retained_ids) + (retired if id(param) in tail else 0)
+        if (old_ids != list(range(len(retained_ids) + retired))
+                or [id(p) for p in current] != [id(p) for p in model.parameters() if id(p) in current_ids]
                 or not set(state["state"]).issubset(old_ids)):
             raise ValueError("旧检查点的 Adam 参数顺序与策略迁移不符")
         # 部分参数未收到梯度，没有状态条目，不能按 state 的遍历顺序匹配
@@ -698,7 +730,7 @@ def restore_training_optimizer(optimizer, model, checkpoint):
         state = {**state, 'state': slots, "param_groups": [{**groups[0], "params": list(range(len(current)))}]}
         if migrate_embeddings:
             names = {id(model.get_parameter(name)): name for name in _CARD_EMBEDDING_ROWS}
-            for index, parameter in enumerate(current[:kept]):
+            for index, parameter in enumerate(current):
                 name = names.get(id(parameter))
                 if name is None or index not in slots:
                     continue

@@ -705,6 +705,9 @@ def _onnx_update_examples(network):
         batch['c_context'][:, :count, 4] = torch.arange(1, count + 1, dtype=torch.float16) / 12.0
         batch['act_mask'][:, :2] = True
         batch['act_code'][:, :min(2, len(tokens))] = tokens[:2]
+        # 同时覆盖未知槽、最高效果槽和回合归属
+        batch['card_turn_facts'][:, 0] = torch.tensor([len(examples), 5, 0, 3, 129])
+        batch['act_turn_facts'][:, 0, 0] = batch['card_turn_facts'][:, 0, 1:]
         # 覆盖复合位掩码、高位子系列和不同系列的同名子位，防止空样本掩盖导出差异
         for prefix in ('card', 'deck', 'deck_profile'):
             batch[f'{prefix}_race'][:, 0] = (1 << 25) | 1
@@ -785,6 +788,7 @@ def _export_updated_onnx(checkpoint, graph_path):
     inputs = {item.name for item in session.get_inputs()}
     from public_observation import CURRENT_CONTEXT_INPUT_SPECS
     if (not inputs.issubset(keys) or not set(CURRENT_CONTEXT_INPUT_SPECS).issubset(inputs)
+            or not {'card_turn_facts', 'act_turn_facts'}.issubset(inputs)
             or [item.name for item in session.get_outputs()] != ['action_logits', 'values']):
         raise ValueError('导出的ONNX输入或输出不符合当前模型推理合同')
     errors = []
@@ -952,7 +956,10 @@ def _prepare_onnx_update_data(graph):
 def _refresh_checkpoint_assets(checkpoint, protocol):
     """更新PTH的资产和观测合同来源，学习状态与模型身份保持原样"""
     from protocol_schema import apply_current_protocol_metadata
-    from checkpoint_utils import checkpoint_semantic_update, checkpoint_observation_history
+    from checkpoint_utils import (
+        LEGACY_TURN_FACT_LAYOUT, checkpoint_semantic_update, checkpoint_observation_history,
+        uses_legacy_turn_facts,
+    )
 
     changed = any(checkpoint.get(key) != value for key, value in protocol.items())
     if not changed:
@@ -978,6 +985,8 @@ def _refresh_checkpoint_assets(checkpoint, protocol):
     # 仅重导出不改写 PTH 的权重和动量，协议刷新后仍需辨认它们原来的布局
     if uses_legacy_card_embeddings(checkpoint['net_config']):
         refreshed['net_config']['legacy_card_embedding_layout'] = LEGACY_CARD_EMBEDDING_LAYOUT
+    if uses_legacy_turn_facts(checkpoint['net_config']):
+        refreshed['net_config']['legacy_turn_fact_layout'] = LEGACY_TURN_FACT_LAYOUT
     refreshed['semantic_asset_updates'] = history
     refreshed['observation_protocol_updates'] = checkpoint_observation_history(checkpoint)
     compatibility = semantic_compatibility_descriptor(get_static_semantic_lookup())

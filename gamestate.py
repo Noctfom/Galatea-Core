@@ -477,6 +477,7 @@ class DuelState:
         self.recent_chain_targets = []
         self._chain_target_dirty_zones = set()
         self.history_stack = []
+        self.turn_activations = {}
         self._initial_deck_counts = (
             len(p0_main) if p0_main is not None else None,
             len(p1_main) if p1_main is not None else None,
@@ -515,6 +516,7 @@ class DuelState:
         self.recent_chain_targets = []
         self._chain_target_dirty_zones = set()
         self.history_stack = []
+        self.turn_activations = {}
         self.transition_recorder.reset()
         self.p0_deck = self.p0_initial_deck.copy()
         self.p0_extra = self.p0_initial_extra.copy()
@@ -559,6 +561,7 @@ class DuelState:
         self._chain_target_dirty_zones = set()
         self.my_lp, self.op_lp = (data['lp'] for data in restored['players'])
         self.history_stack = []
+        self.turn_activations = {}
         self.p0_deck, self.p1_deck, self.p0_extra, self.p1_extra = [], [], [], []
         self.public_observation = PublicObservationState((counts[0][Zone.DECK], counts[1][Zone.DECK]))
         self.public_observation.hand_sizes = [counts[p][Zone.HAND] for p in (0, 1)]
@@ -662,6 +665,49 @@ class DuelState:
         if controller not in (0, 1):
             return None
         return self.field_map[controller].get(location, {}).get(sequence)
+
+    @staticmethod
+    def carry_zone_entry(previous, current):
+        """同席同区连续跟踪时，只继承能够确认的实例记录"""
+        if not previous:
+            return
+        old_code = int(previous.get('code', 0)) & 0x7FFFFFFF
+        new_code = int(current.get('code', 0)) & 0x7FFFFFFF
+        # 里侧卡片翻开后仍在原区域，只有已知身份冲突时才丢弃时间
+        if old_code and new_code and old_code != new_code:
+            return
+        if 'entered_zone_turn' in previous:
+            current['entered_zone_turn'] = previous['entered_zone_turn']
+        # 效果槽必须属于同一张已知卡，不能按未知卡号或相同位置推断
+        if old_code and old_code == new_code and 'used_effect_mask' in previous:
+            current['used_effect_mask'] = previous['used_effect_mask']
+
+    @staticmethod
+    def _forget_instance_facts(entry):
+        """身份对应中断后丢弃实例记录，公开的同名发动事实仍保留"""
+        entry.pop('entered_zone_turn', None)
+        entry.pop('used_effect_mask', None)
+
+    def _remap_field_entries(self, mapping):
+        """按一次交换中的原位置同时读取，暗置重排无法确认去向时放弃入区时间"""
+        transfers = []
+        for (player, zone, sequence, _), destination in mapping.items():
+            if player not in (0, 1) or zone not in (Zone.MZONE, Zone.SZONE):
+                continue
+            entry = self.field_map[player][zone].get(sequence)
+            if not entry:
+                continue
+            owner, area, slot, _ = LocationInfo.decode(destination)
+            if owner in (0, 1) and area in (Zone.MZONE, Zone.SZONE):
+                moved = dict(entry, owner=owner)
+                if (player, zone) != (owner, area):
+                    moved['entered_zone_turn'] = self.turn
+                transfers.append((owner, area, slot, moved))
+            self._forget_instance_facts(entry)
+        # 只有整组可复原时才互换，部分目标未公开时不能把一张卡同时放到两格
+        if len(transfers) == len(mapping) and {location_key(raw) for raw in mapping.values()} == mapping.keys():
+            for owner, area, slot, entry in transfers:
+                self.field_map[owner][area][slot] = entry
 
     def selection_candidate_code(self, viewer, msg_type, raw_location, wire_code):
         """按询问接收者的证据取候选身份，暗手牌的无位置记忆不参与定位"""
@@ -876,7 +922,7 @@ class DuelState:
         if old == new:
             return
         contiguous = (Zone.DECK, Zone.HAND, Zone.GRAVE, Zone.REMOVED, Zone.EXTRA)
-        # 普通镜像在连续区移动后要等 query 才重排，期间不能从旧序号读身份
+        # 连续区已平移的入区记录不能代替查询校准，期间不按序号补身份
         for key in (old, new):
             if key[0] in (0, 1) and key[1] in contiguous:
                 self._chain_target_dirty_zones.add(key[:2])
@@ -1166,6 +1212,16 @@ class DuelState:
             elif msg_type in (33, 39):
                 if msg_type == 33:
                     self.public_observation.set_hand_size(msg_payload[0], msg_payload[1])
+                    # 洗牌破坏实例对应关系，同名副本也不能按旧位置继承入手时间
+                    for card in self.field_map[msg_payload[0]].get(Zone.HAND, {}).values():
+                        self._forget_instance_facts(card)
+                else:
+                    # 内核仅洗额外里侧区，不用报文中的卡密重建暗牌位置
+                    zones = self.field_map[msg_payload[0]]
+                    zones[Zone.EXTRA] = {
+                        seq: card for seq, card in zones.get(Zone.EXTRA, {}).items()
+                        if card.get('pos', 0) & Position.FACEUP
+                    }
                 self.public_observation.shuffle_hints(msg_payload[0], Zone.HAND if msg_type == 33 else Zone.EXTRA,
                                                      descriptions_reemitted=msg_type == 33)
                 self._invalidate_chain_target_zone(msg_payload[0], Zone.HAND if msg_type == 33 else Zone.EXTRA)
@@ -1178,11 +1234,20 @@ class DuelState:
                 self.public_observation.deck_counts[msg_payload[0]] = None
                 self._invalidate_chain_target_zone(msg_payload[0], Zone.DECK)
                 self._invalidate_chain_target_zone(msg_payload[0], Zone.GRAVE)
+                for card in self.field_map[msg_payload[0]].get(Zone.GRAVE, {}).values():
+                    self._forget_instance_facts(card)
+            elif msg_type == 161:
+                # 换人后主卡组、额外及手牌来自新玩家，无法证明与原实体相同
+                for zone in (Zone.HAND, Zone.EXTRA):
+                    for card in self.field_map[msg_payload[0]].get(zone, {}).values():
+                        self._forget_instance_facts(card)
             elif msg_type == 36:
                 count = msg_payload[1]
                 positions = struct.unpack('<' + 'I' * (2 * count), msg_payload[2:])
                 self.public_observation.shuffle_set_hints(positions[:count], positions[count:])
-                self._remap_chain_target_locations({location_key(old): new for old, new in zip(positions[:count], positions[count:])})
+                mapping = {location_key(old): new for old, new in zip(positions[:count], positions[count:])}
+                self._remap_field_entries(mapping)
+                self._remap_chain_target_locations(mapping)
                 self._chain_target_dirty_zones.update(location_key(raw)[:2] for raw in positions if raw)
             elif msg_type == 37:
                 self.public_observation.reverse_decks()
@@ -1239,6 +1304,11 @@ class DuelState:
                     if new_l == Zone.HAND and new_c in (0, 1):
                         self.public_observation.enter_hand(new_c, visible_code if audience & (1 << (1 - new_c)) else 0)
 
+                # 以所在席位和区域界定入区，换格、翻面与同区排序不重新计时
+                same_zone = (old_c, old_l) == (new_c, new_l)
+                previous = self._get_field_entry(old_raw) if same_zone else None
+                contiguous = (Zone.HAND, Zone.GRAVE, Zone.REMOVED, Zone.EXTRA)
+
                 # --- 1. 处理脱离旧位置 ---
                 if old_l & 0x80: # 从超量素材区拔除
                     host_l = old_l & ~0x80
@@ -1248,6 +1318,14 @@ class DuelState:
                         host.pop('overlay_codes', None)
                         if 'overlays' in host and len(host['overlays']) > old_pos:
                             host['overlays'].pop(old_pos) # 拔除指定层的素材
+                elif old_l in contiguous and old_c in (0, 1):
+                    # 同名卡离场后按内核序号平移，稀疏区域移走未登记的牌也要处理
+                    slots = self.field_map[old_c][old_l]
+                    if slots:
+                        self.field_map[old_c][old_l] = {
+                            (seq - 1 if seq > old_s else seq): card
+                            for seq, card in slots.items() if seq != old_s
+                        }
                 elif old_c in [0, 1] and old_l != 0 and old_s in self.field_map[old_c][old_l]:
                     del self.field_map[old_c][old_l][old_s] # 正常离场
 
@@ -1260,10 +1338,23 @@ class DuelState:
                         if 'overlays' not in host: host['overlays'] = []
                         host['overlays'].insert(new_pos, pure_code) # new_pos 被 C++ 挪用成了素材排序号
                 elif new_c in [0, 1] and new_l != 0:
-                    self.field_map[new_c][new_l][new_s] = {
+                    if new_l in contiguous:
+                        # 通常在尾部追加，只有中间插入才需要给后续实例腾位
+                        slots = self.field_map[new_c][new_l]
+                        if slots and new_s <= max(slots):
+                            self.field_map[new_c][new_l] = {
+                                (seq + 1 if seq >= new_s else seq): card
+                                for seq, card in slots.items()
+                            }
+                    entry = {
                         'code': code, 'pos': new_pos, 'owner': new_c,
                         'counters': 0, 'overlays': [], 'is_equipped': False # 附带三大盲区容器
                     }
+                    if same_zone:
+                        self.carry_zone_entry(previous, entry)
+                    elif new_l != Zone.DECK:
+                        entry['entered_zone_turn'] = self.turn
+                    self.field_map[new_c][new_l][new_s] = entry
 
                 # [上帝视角记牌器] 跟踪卡片进出卡组/额外
                 # 剥离可能存在的异画/密码掩码，还原真实卡密
@@ -1300,7 +1391,9 @@ class DuelState:
             elif msg_type == 55: # SWAP：两张实例同时交换，不串行覆盖提示
                 _, first, _, second = struct.unpack('<IIII', msg_payload)
                 self.public_observation.remap_hints({location_key(first): location_key(second), location_key(second): location_key(first)})
-                self._remap_chain_target_locations({location_key(first): second, location_key(second): first})
+                mapping = {location_key(first): second, location_key(second): first}
+                self._remap_field_entries(mapping)
+                self._remap_chain_target_locations(mapping)
                 self._chain_target_dirty_zones.update((location_key(first)[:2], location_key(second)[:2]))
 
             elif msg_type == 56: # FIELD_DISABLED
@@ -1327,6 +1420,17 @@ class DuelState:
                         current_mask = self.field_map[hc][hl][hs].get('used_effect_mask', 0)
                         self.field_map[hc][hl][hs]['used_effect_mask'] = current_mask | (1 << effect_slot_idx)
                 
+                # 公开的发动事实按触发席位登记，发动后离场或被无效均不抹去这次记录
+                printed = code & 0x7FFFFFFF
+                if printed and tc in (0, 1):
+                    flags, slots = self.turn_activations.get((tc, printed), (0, 0))
+                    flags |= 3 if flags & 1 else 1
+                    if effect_slot_idx is not None and 0 <= effect_slot_idx < 8:
+                        slots |= 1 << effect_slot_idx
+                    else:
+                        flags |= 4
+                    self.turn_activations[tc, printed] = (flags, slots)
+
                 # 压入堆栈记事本
                 self.chain_stack.append({
                     'code': code,
@@ -1412,9 +1516,11 @@ class DuelState:
                     visible = code if raw_code & 0x80000000 else (
                         previous.code if previous is not None and previous.visibility & (1 << (1 - p)) else 0)
                     self.public_observation.enter_hand(p, visible)
-                    seq = 0
-                    while seq in self.field_map[p][Zone.HAND]: seq += 1
-                    self.field_map[p][Zone.HAND][seq] = {'code': code, 'pos': 0, 'owner': p, 'counters': 0, 'overlays': [], 'is_equipped': False}
+                    # 起手在首个新回合消息前入手，记为第 0 回合，快照恢复后按已知手牌总数追加
+                    self.field_map[p][Zone.HAND][hand_start + draw_index] = {
+                        'code': code, 'pos': 0, 'owner': p, 'counters': 0, 'overlays': [],
+                        'is_equipped': False, 'entered_zone_turn': self.turn,
+                    }
                     
                     # [上帝视角记牌器] 抽卡等同于离开主卡组
                     pure_code = code & 0x7FFFFFFF
@@ -1485,6 +1591,7 @@ class DuelState:
                 if turn_player not in (0, 1):
                     raise ValueError(f"MSG_NEW_TURN player must be 0 or 1, got {turn_player}")
                 self.turn += 1
+                self.turn_activations.clear()
                 self.turn_player = turn_player
                 if self.starting_player == -1:
                     self.starting_player = turn_player
@@ -2492,6 +2599,7 @@ class DuelState:
                         overlay_count=len(overlays),
                         is_equipped=is_equipped,
                         used_effect_mask=info.get('used_effect_mask', 0),
+                        entered_zone_turn=info.get('entered_zone_turn', -1),
                         current_code=info.get('current_code', 0),
                         original_owner=info.get('original_owner', -1),
                         rank=rank,
@@ -2593,6 +2701,7 @@ class DuelState:
             global_data=global_feat,
             entities=entities,
             loop_public_progress=self.loop_public_progress,
+            turn_activations=self.turn_activations.copy(),
             valid_actions=final_actions,
             p0_deck_codes=self.p0_deck.copy(),
             p0_extra_codes=self.p0_extra.copy(),
@@ -2651,12 +2760,10 @@ class DuelState:
                         continue
 
                     merged = dict(queried)
+                    merged.pop('entered_zone_turn', None)
                     previous = previous_zone.get(sequence)
                     if previous:
-                        old_code = int(previous.get('code', 0)) & 0x7FFFFFFF
-                        new_code = int(queried.get('code', 0)) & 0x7FFFFFFF
-                        if new_code != 0 and old_code == new_code:
-                            merged['used_effect_mask'] = previous.get('used_effect_mask', 0)
+                        self.carry_zone_entry(previous, merged)
 
                     reconciled_zone[sequence] = merged
 

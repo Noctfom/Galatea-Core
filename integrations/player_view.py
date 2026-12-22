@@ -463,6 +463,8 @@ class PlayerViewAdapter:
                     entry[key] = max(0, entry[key])
             if old.get('code', 0) and old.get('code') == entry['code']:
                 entry['used_effect_mask'] = old.get('used_effect_mask', 0)
+            if zone != 2 or actor == self.perspective:
+                self.brain.carry_zone_entry(old, entry)
             new_zone[index] = entry
         if raw[0] == 6:
             for key in tuple(self._cards):
@@ -520,7 +522,7 @@ class PlayerViewAdapter:
                 # Keep only facts maintained by visible events, never reuse old
                 # dynamic query attributes after a physical-instance boundary.
                 self.brain.field_map[actor][zone][index] = {name: value for name, value in entry.items()
-                    if name in ('code', 'pos', 'owner', 'used_effect_mask')}
+                    if name in ('code', 'pos', 'owner', 'used_effect_mask', 'entered_zone_turn')}
 
     def accept_game_message(self, message, *, sequence=None):
         """Apply one ordered GameMessage. Failure poisons this adapter, not Core."""
@@ -552,18 +554,25 @@ class PlayerViewAdapter:
                 if visible is not None:
                     self.brain.update(kind, visible[1:])
                     self._invalidate_instances(kind, visible[1:])
-                    if kind in (33, 39):
+                    # 额外洗牌沿用状态机保留的表侧实例，不从报文重建里侧库存
+                    if kind == 33:
                         actor, count = visible[1:3]
-                        zone = 2 if kind == 33 else 64
-                        self.brain.field_map[actor][zone] = {i: {'code': struct.unpack_from('<I', visible, 3 + 4*i)[0] & 0x7FFFFFFF,
+                        self.brain.field_map[actor][2] = {i: {'code': struct.unpack_from('<I', visible, 3 + 4*i)[0] & 0x7FFFFFFF,
                             'pos': 0, 'owner': actor} for i in range(count)}
+                    if ((kind == 50 and visible[9] != self.perspective and visible[10] == 2)
+                            or (kind == 90 and visible[1] != self.perspective)):
+                        # 暗手牌不按序号保留对手的入手时间
+                        for entry in self.brain.field_map[1 - self.perspective].get(2, {}).values():
+                            entry.pop('entered_zone_turn', None)
                     if kind == 165 and self.brain.public_observation.grave_blocked(self.perspective):
                         # CARD_QUESTION restricts the viewer, not the graveyard
                         # owner. Do not expose either grave through old queries.
                         for actor in (0, 1):
                             for index, entry in self.brain.field_map[actor].get(16, {}).items():
                                 position = entry.get('pos', 0)
-                                self.brain.field_map[actor][16][index] = {'code': 0, 'pos': position, 'owner': actor}
+                                hidden = {'code': 0, 'pos': position, 'owner': actor}
+                                self.brain.carry_zone_entry(entry, hidden)
+                                self.brain.field_map[actor][16][index] = hidden
                                 key = actor, 16, index
                                 if key in self._cards:
                                     fields = {'controller': actor, 'location': 16, 'sequence': index, 'position': position}

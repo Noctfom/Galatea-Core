@@ -4,6 +4,29 @@
 
 ---
 
+## [v3.21.0] - 2026-12-21
+
+- Two new inputs record when a visible card entered its current zone and which seats have activated cards of that identity this turn. Unknown effect slots remain separate
+- Continuous zones now follow individual copies when cards leave or enter between two queries
+- Tracked copies retain used effect slots when repositioned. Hand shuffles clear instance flags. Initializing the new projections preserves the CPU random sequence for subsequent sampling
+- Observation revision 23 uses 118 inputs. Compatible PTH checkpoints resume with zero-initialized projections. Re-export static ONNX graphs and update external encoders
+
+## [v3.20.4] - 2026-12-21
+
+- Give repeated observations a stable [order for Extra Deck hint removals](public_observations_en.md#extra-deck-hint-removals) after a chain ends. Keep original messages, hint lifetimes and strict replay checks
+- Observation revision 22 keeps 116 inputs and candidate generation revision 4. Compatible PTH checkpoints can resume. Re-export previous ONNX graphs
+
+## [v3.20.3] - 2026-12-21
+
+- Track sparse Extra Deck slots through successive moves. Preserve visible differences between copies and the card being deselected
+- Encode multi-card sets for Types 15, 20 and 23, keeping mandatory materials separate. Reply to Type 25 with the new rank of each original card
+- [Observation revision 21](public_observations_en.md#extra-deck-and-selection-order) retains the 116 inputs. Candidate generation advances to revision 4. Compatible PTH checkpoints can resume. Re-export older ONNX models
+
+## [v3.20.2] - 2026-12-21
+
+- Extra Deck Special Summons, selection and deselection keep their wire replies. Action features and history omit Extra Deck ordinals. Multi-target sets are ordered before truncation and tied Extra Deck candidates use visible information
+- [Observation revision 20](public_observations_en.md#extra-deck-and-selection-order) retains the 116 inputs. Compatible PTH checkpoints can resume. Re-export older ONNX models. Decisions may change after migration
+
 ## [v3.20.1] - 2026-12-21
 
 - The action gate now covers uniquely identified Special Summons from the player's Extra Deck without entity pointers. Training uses `self_style_version=3` and preserves learned gates on resume. Inference respects the saved version

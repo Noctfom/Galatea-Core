@@ -15,8 +15,10 @@ from data_types import (
     TransitionResultFlag,
 )
 from game_constants import Zone
-from core_message_protocol import parse_card_hint
-from selection_protocol import PRIVATE_CARD_SELECTION_MSGS
+from core_message_protocol import (
+    confirm_visibility_mask, hint_visibility_mask, parse_card_hint, parse_confirm_cards, parse_hint,
+)
+from selection_protocol import PRIVATE_CARD_SELECTION_MSGS, selection_target_order
 
 
 TRANSITION_EVENT_FORMAT_VERSION = 2
@@ -132,6 +134,29 @@ class _PendingTransition:
     boundary: Optional[int] = None
     public_notifications: list = None
     processing_chain: int = 0
+    extra_reset_start: Optional[int] = None
+
+    def insert_reset_location(self, raw, subtype, value):
+        """同批撤销按额外区序号插入，只移动位置，保留每个通知槽的消息偏移"""
+        start = self.extra_reset_start
+        notices = self.public_notifications
+        if subtype != 7 or (raw >> 8) & 0xFF != Zone.EXTRA:
+            self.extra_reset_start = None
+            return raw
+        if start == len(notices):
+            return raw
+        # 只允许序号字节不同，控制者、区域、表示形式和描述值都要相同
+        first = notices[start]
+        if (first[2] ^ raw) & 0xFF00FFFF or first[6] != value:
+            self.extra_reset_start = None
+            return raw
+        # 满八槽后仍要比较后来撤销的位置，保证先整理再截断，重复撤销仍逐次计数
+        for slot in range(start, len(notices)):
+            item = notices[slot]
+            if raw < item[2]:
+                notices[slot] = (*item[:2], raw, *item[3:])
+                raw = item[2]
+        return raw
 
 
 class TransitionEventRecorder:
@@ -197,6 +222,9 @@ class TransitionEventRecorder:
         if prompt_type in PRIVATE_CARD_SELECTION_MSGS:
             # 私发的点选结果只交给响应者，后续双方可见的公告独立进入事件和场面
             source_visibility_mask = target_visibility_mask = actor_mask
+        elif prompt_type == 23 and operation_id == ActionOperation.MACRO_SELECT:
+            # 凑数没有独立发动源，整理后的首张素材只能按整组的可见范围展示
+            source_visibility_mask = target_visibility_mask
         intent_visibility = (
             ALL_PLAYERS_VISIBILITY_MASK
             if operation_id in _PUBLIC_INTENT_OPERATIONS
@@ -218,6 +246,18 @@ class TransitionEventRecorder:
             action_code = int(getattr(action, "code", 0)) & 0x7FFFFFFF
             target_codes = (action_code,) if action_code else ()
         target_count = max(len(target_locations), len(target_codes))
+        source_location = int(getattr(action, "target_location_raw", -1))
+        # 先按行动席可见信息整理完整集合，再截取历史槽，保留每张卡的原始位置
+        order = selection_target_order(
+            prompt_type, target_locations, target_codes,
+            mandatory=action.prompt_value, values=action.macro_target_values or (),
+        )
+        if order is not None:
+            target_locations = tuple(target_locations[i] for i in order)
+            target_codes = tuple(target_codes[i] if i < len(target_codes) else 0 for i in order)
+            # 选卡宏的来源是首目标，逐项撤选的来源则可能已不在结果集合里
+            if prompt_type in (15, 20, 23) and operation_id == ActionOperation.MACRO_SELECT:
+                source_location = target_locations[0]
         # 保留正常事件既有占位布局，只补齐缺失身份的一侧，避免改变旧输入掩码
         target_width = min(target_count * 2, ACTION_TARGET_SLOTS)
         target_locations = (
@@ -245,7 +285,7 @@ class TransitionEventRecorder:
             operation_id=operation_id,
             summon_method_id=summon_method_id,
             source_code=int(getattr(action, "code", 0)) & 0x7FFFFFFF,
-            source_location_raw=int(getattr(action, "target_location_raw", -1)),
+            source_location_raw=source_location,
             effect_slot=int(getattr(action, "effect_slot", -1)),
             target_locations=target_locations,
             target_codes=target_codes,
@@ -271,12 +311,24 @@ class TransitionEventRecorder:
             return
         msg_type = int(msg_type)
         if msg_type not in _PUBLIC_EVENT_MESSAGES:
+            # 洗牌等公开操作也会中断同批撤销，不能让私发提示改变另一席的排序
+            if pending.extra_reset_start is not None:
+                if msg_type == 2 and hint_visibility_mask(*parse_hint(payload)[:2]) != ALL_PLAYERS_VISIBILITY_MASK:
+                    return
+                if msg_type == 31 and confirm_visibility_mask(parse_confirm_cards(payload)) != ALL_PLAYERS_VISIBILITY_MASK:
+                    return
+                pending.extra_reset_start = None
             return
         if msg_type == 160:
             raw_hint, hint_subtype, hint_value, has_host = parse_card_hint(payload)
             if not has_host:
                 # 初始化阶段的空位置提示没有玩家可见宿主，不占历史通知槽
                 return
+            if pending.extra_reset_start is not None:
+                raw_hint = pending.insert_reset_location(raw_hint, hint_subtype, hint_value)
+        else:
+            # 仅处理紧随连锁结束的第一组公开撤销，不跨越其他事件或决策
+            pending.extra_reset_start = len(pending.public_notifications) if msg_type == 74 else None
         pending.event_visibility_mask = ALL_PLAYERS_VISIBILITY_MASK
         pending.message_count += 1
         if msg_type not in pending.message_types:
@@ -313,7 +365,8 @@ class TransitionEventRecorder:
 
         # 召唤与连锁消息会公开来源卡；只在编号确实匹配时提升可见性
         if (msg_type in _PUBLIC_SOURCE_MESSAGES and len(payload) >= 4
-                and pending.prompt_type not in PRIVATE_CARD_SELECTION_MSGS):
+                and pending.prompt_type not in PRIVATE_CARD_SELECTION_MSGS
+                and pending.prompt_type != 23):
             revealed_code = int.from_bytes(payload[:4], "little") & 0x7FFFFFFF
             if revealed_code and (
                 pending.source_code == 0 or pending.source_code == revealed_code
@@ -522,6 +575,7 @@ def get_transition_event_protocol_descriptor():
         "message_groups": TRANSITION_MESSAGE_GROUP_NAMES,
         "public_notification_slots": MAX_PUBLIC_NOTIFICATIONS,
         "public_notification_order": "message_offset_with_last_processing_chain_context_not_cause",
+        "extra_hint_removal_order": "first_public_run_after_chain_end_same_controller_position_desc_by_sequence_before_cap",
         "order": "oldest_to_newest",
         "visibility": "field_level_player_bitmask",
         "network_consumed": True,

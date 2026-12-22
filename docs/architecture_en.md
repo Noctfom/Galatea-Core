@@ -2,9 +2,11 @@
 
 > In-depth introduction to Galatea-Core's technical architecture and core algorithms. Suitable for users who want to understand internals or contribute to development.
 
-The model uses protocol V4, checkpoint format 3 and observation revision 19 with 116 inputs. Independent imitation learning uses expert actions as labels. Main training against WindBot optimizes the model seat’s actions with PPO. The single-player online receiver provides diagnostic projections.
+The model uses protocol V4, checkpoint format 3 and observation revision 23 with 118 inputs. Independent imitation learning uses expert actions as labels. Main training against WindBot optimizes the model seat’s actions with PPO. The single-player online receiver provides diagnostic projections.
 
-Eight of these inputs describe the current prompt and chain. They reuse notification parameters to inform chain and global representations, then policy, value and planning. Compatible PTH checkpoints from revisions 14–18 can resume training. Older ONNX graphs require re-export. See [public observations and compatibility](public_observations_en.md).
+Eight of these inputs describe the current prompt and chain. They reuse notification parameters to inform chain and global representations, then policy, value and planning. Compatible PTH checkpoints from revisions 14–22 can resume training. Older ONNX graphs require re-export. See [public observations and compatibility](public_observations_en.md).
+
+Two more inputs describe [visible turn facts](public_observations_en.md#turn-facts). A 24-component projection joins each entity before relation aggregation, so the policy, value and planner can use it. The action tower projects 22 components for the source and 22 for the targets. Ordinary selections sum the target rows. Type 25 applies the ordering weights. Both projections start at zero and receive gradients directly. With width 512 they add 34,816 weights and the two packed inputs add 3,480 bytes per observation.
 
 > 💡 **Framework's unique handling logic** (Semantic Module, 142 Announce Pool, Multi-Select Chunk Wrapper, Hand Tracker, Deck Weights, Disguise Pools) — see [Special Handling Logic Document](special_handling_en.md).
 
@@ -789,7 +791,7 @@ Select Central Inference Data Transfer in the training WebUI or use the CLI:
 | Batched Transfer (recommended) | `--inference-transport packed`, default | Normal CPU/CUDA training; reduces overhead from many small copies |
 | Per-field Transfer (original) | `--inference-transport fields` | Compare performance with the original method or investigate problems with batched transfer |
 
-Each observation contains116 fields, including scene cards, action candidates, event history and current prompt context.
+Each observation contains 118 fields, including scene cards, action candidates, event history and current prompt context.
 The original method allocates shared storage per field, then gathers and transfers each field
 separately. Batched transfer puts fields of the same data type into continuous storage, currently
 eight blocks, while retaining each field's name, shape and numeric type.
@@ -1018,7 +1020,7 @@ Reuse requires exact dtype, shape and content equality for every non-action inpu
 
 Each historical runtime holds one full ONNX session and one smaller action session. This adds CPU memory and graph-analysis time at loading, with no CUDA allocation. Thread counts retain the Trainer's per-worker budget and graph execution is sequential; no automatic thread increase is introduced. Unsupported graphs, unknown boundaries, random operators or reuse failures retain full ONNX inference. Only a full ONNX failure invokes the existing PTH fallback.
 
-The existing `--use_onnx` historical-opponent path enables reuse automatically. No new control, cache file or re-export is required. Original ONNX files, external weights, artifact identity, 116 public inputs and two outputs are unchanged. `model_artifacts.py` derives graphs; `worker.py` manages sessions and the temporary cache. Episode audit lines add full-forward, state-reuse, changed-state and disabled-reuse counts; timing stays in the historical CPU and Pass1 columns.
+The existing `--use_onnx` historical-opponent path enables reuse automatically. Reuse works with current 118-input graphs and requires no additional files. Re-export older revisions before enabling ONNX. `model_artifacts.py` derives graphs; `worker.py` manages sessions and the temporary cache. Episode audit lines add full-forward, state-reuse, changed-state and disabled-reuse counts; timing stays in the historical CPU and Pass1 columns.
 
 Benefits depend on history's share, material/multi-selection frequency, successful reuse and load cost. Pair-forward speedups are not whole-collection speedups. This does not accelerate current-policy/self-play central inference, ordinary single-pass historical inference or WindBot execution.
 

@@ -2,7 +2,7 @@
 
 > Complete guide to all Galatea-Core modules, including WebUI and CLI tools.
 
-> Model Protocol V4, checkpoint format 3, observation revision 19. See [public observations](public_observations_en.md) for checkpoint and replay compatibility.
+> Model Protocol V4, checkpoint format 3, observation revision 23. See [public observations](public_observations_en.md) for checkpoint and replay compatibility.
 
 ---
 

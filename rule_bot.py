@@ -14,6 +14,7 @@ from core_message_protocol import CoreMessageProtocolError, parse_chain_prompt
 from selection_protocol import (
     CANCEL_RESPONSE,
     SELECTION_RESPONSE_MSGS,
+    is_extra_location,
     parse_selection_prompt,
     project_selection_payload,
     validate_parsed_selection_response,
@@ -434,8 +435,7 @@ def get_rule_decision(player_id, msg_type, msg, gamestate, ignore_actions=None):
             count = struct.unpack('<B', stream.read(1))[0]
             # 后面是 count * 7 字节的卡片信息，跳过
             
-            # 逻辑：返回一个全新的索引顺序。
-            # 比如有3张卡，我们返回 [2, 0, 1] 表示原第3张放第1，原第1张放第2...
+            # Type25 每个原候选对应一个新名次，打乱全部名次即可均匀抽取排列
             indices = list(range(count))
             random.shuffle(indices)
             decision = bytes(indices)
@@ -634,9 +634,14 @@ def _macro_equivalence_key(card, brain, actor, *prompt_values):
             int(info.get('current_code', 0) or 0),
             int(info.get('reason', 0) or 0),
             int(info.get('status_mask', 0) or 0),
+            int(info.get('used_effect_mask', 0) or 0),
+            bool(info.get('properly_summoned')),
+            bool(info.get('is_disabled')),
+            bool(info.get('is_forbidden')),
             int(info.get('equip_target', 0) or 0),
             tuple(info.get('target_locations', ())),
             tuple(info.get('overlay_codes', info.get('overlays', ()))),
+            int(info.get('counter_count', info.get('counters', 0)) or 0),
             tuple(info.get('counter_items', ())),
             int(info.get('original_owner', -1)),
         )
@@ -673,6 +678,19 @@ def _material_options(msg_type, payload, brain, limit, preferences, index_prefer
 
     fixed = [material(row, i) for i, row in enumerate(required)]
     cards = [material(row, i) for i, row in enumerate(prompt['candidates'])]
+    if msg_type == MSG_SELECT_CARD:
+        # 同分时避免额外区物理顺序决定哪些组合能进入预算，回复仍使用原始索引
+        slots = [i for i, card in enumerate(cards) if is_extra_location(card['loc'])]
+        if len(slots) > 1:
+            def extra_order(card):
+                # 同名同表示的己方素材还可能有不同的已用效果，暗牌不借助真实卡号打破并列
+                key = _macro_equivalence_key(card, brain, prompt['player'], card['value'])
+                state = key[-1] if key[0] == 'EQUIVALENT_HIDDEN' else ()
+                return card['loc'] & ~(0xff << 16), card['code'], state
+
+            ordered = sorted((cards[i] for i in slots), key=extra_order)
+            for slot, card in zip(slots, ordered):
+                cards[slot] = card
     if exact:
         if any(not c['hi'] for c in fixed):
             return []
@@ -922,11 +940,15 @@ def get_macro_options(msg_type, msg_payload, brain, limit=5000, pref_weights=Non
                     break
             
             for sol in valid_solutions:
-                resp_buf = bytearray()
+                # Type25 的目标按牌顶往下展示，内核按原候选索引读取各自的新名次
+                resp_buf = bytearray(count)
                 locs = []
                 codes = []
-                for cd in sol:
-                    resp_buf.append(cd['idx'])
+                for rank, cd in enumerate(sol):
+                    if msg_type == MSG_SORT_CARD:
+                        resp_buf[cd['idx']] = rank
+                    else:
+                        resp_buf[rank] = cd['idx']
                     locs.append(cd['loc'])
                     codes.append(cd['code'])
                 options.append({

@@ -3,12 +3,13 @@
 # ==================================================================================
 
 from collections import Counter
+from copy import copy
 from functools import cached_property
 
 import torch
 import numpy as np
 from card_reader import ATTRIBUTE_MASK, RACE_MASK, model_card_metadata, read_deck_card_metadata
-from card_vocab import get_default_card_vocabulary
+from card_vocab import FIRST_CARD_TOKEN_ID, get_default_card_vocabulary
 from deck_protocol import (
     MAX_DECK_PROFILE_ENTRIES,
     DeckProfile,
@@ -28,6 +29,7 @@ from data_types import (
     CARD_REASON_BYTES,
     CARD_RELATION_SLOTS,
     CARD_STATUS_BITS,
+    TURN_NAME_BYTES,
     FIELD_ZONE_BYTES,
     GLOBAL_FEATURE_DIM,
     PHASE_CATEGORY_COUNT,
@@ -45,6 +47,7 @@ from data_types import (
     TRANSITION_EVENT_TARGET_SLOTS,
     TRANSITION_ZONE_COUNT,
     ZONE_CATEGORY_COUNT,
+    ActionOperation,
     GameSnapshot,
 )
 from event_history import (
@@ -58,7 +61,7 @@ from public_observation import (
     CURRENT_CONTEXT_INPUT_SPECS, CURRENT_CONTEXT_CAPACITY, HAND_MEMORY_KIND,
 )
 from public_hint_semantics import resolve_public_hint
-from selection_protocol import PRIVATE_CARD_SELECTION_MSGS
+from selection_protocol import PRIVATE_CARD_SELECTION_MSGS, is_extra_location, selection_target_order
 
 # --- 配置参数 ---
 MAX_CARDS = 120
@@ -119,6 +122,31 @@ class GalateaEncoder:
 
     def _encode_card_code(self, code):
         return self.card_vocabulary.encode(self._model_code(code))
+
+    @staticmethod
+    def _entry_age(entity, snapshot, player_id):
+        # 即使对方暂时展示手牌，也不把暗手排列当作可以追溯的个体身份
+        if entity.location == Zone.HAND and entity.owner != player_id:
+            return 0
+        entered = getattr(entity, 'entered_zone_turn', -1)
+        if entered < 0:
+            return 0
+        turn = snapshot.global_data.turn_count
+        return 1 if entered == turn else 2 if entered < turn else 0
+
+    def _turn_name_rows(self, snapshot, player_id):
+        """只按已投影的模型卡号查公开发动，未知卡共用的保留编号不参与匹配"""
+        rows = {}
+        for (seat, code), (flags, mask) in getattr(snapshot, 'turn_activations', {}).items():
+            token = self._encode_card_code(code)
+            if token < FIRST_CARD_TOKEN_ID:
+                continue
+            row = rows.setdefault(token, [0] * TURN_NAME_BYTES)
+            offset = 0 if seat == player_id else 2
+            # 异画合并后多次发动也要计入重复标志
+            row[offset] |= flags | (2 if row[offset] & 1 else 0)
+            row[offset + 1] |= mask
+        return rows
 
     def _encode_deck_profile(self, snapshot, player_id):
         """编码稳定初始画像及与画像条目对齐的逐步剩余数量"""
@@ -232,7 +260,44 @@ class GalateaEncoder:
             high = (raw >> 16) & 0xFFFF
         return [max(0, min(low, 255)), max(0, min(high, 255))]
 
-    def _action_signature(self, action):
+    @staticmethod
+    def _selection_view(action, extra_states, extra_ages=None):
+        """仅向模型投影选牌集合及额外特召，提交和查重继续使用原动作"""
+        kind = action.action_type
+        if kind not in (15, 20, 23, 26) and not (kind == 1 and action.operation_id == ActionOperation.SPECIAL_SUMMON):
+            return None
+        locations = action.macro_target_locations or ()
+        # 同名同状态的额外区素材按入区时间类别区分，原始序号和回合数不进入动作签名
+        states = [(extra_states[idx], (extra_ages or {}).get(idx, 0)) if idx in extra_states else ()
+                  for idx in action.macro_targets or ()] if extra_states else ()
+        order = selection_target_order(
+            kind, locations, action.macro_target_codes or (), mandatory=action.prompt_value,
+            states=states, values=action.macro_target_values or (),
+        )
+        direct = is_extra_location(action.target_location_raw)
+        if not direct and order is None:
+            return None
+
+        view = copy(action)
+        if direct or kind in (15, 20, 23):
+            # 特召的动作类别仍由操作与召唤方式提供，选卡响应里的数字只用于寻址
+            view.response_value = view.decision_value = None
+            view.decision_bytes = b''
+        if order is not None:
+            # 实体指针、卡号、数值和位置必须一起换槽，不能分别排序
+            for name in ('macro_targets', 'macro_target_codes', 'macro_target_values'):
+                values = getattr(action, name)
+                if values:
+                    setattr(view, name, [values[i] for i in order])
+            view.macro_target_locations = [
+                locations[i] & ~(0xff << 16) if is_extra_location(locations[i]) else locations[i]
+                for i in order
+            ]
+            if kind in (15, 20, 23):
+                view.target_location_raw = view.macro_target_locations[0]
+        return view
+
+    def _action_signature(self, action, *, extra_states=None):
         """对完整动作语义生成稳定签名，继续区分超过显式目标槽的组合"""
         values = [
             action.action_type,
@@ -253,6 +318,10 @@ class GalateaEncoder:
             getattr(action, 'decision_value', None),
         ]
         values.extend(bytes(getattr(action, 'decision_bytes', b'')))
+        # 撤选时焦点卡已不在结果集合中，必须另行保留它的可见状态
+        if (extra_states and is_extra_location(action.target_location_raw)
+                and action.target_entity_idx in extra_states):
+            values.extend(extra_states[action.target_entity_idx])
         for attr_name in (
             'macro_targets',
             'macro_target_codes',
@@ -260,7 +329,12 @@ class GalateaEncoder:
             'macro_target_locations',
             'macro_places',
         ):
-            for item in getattr(action, attr_name, None) or ():
+            items = getattr(action, attr_name, None) or ()
+            if extra_states is not None and attr_name == 'macro_targets' and items:
+                # 完整集合保留可见个体差异，包括第五个显式指针之后的目标
+                items = [extra_states.get(idx, -1) if is_extra_location(raw) else idx
+                         for idx, raw in zip(items, action.macro_target_locations)]
+            for item in items:
                 if attr_name == 'macro_target_codes':
                     item = self._model_code(item)
                 if isinstance(item, (tuple, list)):
@@ -280,7 +354,7 @@ class GalateaEncoder:
         ]
 
     @staticmethod
-    def _encode_target_location(action, player_id):
+    def _encode_target_location(action, player_id, *, unordered_extra=False):
         """把引擎原始位置转成行动方视角的控制者、区域与序号"""
         raw_location = getattr(action, 'target_location_raw', -1)
         if raw_location is None or raw_location < 0:
@@ -290,12 +364,12 @@ class GalateaEncoder:
         return (
             relative_controller,
             GalateaEncoder._encode_zone_category(location),
-            min(int(sequence), 31) + 1,
+            0 if unordered_extra and location == Zone.EXTRA else min(int(sequence), 31) + 1,
             GalateaEncoder._encode_position_category(position),
         )
 
     @staticmethod
-    def _encode_transition_location(raw_location, player_id):
+    def _encode_transition_location(raw_location, player_id, *, unordered_extra=False):
         """把事件中的原始位置编码为当前观察者视角的紧凑四元组"""
         if raw_location is None or int(raw_location) < 0:
             return 0, 0, 0, 0
@@ -309,7 +383,7 @@ class GalateaEncoder:
         return (
             relative_controller,
             GalateaEncoder._encode_zone_category(location),
-            min(max(int(sequence), 0), 31) + 1,
+            0 if unordered_extra and location == Zone.EXTRA else min(max(int(sequence), 0), 31) + 1,
             GalateaEncoder._encode_position_category(position),
         )
 
@@ -458,9 +532,13 @@ class GalateaEncoder:
                 encode_transition_message_groups(event.message_types),
                 TRANSITION_EVENT_MESSAGE_BYTES,
             )
+            unordered_extra = event.prompt_type in (15, 20, 23, 26) or (
+                event.prompt_type == 11 and event.operation_id == ActionOperation.SPECIAL_SUMMON
+            )
             event_source_context[index] = self._encode_transition_location(
                 event.source_location_raw,
                 player_id,
+                unordered_extra=unordered_extra,
             )
 
             for target_index, (code, raw_location) in enumerate(
@@ -473,7 +551,7 @@ class GalateaEncoder:
                         self._encode_card_code(code)
                     )
                 event_target_context[index, target_index] = (
-                    self._encode_transition_location(raw_location, player_id)
+                    self._encode_transition_location(raw_location, player_id, unordered_extra=unordered_extra)
                 )
                 event_target_mask[index, target_index] = True
 
@@ -707,11 +785,45 @@ class GalateaEncoder:
                 
         return x, y
 
-    def encode_actions(self, valid_actions, snapshot, player_id):
+    def _extra_entity_layout(self, snapshot, player_id):
+        """额外库存通常没有实体，移回额外的实体只按本席可见属性分配模型槽"""
+        entities = getattr(snapshot, 'entities', ())
+        groups, states = {}, {}
+        for index, entity in enumerate(entities):
+            if entity.location != Zone.EXTRA:
+                continue
+            groups.setdefault(entity.owner, []).append(index)
+            if entity_identity_visible(entity, player_id):
+                state = (
+                    entity.position, self._model_code(entity.code), self._model_code(entity.current_code),
+                    entity.original_owner, entity.properly_summoned, entity.is_disabled,
+                    entity.is_forbidden, entity.used_effect_mask, entity.reason,
+                )
+                if entity.counter_count or entity.counter_items:
+                    state += (entity.counter_count, *(value for pair in entity.counter_items for value in pair))
+                states[index] = state
+
+        def visible_key(index):
+            age = self._entry_age(entities[index], snapshot, player_id) if index in states else 0
+            return states.get(index, (entities[index].position, 0)), age
+
+        remap = {}
+        for slots in groups.values():
+            if len(slots) > 1:
+                for old, new in zip(sorted(slots, key=visible_key), slots):
+                    if old != new:
+                        remap[old] = new
+        return remap, states
+
+    def encode_actions(self, valid_actions, snapshot, player_id, *, entity_slots=None, extra_states=None, turn_rows=None):
         """把合法动作编码为动作协议 V2 的固定形状张量"""
         actor = getattr(getattr(snapshot, 'global_data', None), 'decision_player', -1)
         if actor in (0, 1) and actor != player_id:
             valid_actions = [act for act in valid_actions if act.action_type not in PRIVATE_CARD_SELECTION_MSGS]
+        if entity_slots is None or extra_states is None:
+            slots, extra_states = self._extra_entity_layout(snapshot, player_id)
+            if entity_slots is None:
+                entity_slots = slots
         max_materials = ACTION_TARGET_SLOTS
         act_card_idxs, act_types, act_descs, act_effect_slots, masks = [], [], [], [], []
         act_races, act_attrs, act_codes, act_places = [], [], [], []
@@ -719,7 +831,22 @@ class GalateaEncoder:
         act_contexts, act_target_codes, act_target_values = [], [], []
         act_controllers, act_locations, act_sequences, act_positions = [], [], [], []
 
-        for act in valid_actions[:MAX_ACTIONS]:
+        if turn_rows is None:
+            turn_rows = self._turn_name_rows(snapshot, player_id)
+        act_turn_facts = np.zeros((MAX_ACTIONS, 1 + max_materials, TURN_NAME_BYTES), dtype=np.uint8)
+        extra_ages = {idx: self._entry_age(snapshot.entities[idx], snapshot, player_id)
+                      for idx in extra_states} if extra_states else None
+        for index, act in enumerate(valid_actions[:MAX_ACTIONS]):
+            view = self._selection_view(act, extra_states, extra_ages)
+            if view is not None:
+                act = view
+            # 用原实体索引查可见状态，之后才把网络指针改到新实体槽
+            act_signatures.append(self._action_signature(act, extra_states=extra_states if view is not None else None))
+            if entity_slots:
+                act = copy(act)
+                act.target_entity_idx = entity_slots.get(act.target_entity_idx, act.target_entity_idx)
+                if act.macro_targets:
+                    act.macro_targets = [entity_slots.get(idx, idx) for idx in act.macro_targets]
             if getattr(act, 'macro_targets', None):
                 t_idxs = [
                     target if 0 <= target < MAX_CARDS else MAX_CARDS
@@ -768,7 +895,6 @@ class GalateaEncoder:
             act_responses.append(
                 self._hash_action_response(getattr(act, 'response_value', None))
             )
-            act_signatures.append(self._action_signature(act))
             act_contexts.append([
                 self._scale_action_context(getattr(act, 'selection_min', 0)),
                 self._scale_action_context(getattr(act, 'selection_max', 0)),
@@ -780,6 +906,7 @@ class GalateaEncoder:
             controller, location, sequence, position = self._encode_target_location(
                 act,
                 player_id,
+                unordered_extra=view is not None,
             )
             act_controllers.append(controller)
             act_locations.append(location)
@@ -804,6 +931,13 @@ class GalateaEncoder:
             act_races.append(race_value)
             act_attrs.append(attr_value)
             act_codes.append(code_value)
+            # 与已脱敏、已整理顺序的卡号逐槽对应，不借实体指针还原未公开的卡名
+            if turn_rows:
+                if code_value in turn_rows:
+                    act_turn_facts[index, 0] = turn_rows[code_value]
+                for slot, token in enumerate(target_codes[:len(raw_codes)], 1):
+                    if token in turn_rows:
+                        act_turn_facts[index, slot] = turn_rows[token]
 
         pad_len = MAX_ACTIONS - len(act_card_idxs)
         if pad_len > 0:
@@ -843,6 +977,7 @@ class GalateaEncoder:
             'act_response': torch.tensor(act_responses, dtype=torch.int16).unsqueeze(0),
             'act_signature': torch.tensor(act_signatures, dtype=torch.uint8).unsqueeze(0),
             'act_context': torch.tensor(act_contexts, dtype=torch.float16).unsqueeze(0),
+            'act_turn_facts': torch.from_numpy(act_turn_facts).unsqueeze(0),
             'act_target_code': torch.tensor(act_target_codes, dtype=torch.int32).unsqueeze(0),
             'act_target_value': torch.tensor(act_target_values, dtype=torch.uint8).unsqueeze(0),
             'act_controller': torch.tensor(act_controllers, dtype=torch.uint8).unsqueeze(0),
@@ -871,7 +1006,11 @@ class GalateaEncoder:
             if hint.location >= 0:
                 c, l, s, _ = LocationInfo.decode(hint.location)
                 if not l & Zone.OVERLAY:
-                    arrays['hint_host'][index] = hosts.get((c, l, s), MAX_CARDS)
+                    host = hosts.get((c, l, s), MAX_CARDS)
+                    arrays['hint_host'][index] = host
+                    if l == Zone.EXTRA and host != MAX_CARDS:
+                        # 位置只用于查找实例，已经绑定的宿主由模型槽位标识
+                        arrays['hint_location'][index, 2] = 0
             arrays['hint_value_bytes'][index] = [(hint.value >> (8 * byte)) & 255 for byte in range(4)]
             if hint.kind == 2:
                 arrays['hint_card_idx'][index] = self._encode_card_code(hint.value & 0x7FFFFFFF)
@@ -979,12 +1118,24 @@ class GalateaEncoder:
         return {name: torch.from_numpy(value).unsqueeze(0) for name, value in arrays.items()}
 
     def encode(self, snapshot: GameSnapshot, player_id: int) -> dict:
-        state = self.encode_state(snapshot, player_id)
-        state.update(self.encode_actions(snapshot.valid_actions, snapshot, player_id))
+        slots, extra_states = self._extra_entity_layout(snapshot, player_id)
+        turn_rows = self._turn_name_rows(snapshot, player_id)
+        state = self.encode_state(snapshot, player_id, entity_slots=slots, turn_rows=turn_rows)
+        state.update(self.encode_actions(snapshot.valid_actions, snapshot, player_id,
+                                         entity_slots=slots, extra_states=extra_states, turn_rows=turn_rows))
         return state
 
-    def encode_state(self, snapshot: GameSnapshot, player_id: int) -> dict:
+    def encode_state(self, snapshot: GameSnapshot, player_id: int, *, entity_slots=None, turn_rows=None) -> dict:
         """只编码本席局面，逐帧评估无需构造空的动作张量"""
+        if entity_slots is None:
+            entity_slots, _ = self._extra_entity_layout(snapshot, player_id)
+        if entity_slots:
+            # 提示按原位置查找宿主，模型表和关系指针必须使用同一套新槽位
+            entities = list(snapshot.entities)
+            for old, new in entity_slots.items():
+                entities[new] = snapshot.entities[old]
+            snapshot = copy(snapshot)
+            snapshot.entities = entities
         g = snapshot.global_data
         global_vec = self._encode_global_vector(g, player_id)
         player_context = self._encode_player_context(g, player_id)
@@ -1014,6 +1165,9 @@ class GalateaEncoder:
         card_reason_bytes = np.zeros(
             (MAX_CARDS, CARD_REASON_BYTES), dtype=np.uint8
         )
+        if turn_rows is None:
+            turn_rows = self._turn_name_rows(snapshot, player_id)
+        card_turn_facts = np.zeros((MAX_CARDS, 1 + TURN_NAME_BYTES), dtype=np.uint8)
         card_status_bits = np.zeros(
             (MAX_CARDS, CARD_STATUS_BITS), dtype=np.uint8
         )
@@ -1053,6 +1207,10 @@ class GalateaEncoder:
             is_visible = self._is_entity_visible_to_player(e, player_id, snapshot.public_state_flags[3 + player_id])
             if is_visible:
                 card_indices[i] = self._encode_card_code(e.code)
+                if card_indices[i] >= FIRST_CARD_TOKEN_ID:
+                    card_turn_facts[i, 0] = self._entry_age(e, snapshot, player_id)
+                    if turn_rows and card_indices[i] in turn_rows:
+                        card_turn_facts[i, 1:] = turn_rows[card_indices[i]]
                 pos_x, pos_y = self._get_coords(player_id, e.owner, e.location, e.sequence)
 
                 visible_type = e.type_mask
@@ -1084,7 +1242,7 @@ class GalateaEncoder:
                 used_eff_7 = 1.0 if (mask & (1 << 7)) else 0.0
 
                 feat_numeric = [
-                    1.0 if e.owner == player_id else -1.0, e.sequence / 10.0,
+                    1.0 if e.owner == player_id else -1.0, 0.0 if e.location == Zone.EXTRA else e.sequence / 10.0,
                     visible_current_atk / 4000.0, visible_current_def / 4000.0,
                     visible_base_atk / 4000.0, visible_base_def / 4000.0,
                     pos_x, pos_y, visible_level / 12.0,
@@ -1142,6 +1300,7 @@ class GalateaEncoder:
                 for slot, (target_index, relation_type) in enumerate(relations):
                     if slot >= CARD_RELATION_SLOTS:
                         break
+                    target_index = entity_slots.get(target_index, target_index)
                     if 0 <= int(target_index) < MAX_CARDS:
                         card_relation_indices[i, slot] = int(target_index)
                         card_relation_types[i, slot] = int(relation_type)
@@ -1168,7 +1327,7 @@ class GalateaEncoder:
                     card_indices[i] = self.card_vocabulary.unknown_id
                 card_overlay_indices[i] = self.card_vocabulary.padding_id
                 masks[i] = True
-                card_feats[i, :4] = [-1.0, e.sequence / 10.0, -1.0, -1.0]
+                card_feats[i, :4] = [-1.0, 0.0 if e.location == Zone.EXTRA else e.sequence / 10.0, -1.0, -1.0]
 
         # ==========================================
         # 2. 处理上帝视角卡组残像 (MAX_DECK_CARDS = 75)
@@ -1295,6 +1454,7 @@ class GalateaEncoder:
             'card_overlay_rest_idx': torch.from_numpy(card_overlay_rest_indices).unsqueeze(0),
             'card_reason_bytes': torch.from_numpy(card_reason_bytes).unsqueeze(0),
             'card_status_bits': torch.from_numpy(card_status_bits).unsqueeze(0),
+            'card_turn_facts': torch.from_numpy(card_turn_facts).unsqueeze(0),
             'card_owner_role': torch.from_numpy(card_owner_roles).unsqueeze(0),
             'card_relation_idx': torch.from_numpy(card_relation_indices).unsqueeze(0),
             'card_relation_type': torch.from_numpy(card_relation_types).unsqueeze(0),

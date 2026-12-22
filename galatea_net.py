@@ -18,6 +18,8 @@ from data_types import (
     CARD_NUMERIC_FEATURE_DIM,
     CARD_RELATION_TYPE_COUNT,
     CARD_STATUS_BITS,
+    CARD_TURN_FEATURE_DIM,
+    ACTION_TURN_FEATURE_DIM,
     FIELD_ZONE_BITS,
     GLOBAL_FEATURE_DIM,
     PHASE_CATEGORY_COUNT,
@@ -855,6 +857,23 @@ class GalateaNet(DeckCardFeatures, nn.Module):
         version = self_style_version(config)
         self.opening_cards = OpeningCardCondition(self.d_model, extra_sources=version >= 3) if version >= 2 else None
 
+        # 两个新投影放在参数表末尾，旧模型接续时初始贡献为零，首步即可获得梯度
+        # 隔离 Linear 构造时的随机初始化，保留接续后的采样与批次打乱顺序
+        with torch.random.fork_rng(devices=[]), torch.device('cpu'):
+            self.card_turn_proj = nn.Linear(CARD_TURN_FEATURE_DIM, self.d_model, bias=False)
+            self.action_turn_proj = nn.Linear(ACTION_TURN_FEATURE_DIM, self.d_model, bias=False)
+            nn.init.zeros_(self.card_turn_proj.weight)
+            nn.init.zeros_(self.action_turn_proj.weight)
+        # 固定查表直接展开字节，避免为每个多选目标构造八份长整数中间张量
+        self.register_buffer('_turn_bits', (torch.arange(256)[:, None] & self._bit_masks).ne(0).float(),
+                             persistent=False)
+
+    def _turn_name_features(self, packed):
+        """按我方和对方依次展开三种发动标志与八个已知槽，未知槽单独保留"""
+        bits = self._turn_bits[packed.long()]
+        return torch.cat((bits[..., 0, :3], bits[..., 1, :],
+                          bits[..., 2, :3], bits[..., 3, :]), dim=-1)
+
     def refresh_opponent_evidence(self):
         """装载权重或完成一轮更新后重建可见卡片缓存"""
         if self.opponent_opening is not None:
@@ -1214,6 +1233,11 @@ class GalateaNet(DeckCardFeatures, nn.Module):
         x_status = self.card_status_proj(
             batch_dict['card_status_bits'].to(torch.float32)
         )
+        turn_facts = batch_dict['card_turn_facts']
+        entry = self._turn_bits[turn_facts[..., 0].long()][..., :2]
+        x_status = x_status + self.card_turn_proj(torch.cat((
+            entry, self._turn_name_features(turn_facts[..., 1:]),
+        ), dim=-1))
         x_owner = self.card_owner_role_embed(
             batch_dict['card_owner_role'].long()
         )
@@ -1502,6 +1526,10 @@ class GalateaNet(DeckCardFeatures, nn.Module):
         # 仅改写取出的候选副本，主干、逐卡表和排序权重仍可独立复用
         target_card_vecs = gathered_flat.mul_(w.flatten(1, 2)).view(B, A, M, D).sum(dim=2)
         del gathered_flat
+        # 卡名询问可能没有实体指针，动作卡和显式目标分别投影，只有排序动作使用位置权重
+        turn_names = self._turn_name_features(batch_dict['act_turn_facts'])
+        target_names = (turn_names[:, :, 1:] * w).sum(dim=2)
+        action_turn_vecs = self.action_turn_proj(torch.cat((turn_names[:, :, 0], target_names), dim=-1))
 
         type_vecs = self.act_type_embed(batch_dict['act_type']) 
         desc_vecs = self.desc_embed(batch_dict['act_desc'])     
@@ -1609,6 +1637,7 @@ class GalateaNet(DeckCardFeatures, nn.Module):
             + context_vecs
             + location_vecs
             + target_semantic_vecs
+            + action_turn_vecs
         )
         option_vec = self.option_proj(raw_option)
         
