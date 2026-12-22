@@ -65,7 +65,7 @@ def normalize_benchmark_inference(inference=None):
     temperature = inference.get("temperature")
     policy_metadata = {}
     if 'loop_policy' in inference or 'loop_repeat_threshold' in inference:
-        if (inference.get('loop_policy') not in ('leaf_first_v1', 'leaf_first_v2', 'leaf_first_v3')
+        if (inference.get('loop_policy') not in ('leaf_first_v1', 'leaf_first_v2', 'leaf_first_v3', 'leaf_first_v4')
                 or type(inference.get('loop_repeat_threshold')) is not int
                 or inference['loop_repeat_threshold'] != 5):
             raise ValueError('竞技场防循环策略或阈值无效')

@@ -4,6 +4,38 @@
 
 ---
 
+## [v3.21.6] - 2026-12-22
+
+- Type 26 history keeps the removed card as the source. Removing the last card leaves zero targets. A remaining card with an unknown identity keeps its location without borrowing the removed card’s name
+- [Observation revision 27](public_observations_en.md#visible-history) keeps all 119 inputs and existing weights. Compatible PTH files can resume training. Re-export older ONNX graphs. Legal actions, retry rules, rewards and GAE are unchanged
+
+## [v3.21.5] - 2026-12-22
+
+- All three Arena modes, fixed benchmarks and the native model in controlled WindBot duels try alternatives at the deepest choice after two identical Type 26 select/unselect or cancel cycles. See [leaf-first Arena retries](features_en.md#leaf-first-arena-retries)
+- New results record `leaf_first_v4`. WindBot benchmarks break out early Type 26 interventions. Main training, observations and the ONNX contract remain unchanged
+
+## [v3.21.4] - 2026-12-22
+
+- Keep each seat’s latest 16 visible transitions. Completely private Type 26 selections no longer displace events in the other seat’s history. Intent, source and targets retain their own masks
+- Observation revision 26 keeps all 119 inputs and the existing network. Compatible PTH files can resume. Re-export older ONNX models. See [visibility and replay compatibility](public_observations_en.md#visible-history)
+
+## [v3.21.3] - 2026-12-22
+
+- Filter reason-card links per seat in both model inputs and repeated-state detection. Keep public moves and targeting records while preventing hidden cards from being tracked through engine pointers
+- Observation revision 25 retains all 119 inputs and the existing network. Compatible PTH files can resume. Re-export older ONNX models and rebuild encoded trajectories from complete captures where available. See [visibility and compatibility](public_observations_en.md#reason-card)
+
+## [v3.21.2] - 2026-12-22
+
+- Decode common card queries in one pass and copy only the current message. Equipment, counters, materials and targets retain individual checks
+- Convert only valid action rows. Within one training prompt, the second pass reuses the queried state and rebuilds the action indices and tensors. Retries and new prompts query the field again
+- Verify [current negation and past events](public_observations_en.md#current-negation-and-past-events). Observation revision 24, all 119 inputs and the training objectives stay unchanged
+
+## [v3.21.1] - 2026-12-22
+
+- Empty entity lists contribute zero to the shared state. Other positions retain the existing maximum pooling behavior
+- [Public chain records](public_observations_en.md#chain-facts) connect visible effect movements and explicit negation reports to individual links during the current and previous turns
+- Observation revision 24 has 119 inputs. Compatible PTH checkpoints retain existing Adam moments and start with zero contribution from the new branch. Re-export older ONNX graphs and update external encoders
+
 ## [v3.21.0] - 2026-12-21
 
 - Two new inputs record when a visible card entered its current zone and which seats have activated cards of that identity this turn. Unknown effect slots remain separate

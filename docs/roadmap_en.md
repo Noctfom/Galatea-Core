@@ -1,6 +1,6 @@
 # 🗺️ Development Roadmap
 
-> Applies to v3.21.0. Checked items have landed; unchecked items are TODOs. Full V4 deployment does not mean deck-building/BO3 or long-run acceptance is complete.
+> Applies to v3.21.6. Checked items have landed; unchecked items are TODOs. Full V4 deployment does not mean deck-building/BO3 or long-run acceptance is complete.
 
 ## Collection scheduling and runtime visibility
 
@@ -37,7 +37,13 @@ See the [V4 Protocol Implementation Specification](protocol_v4_implementation_en
 - [x] 3.20.3 Track successive Extra Deck moves and distinct copies, and distinguish material sets from explicit ordering
 - [x] 3.20.4 Stabilize the order of matching Extra Deck hint removals after a chain ends
 - [x] 3.21.0 Record visible zone entry and turn activations for each seat on cards and action candidates
-- [ ] Associate resolved chain links with public card movements and distinguish effects that persist across turns
+- [x] 3.21.1 Keep public effect movements and explicit negation reports from the current and previous turns
+- [x] 3.21.2 Verify how persistent negation, source removal and recovery affect candidates and policy scores. Reduce repeated queries and encoding during collection
+- [x] 3.21.3 Remove untrackable hidden locations from reason-card relations in both model inputs and repeated-state detection
+- [x] 3.21.4 Keep each seat’s latest 16 visible transitions so private selections cannot displace the other seat’s history
+- [x] 3.21.5 Try alternative leaf choices in Arena after two identical Type 26 select/unselect or cancel cycles
+- [x] 3.21.6 Keep the removed card as the Type 26 event source and record zero targets when the selection becomes empty
+- [ ] Compare resources and outcomes across continuations from the same decision to evaluate how the policy uses ongoing effects
 - [ ] Expand the roster with documented training-family holdouts and more independent deals to measure small strength changes and cross-family generalization
 - [ ] Measure generalization to unfamiliar builds during resumed training and compare policy strength with opponent FiLM on and off using equal collection budgets and paired deals with swapped seats
 - [ ] Define verifiable candidates and missing labels for hidden cards and opponent reactions. Distinguish a legal response opportunity from an actual activation and verify input visibility from the acting seat

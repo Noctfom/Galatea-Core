@@ -59,6 +59,12 @@ PUBLIC_CARD_QUERY_FLAGS = (
 )
 
 
+# 常见回包省略装备指针，三个变长表为空，攻防和原持有者按有符号整数解析
+_QUERY_HEADER = struct.Struct('<II')
+_PLAIN_CARD_FLAGS = PUBLIC_CARD_QUERY_FLAGS & ~QUERY_EQUIP_CARD
+_PLAIN_CARD = struct.Struct('<8x 8I 4i 2I 3i i 5I')
+
+
 class CoreQueryError(ValueError):
     """表示公开 Core 查询返回了截断或不一致的数据。"""
 
@@ -86,9 +92,7 @@ def parse_legacy_card_query(payload):
     raw = bytes(payload)
     if len(raw) < 8:
         raise CoreQueryError("query_card response is shorter than its header")
-    stream = io.BytesIO(raw)
-    data_length = _read_u32(stream, "data length")
-    actual_flags = _read_u32(stream, "actual flags")
+    data_length, actual_flags = _QUERY_HEADER.unpack_from(raw)
     if data_length < 8 or data_length > len(raw):
         raise CoreQueryError(
             f"query_card length {data_length} is outside buffer size {len(raw)}"
@@ -122,6 +126,21 @@ def parse_legacy_card_query(payload):
         "link_marker": 0,
     }
 
+    if actual_flags == _PLAIN_CARD_FLAGS and data_length == _PLAIN_CARD.size:
+        (
+            result["code"], result["position_raw"], result["current_code"], result["current_type"],
+            result["current_level"], result["current_rank"], result["current_attr"], result["current_race"],
+            result["current_atk"], result["current_def"], result["base_atk"], result["base_def"],
+            result["reason"], result["reason_card"], targets, overlays, counters,
+            result["original_owner"], result["status_mask"], result["lscale"], result["rscale"],
+            result["link_rating"], result["link_marker"],
+        ) = _PLAIN_CARD.unpack_from(raw)
+        if targets == overlays == counters == 0:
+            return _finish_card_query(result)
+
+    # 变长表、装备、部分字段及异常计数仍逐项读取并校验报文边界
+    stream = io.BytesIO(raw)
+    stream.seek(_QUERY_HEADER.size)
     scalar_fields = (
         (QUERY_CODE, "code", _read_u32),
         (QUERY_POSITION, "position_raw", _read_u32),
@@ -186,6 +205,11 @@ def parse_legacy_card_query(payload):
             f"query_card consumed {stream.tell()} bytes but header reports {data_length}"
         )
 
+    return _finish_card_query(result)
+
+
+def _finish_card_query(result):
+    """统一从位置、关系及当前状态位派生卡片属性"""
     position_raw = result["position_raw"]
     result.update(
         controller=position_raw & 0xFF,

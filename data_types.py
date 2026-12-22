@@ -14,6 +14,11 @@ CARD_COUNTER_SLOTS = 8
 CARD_STATUS_BITS = 3
 # 每席两个字节记录发动标志和已知效果槽，卡片另有一个入区时间字节
 TURN_NAME_BYTES = 4
+# 公开处理事实按行存两个词号和十四个字节，其余链节不占槽位
+PUBLIC_CHAIN_ROWS = 20
+PUBLIC_CHAIN_WIDTH = 16
+PUBLIC_CHAIN_META_DIM = (PUBLIC_CHAIN_WIDTH - 2) * 8
+PUBLIC_CHAIN_HIDDEN = 32
 CARD_TURN_FEATURE_DIM = 2 + 2 * (3 + 8)
 ACTION_TURN_FEATURE_DIM = 2 * (CARD_TURN_FEATURE_DIM - 2)
 FIELD_ZONE_BITS = 32
@@ -303,6 +308,23 @@ class StateTransitionEvent:
     # 有序公开通知独立于原动作来源；每项为类型、卡密、位置、链序、消息序、参数
     public_notifications: tuple = ()
 
+@dataclass(frozen=True, slots=True)
+class PublicChainFact:
+    """已到链末的公开事实，只记录处理窗口内可见的效果移动或明确无效"""
+    turn: int
+    controller: int
+    source: int
+    desc: int
+    effect_slot: int
+    flags: int  # 低三位依次表示收到处理结束、发动无效、效果无效
+    moved: int = 0
+    old_controller: int = -1
+    old_location: int = 0
+    new_controller: int = -1
+    new_location: int = 0
+    count: int = 1
+
+
 @dataclass
 class GameSnapshot:
     """单一决策帧的完整快照"""
@@ -342,3 +364,5 @@ class GameSnapshot:
     loop_public_progress: int = 0
     # 仅记录本回合公开发动的原卡密，两个席位分别保留标志及已证实的效果槽
     turn_activations: dict = field(default_factory=dict)
+    # 两个物理席各自可见的本回合及上一回合记录，按最近出现时间从早到晚
+    public_chain_facts: tuple[tuple[PublicChainFact, ...], tuple[PublicChainFact, ...]] = ((), ())

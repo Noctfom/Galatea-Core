@@ -326,7 +326,7 @@ def render_arena_deck_source(prefix, catalog, allow_follow=False):
 # ==========================================
 # 🚀 全局版本控制与智能探测器
 # ==========================================
-LOCAL_VERSION = "3.21.0"  # 当前本地版本号
+LOCAL_VERSION = "3.21.6"  # 当前本地版本号
 REMOTE_VERSION_URL = "https://raw.githubusercontent.com/Noctfom/Galatea-Core/main/version.txt"
 
 @st.cache_data(ttl=10800, show_spinner=False) # 缓存 3 小时，绝不拖慢用户启动速度
@@ -2013,8 +2013,8 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
             horizontal=True,
             key="arena_policy_mode",
             help=_(
-                "贪心取最高分，训练式采样固定T=1，部署采样可调温度。三种模式都在同场面闭合回退5次后优先尝试末端其他候选，再逐层换上层入口；正常首次取消与推进中的多选保留，不修改主训练。",
-                "Greedy takes the highest logit; training-style sampling fixes T=1; deployment has adjustable temperature. All modes try other deepest choices after five returns to the same unchanged state, then move toward parent entries. First cancellations and progressing multi-selects remain available; main training is unchanged.",
+                "贪心取最高分，训练式采样固定 T=1，部署采样可调温度。三种模式都允许正常选材和首次取消。连续两遍走完完全相同的选撤或选材取消路径后，优先换末端选项。其他回退累计 5 次才干预。主训练不受影响。",
+                "Greedy takes the highest score. Training-style sampling uses T=1 and deployment uses your temperature. All modes allow ordinary selections and first cancellations. After two identical consecutive select/undo or material-cancel cycles, the model tries a different final choice first. Other loops require five returns. Main training is unchanged.",
             ),
         )
         d_policy_temperature = 0.8
@@ -2214,8 +2214,8 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
                             'training': _("训练式采样（T=1.0）", "Training-style sampling (T=1.0)"),
                             'deployment': _("部署温度采样", "Deployment temperature sampling"),
                         }[mode],
-                        help=_("只控制原生V4模型，不控制WindBot或主训练。三种模式均在同场面闭合回退5次后，从末端优先换选项，耗尽后再换上层入口；与普通竞技场策略设置独立。",
-                            "Controls only native V4, not WindBot or main training. All modes try other deepest choices after five returns to an unchanged state, moving toward parent entries when exhausted. Independent of normal Arena policy settings."))
+                        help=_("仅控制原生 V4 模型。连续两遍走完完全相同的选撤或选材取消路径后，优先换末端选项。其他回退累计 5 次才干预。此处设置与普通竞技场独立，WindBot 和主训练不受影响。",
+                            "Controls the native V4 model only. Two identical consecutive select/undo or material-cancel cycles trigger a different final choice first. Other loops require five returns. Independent of normal arena settings. WindBot and main training are unaffected."))
                     if wb_policy_mode == 'deployment':
                         wb_policy_temperature = st.number_input(
                             _("原生模型采样温度", "Native model sampling temperature"),
@@ -2358,6 +2358,7 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
                                 _('模型决策', 'Model decisions'): item['audit'].get('model_decisions', 0),
                                 _('回退干预', 'Interventions'): item['audit'].get('interventions', 0),
                                 _('末端仅试一次', 'Leaf tried once'): item['audit'].get('single_leaf_interventions', 0),
+                                _('选撤提前干预', 'Early Type26 interventions'): item['audit'].get('type26_cycle_interventions'),
                                 _('选卡循环改选', 'Select/unselect changes'): item['audit'].get('type26_changes'),
                                 _('实际改选次数', 'Greedy choice changes'): item['audit'].get('greedy_choices_changed', 0),
                                 _('每千次决策的干预', 'Interventions per 1,000 decisions'): item['interventions_per_1000'],

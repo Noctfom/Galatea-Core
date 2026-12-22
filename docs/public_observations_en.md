@@ -1,6 +1,6 @@
 # Public observations, prompts and chain context
 
-> The current contract uses Model Protocol V4, checkpoint format 3 and observation revision 23 with 118 inputs. Historical sections describe each feature at its introduction.
+> The current contract uses Model Protocol V4, checkpoint format 3 and observation revision 27 with 119 inputs. Historical sections describe each feature at its introduction.
 
 ## Card codes in a duel and in the model
 
@@ -50,9 +50,66 @@ The four bytes give the viewer’s flags and slot mask, then the opponent’s fl
 - A tracked copy keeps its used effect slots when it changes position within the same seat and zone and its known card code matches. A shuffle that breaks this link clears the individual record. Public activations for that card identity remain available for the turn
 - Unidentified, hidden and padding rows carry zeros. Only visible cards and candidates receive these facts. Persistent negation, resolution and usage restrictions require separate evidence
 
+<a id="chain-facts"></a>
+### Public records after a chain ends
+
+Called by the Grave and D.D. Crow can both select the same Ash Blossom in the Graveyard. Both links can finish processing while the banishment occurs during only one of them. That distinction may matter on the next turn even when the board looks identical.
+
+Each seat reads its own visible messages. Records become available at Type 74. Type 70 supplies the trigger controller, source and description. Type 72 opens a processing window. Only the matching Type 73 confirms movements in that window. A new Type 72 or the end of the chain discards unconfirmed movements. Types 75 and 76 identify the affected link by its own number. A negated activation can lack Type 73.
+
+Two kinds of records qualify.
+
+- A Type 50 movement during processing carries the effect reason bit `0x40`, an explicit visible card code and a public destination. Destinations include the Graveyard and face-up cards in the Monster Zone, Spell & Trap Zone, banishment or Extra Deck. While a seat cannot inspect the Graveyard, omit movements involving it for that seat. Lifting the restriction does not backfill them. A Type 83 selection alone supplies no movement
+- A link explicitly receives activation negation or effect disabling. Record the affected link with zero movement columns. A Type 73 without a qualifying movement or explicit negation adds no row
+
+Each observation carries one `public_chain_facts` tensor of shape `int16[20,16]`. Keep the most recently confirmed distinct rows first and merge matching records by model identity within each turn. The model receives no row position features. Retain the current and previous turns. A reset or Type 162 reload clears the records.
+
+| Zero-based columns | Contents |
+| --- | --- |
+| 0–3 | Source token, effect slot plus one (unknown 0), trigger seat, current turn 1 or previous turn 2 |
+| 4 | Bit values 1 for Type 73, 2 for Type 75 and 4 for Type 76, combined when applicable |
+| 5–9 | Moved token, old seat, old zone mask, new seat, new zone mask. All seat fields encode unknown 0, self 1 and opponent 2 |
+| 10–11 | Count up to 255 (padding 0) and overflow flag. If there are more than 20 distinct rows, keep the latest 20 and set column 11 of the first row to 1 |
+| 12–15 | Four little-endian bytes of the Type 70 description ID |
+
+Replacement effects may also move cards during processing. These observations alone cannot establish causality, success or the duration of a restriction. A record expiring does not imply an effect has expired.
+
+<a id="reason-card"></a>
+
+### Reason cards and current locations
+
+A `REASON_CARD` link points from a card to the instance that caused its change of state. The encoder and loop detection check both endpoints from the same seat. Both must be visible now. A reveal can identify a card in the opponent’s hand without establishing a stable hand slot, so that hand cannot supply either endpoint. A viewer who cannot inspect the Graveyard also loses links to and from it.
+
+For example, a player Tributes Cyber Dragon for Summoned Skull. While Summoned Skull is face-up, both players can see the link from Cyber Dragon in the Graveyard. If Summoned Skull returns to its owner's hand and the hand is shuffled, the other player still sees the public move. That player cannot follow the pointer to the new hand slot. The owner retains the link while both cards are visible to them.
+
+The same rule applies when a reason card moves to a face-down field position, banishment or the Extra Deck. The encoder retains public move and chain announcements, equip links, targeting links and the reason flags on visible cards. It does not reconstruct a hidden pointer from an earlier announcement.
+
+### Current negation and past events
+
+At a decision, Core queries the field again. For a visible entity, `card_status_bits` records disabled status, completion of the summon procedure and forbidden status in that order. Candidates point to entities via `act_card_idx`. Both inference passes for the same prompt use that query. Replay frames built from messages alone may still show the last queried values.
+
+For example, Volcanic Slicer can activate under Skill Drain. Its effect deals no damage if it remains face up and disabled at resolution. Chaining Mystical Space Typhoon to destroy Skill Drain can let the effect resolve normally. A previous turn’s negation can remain in the record after the current status clears. A status bit alone cannot identify the cause, duration or restrictions on other copies, or predict how a chain will resolve.
+
+<a id="visible-history"></a>
+
+### Visible history per seat
+
+For each seat, filter completed transitions by `event_visibility_mask & (1 << player_id)` **before** taking the latest 16. Encode those events in chronological order from slot 0. Leave `event_mask` false for unused slots. Apply separate masks for intent, source and targets even when the event is visible.
+
+If P1 has 16 visible events and P0 makes five completely private Type 26 selections, P1 keeps all 16. A subsequent public result displaces only the oldest one. This window controls model input. Training still counts each decision and uses the same rewards, GAE and remaining-length labels.
+
+#### Type 26 unselect events
+
+When a player removes a card, the event records `UNSELECT` and retains the card’s visible identity and location as the source. Targets describe the expected remaining selection. With A and B selected, removing B records B as the source and A as the target. Removing A next keeps A as the source, sets `event_counts[..., 0]` to zero and leaves all five `event_target_mask` slots false. A remaining card with a visible location and an unknown identity still counts as one card with code 0.
+
+This event describes the submitted response. A script can repeat the prompt, reorder candidates or start a new selection. Read the second group of the next Type 26 prompt to determine which cards the player can actually remove. The other seat sees only public results.
+
 ### Continuation and replay
 
-- Validated PTH checkpoints from revisions 19–22 can start fresh rollouts with revision 23. Added projections start at zero and existing parameters retain Adam moments. Corrected indexing in continuous zones can change per-copy usage flags. Link encoders must match revision 23 and candidate generation revision 4
+- Compatible revision 26 PTH files retain all weights and Adam moments. Scores and choices can change while a removal that emptied the selection remains in the player’s history. Link encoders must match observation revision 27 and candidate generation revision 4
+- Compatible revision 24 and 25 PTH files also retain all weights and Adam moments and use the per-seat history window. Revision 24 checkpoints also pick up the reason-card visibility rule
+- Compatible PTH files from revisions 19–23 can resume with fresh observations. Existing parameters keep their Adam moments and the missing chain branch starts with zero output. Revisions before 23 also need two zeroed turn projections. Instance tracking can change which effects appear as already used
+- An observation with no entities now contributes zero to entity pooling. This can occur even with cards in the Extra Deck or deck profile. Old weights may produce different outputs in this case
 - After vocabulary, semantic and observation checks, PTH checkpoints from revisions 14–18 initialize each new row from the old card feature table. Formerly shared rows start with identical values and can learn independently. Existing Adam moments follow the same mapping. Subseries contributions start at zero. Full masks and corrected declarations can change a model’s choices.
 - Re-export older ONNX graphs from the matching PTH under **Update Manager → ONNX Engine Update**. Older compiled tables lack subseries data. Core rebuilds them automatically when the complete knowledge base, code vectors and index are available. Deployments with compiled assets alone need a matching table and catalog.
 - Encoded trajectories and imitation caches require their original observation contract. A complete raw capture can be encoded again only if the engine, database, loaded card data, Lua scripts, vocabulary and semantic assets match and replay verifies messages, seats, responses and the terminal result. The recorded card codes remain intact.

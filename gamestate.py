@@ -10,6 +10,7 @@ import json
 import os
 from copy import copy, deepcopy
 from functools import cache
+from dataclasses import replace
 from game_constants import LocationInfo, Position, Zone, Phases
 from collections import defaultdict
 from card_reader import card_db
@@ -37,6 +38,7 @@ from data_types import (
     GameAction,
     GameSnapshot,
     GlobalFeature,
+    PublicChainFact,
     SummonMethod,
     TransitionBoundary,
 )
@@ -478,6 +480,7 @@ class DuelState:
         self._chain_target_dirty_zones = set()
         self.history_stack = []
         self.turn_activations = {}
+        self._reset_public_chain_facts()
         self._initial_deck_counts = (
             len(p0_main) if p0_main is not None else None,
             len(p1_main) if p1_main is not None else None,
@@ -517,6 +520,7 @@ class DuelState:
         self._chain_target_dirty_zones = set()
         self.history_stack = []
         self.turn_activations = {}
+        self._reset_public_chain_facts()
         self.transition_recorder.reset()
         self.p0_deck = self.p0_initial_deck.copy()
         self.p0_extra = self.p0_initial_extra.copy()
@@ -562,6 +566,7 @@ class DuelState:
         self.my_lp, self.op_lp = (data['lp'] for data in restored['players'])
         self.history_stack = []
         self.turn_activations = {}
+        self._reset_public_chain_facts()
         self.p0_deck, self.p1_deck, self.p0_extra, self.p1_extra = [], [], [], []
         self.public_observation = PublicObservationState((counts[0][Zone.DECK], counts[1][Zone.DECK]))
         self.public_observation.hand_sizes = [counts[p][Zone.HAND] for p in (0, 1)]
@@ -798,6 +803,37 @@ class DuelState:
     def _find_chain_context(self, chain_index):
         """按 Core 原始链号查找，已经处理的节点仍保留到连锁结束"""
         return next((item for item in self.chain_stack if item['ct'] == chain_index), None)
+
+    def _reset_public_chain_facts(self):
+        """重载只能恢复活动链，不能从当前区域倒推旧链的处理记录"""
+        self.public_chain_facts = ((), ())
+        self._resolving_moves = []
+        self._pending_chain_facts = []
+
+    def _publish_chain_facts(self):
+        """链末发布处理窗口内的公开移动及明确无效，不推断效果成败或持续期"""
+        self._resolving_moves.clear()
+        if not self._pending_chain_facts:
+            return
+        rows = [{replace(row, count=1) if row.count != 1 else row: row.count for row in history}
+                for history in self.public_chain_facts]
+        for chain, audience, move in self._pending_chain_facts:
+            source = chain['code'] & 0x7FFFFFFF
+            if not source or chain['c'] not in (0, 1) or not chain['status_known']:
+                continue
+            flags = int(chain['solved']) | (int(chain['activation_negated']) << 1) | (int(chain['effect_disabled']) << 2)
+            if move and flags != 1:
+                continue
+            fact = PublicChainFact(self.turn, chain['c'], source, chain['desc'], chain['effect_slot'], flags, *move)
+            for seat, counts in enumerate(rows):
+                if audience & (1 << seat):
+                    # 同回合重复事实合并并移到末尾，旧快照持有不可变副本
+                    counts[fact] = counts.pop(fact, 0) + 1
+        self.public_chain_facts = tuple(
+            tuple(fact if count == 1 else replace(fact, count=count) for fact, count in counts.items())
+            for counts in rows
+        )
+        self._pending_chain_facts.clear()
 
     def _iter_chain_targets(self):
         """遍历活动链与最近公告的独立目标副本"""
@@ -1283,6 +1319,13 @@ class DuelState:
                                   if Zone.GRAVE in (old_l, new_l) else 3)
                 if pure_code and (new_l == Zone.GRAVE or new_l in faceup_zones and new_pos & Position.FACEUP):
                     visible_code, audience = pure_code, grave_audience if new_l == Zone.GRAVE else 3
+                    # 仅记公开落点的效果移动，不以手牌真身、公告对象或旧位置反查卡密
+                    if (self.resolving_chain_index and reason & 0x40 and grave_audience
+                            and new_c in (0, 1) and not new_pos & Position.FACEDOWN):
+                        chain = self._find_chain_context(self.resolving_chain_index)
+                        if chain and chain['solving'] and not chain['solved'] and chain['status_known']:
+                            old_seat = old_c if old_l and old_c in (0, 1) else -1
+                            self._resolving_moves.append((chain, grave_audience, (pure_code, old_seat, old_l, new_c, new_l)))
                 elif known_deck_card is not None:
                     visible_code, audience = known_deck_card.code, known_deck_card.visibility
                 elif (old_c in (0, 1) and (old_c, old_l) not in self._chain_target_dirty_zones
@@ -1473,15 +1516,23 @@ class DuelState:
                 chain_index, = struct.unpack('<B', msg_payload)
                 chain = self._find_chain_context(chain_index)
                 if msg_type == 72:
+                    # 未等到对应 73 的移动不能串到下一链节
+                    self._resolving_moves.clear()
                     self.resolving_chain_index = chain_index
                     for previous in self.chain_stack:
                         previous['solving'] = False
                 if chain is not None:
+                    # 75 和 76 指明被无效的链号，可能并非正在处理的链节，75 后也可能没有 73
+                    if msg_type in (75, 76) and not (chain['activation_negated'] or chain['effect_disabled']):
+                        self._pending_chain_facts.append((chain, 3, ()))
                     if msg_type == 71:
                         chain['confirmed'] = True
                     elif msg_type == 72:
                         chain['solving'] = True
                     elif msg_type == 73:
+                        if chain['solving']:
+                            self._pending_chain_facts.extend(self._resolving_moves)
+                            self._resolving_moves.clear()
                         chain['solving'], chain['solved'] = False, True
                     elif msg_type == 75:
                         chain['activation_negated'] = True
@@ -1489,6 +1540,7 @@ class DuelState:
                         chain['effect_disabled'] = True
 
             elif msg_type == 74: # MSG_CHAIN_END (C++ 发送 0 字节，直接清空堆栈)
+                self._publish_chain_facts()
                 self.chain_stack.clear()
                 self.resolving_chain_index = 0
                 self.recent_chain_targets = []
@@ -1592,6 +1644,12 @@ class DuelState:
                     raise ValueError(f"MSG_NEW_TURN player must be 0 or 1, got {turn_player}")
                 self.turn += 1
                 self.turn_activations.clear()
+                self._resolving_moves.clear()
+                self._pending_chain_facts.clear()
+                self.public_chain_facts = tuple(
+                    tuple(row for row in history if row.turn == self.turn - 1)
+                    for history in self.public_chain_facts
+                )
                 self.turn_player = turn_player
                 if self.starting_player == -1:
                     self.starting_player = turn_player
@@ -2702,6 +2760,7 @@ class DuelState:
             entities=entities,
             loop_public_progress=self.loop_public_progress,
             turn_activations=self.turn_activations.copy(),
+            public_chain_facts=self.public_chain_facts,
             valid_actions=final_actions,
             p0_deck_codes=self.p0_deck.copy(),
             p0_extra_codes=self.p0_extra.copy(),

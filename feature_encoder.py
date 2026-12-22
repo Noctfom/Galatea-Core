@@ -30,6 +30,7 @@ from data_types import (
     CARD_RELATION_SLOTS,
     CARD_STATUS_BITS,
     TURN_NAME_BYTES,
+    PUBLIC_CHAIN_ROWS, PUBLIC_CHAIN_WIDTH,
     FIELD_ZONE_BYTES,
     GLOBAL_FEATURE_DIM,
     PHASE_CATEGORY_COUNT,
@@ -48,6 +49,7 @@ from data_types import (
     TRANSITION_ZONE_COUNT,
     ZONE_CATEGORY_COUNT,
     ActionOperation,
+    CardRelationType,
     GameSnapshot,
 )
 from event_history import (
@@ -81,6 +83,23 @@ def entity_identity_visible(entity, player_id, grave_blocked=False):
     if grave_blocked and entity.location == Zone.GRAVE:
         return False
     return entity.owner == player_id or entity.location not in HIDDEN_OPPONENT_ZONES or bool(entity.is_public)
+
+
+def visible_card_relations(source, entities, player_id, grave_blocked):
+    """从本席已可见的实体读取关系，按原始实体索引判断原因卡是否仍可见"""
+    for kind, index in zip(getattr(source, 'relation_types', ()), getattr(source, 'relation_indices', ())):
+        if kind == CardRelationType.REASON_CARD:
+            # 内核指针会跟随洗牌后的实例，不能用于定位暗牌
+            if not 0 <= index < len(entities):
+                continue
+            target = entities[index]
+            if not entity_identity_visible(target, player_id, grave_blocked):
+                continue
+            # 对手展示手牌只确认卡名，不据此把关系绑定到手牌格位
+            if ((target.location == Zone.HAND and target.owner != player_id)
+                    or (source.location == Zone.HAND and source.owner != player_id)):
+                continue
+        yield kind, index
 
 
 def visible_chain_target(target, player_id):
@@ -147,6 +166,39 @@ class GalateaEncoder:
             row[offset] |= flags | (2 if row[offset] & 1 else 0)
             row[offset + 1] |= mask
         return rows
+
+    def _encode_public_chain_facts(self, snapshot, player_id):
+        """把本席已经看见的处理事实按模型词号合并，保留最近的不同记录"""
+        data = np.zeros((PUBLIC_CHAIN_ROWS, PUBLIC_CHAIN_WIDTH), dtype=np.int16)
+        facts = getattr(snapshot, 'public_chain_facts', ((), ()))[player_id]
+        if not facts:
+            return torch.from_numpy(data).unsqueeze(0)
+
+        def role(seat):
+            return 0 if seat not in (0, 1) else 1 if seat == player_id else 2
+
+        merged = {}
+        for fact in reversed(facts):
+            age = snapshot.global_data.turn_count - fact.turn
+            if age not in (0, 1):
+                continue
+            # 同一张卡的不同公开描述不能因槽位未知而合并
+            key = (
+                self._encode_card_code(fact.source) if fact.source else 0,
+                self._encode_effect_slot(fact.effect_slot), role(fact.controller), age + 1, fact.flags,
+                self._encode_card_code(fact.moved) if fact.moved else 0,
+                role(fact.old_controller), fact.old_location, role(fact.new_controller), fact.new_location,
+                fact.desc,
+            )
+            if len(merged) == PUBLIC_CHAIN_ROWS and key not in merged:
+                data[0, 11] = 1
+                continue
+            merged[key] = min(255, merged.get(key, 0) + fact.count)
+        for i, (key, count) in enumerate(merged.items()):
+            data[i, :10] = key[:10]
+            data[i, 10] = count
+            data[i, 12:] = [(key[-1] >> shift) & 255 for shift in (0, 8, 16, 24)]
+        return torch.from_numpy(data).unsqueeze(0)
 
     def _encode_deck_profile(self, snapshot, player_id):
         """编码稳定初始画像及与画像条目对齐的逐步剩余数量"""
@@ -939,51 +991,41 @@ class GalateaEncoder:
                     if token in turn_rows:
                         act_turn_facts[index, slot] = turn_rows[token]
 
-        pad_len = MAX_ACTIONS - len(act_card_idxs)
-        if pad_len > 0:
-            act_card_idxs.extend([[MAX_CARDS] * max_materials] * pad_len)
-            act_places.extend([[0] * max_materials] * pad_len)
-            act_types.extend([0] * pad_len)
-            act_descs.extend([0] * pad_len)
-            act_effect_slots.extend([0] * pad_len)
-            masks.extend([False] * pad_len)
-            act_races.extend([0] * pad_len)
-            act_attrs.extend([0] * pad_len)
-            act_codes.extend([0] * pad_len)
-            act_operations.extend([0] * pad_len)
-            act_summon_methods.extend([0] * pad_len)
-            act_responses.extend([0] * pad_len)
-            act_signatures.extend([[0] * ACTION_SIGNATURE_BYTES] * pad_len)
-            act_contexts.extend([[0.0] * ACTION_CONTEXT_DIM] * pad_len)
-            act_target_codes.extend([[0] * max_materials] * pad_len)
-            act_target_values.extend([[[0, 0]] * max_materials] * pad_len)
-            act_controllers.extend([0] * pad_len)
-            act_locations.extend([0] * pad_len)
-            act_sequences.extend([0] * pad_len)
-            act_positions.extend([0] * pad_len)
+        # 只转换有效候选，补位由连续数组一次完成，每次调用保留独立存储
+        def pack(rows, dtype, *tail_shape, fill=0):
+            shape = (1, MAX_ACTIONS, *tail_shape)
+            values = np.full(shape, fill, dtype=dtype) if fill else np.zeros(shape, dtype=dtype)
+            if rows:
+                values[0, :len(rows)] = rows
+            return torch.from_numpy(values)
+
+        # 约束值沿用原来的 PyTorch 半精度舍入路径
+        contexts = torch.zeros((1, MAX_ACTIONS, ACTION_CONTEXT_DIM), dtype=torch.float16)
+        if act_contexts:
+            contexts[0, :len(act_contexts)] = torch.tensor(act_contexts, dtype=torch.float16)
 
         return {
-            'act_card_idx': torch.tensor(act_card_idxs, dtype=torch.long).unsqueeze(0),
-            'act_type': torch.tensor(act_types, dtype=torch.long).unsqueeze(0),
-            'act_desc': torch.tensor(act_descs, dtype=torch.long).unsqueeze(0),
-            'act_effect_slot': torch.tensor(act_effect_slots, dtype=torch.uint8).unsqueeze(0),
-            'act_mask': torch.tensor(masks, dtype=torch.bool).unsqueeze(0),
-            'act_race': torch.tensor(act_races, dtype=torch.long).unsqueeze(0),
-            'act_attr': torch.tensor(act_attrs, dtype=torch.long).unsqueeze(0),
-            'act_code': torch.tensor(act_codes, dtype=torch.long).unsqueeze(0),
-            'act_place': torch.tensor(act_places, dtype=torch.long).unsqueeze(0),
-            'act_operation': torch.tensor(act_operations, dtype=torch.uint8).unsqueeze(0),
-            'act_summon_method': torch.tensor(act_summon_methods, dtype=torch.uint8).unsqueeze(0),
-            'act_response': torch.tensor(act_responses, dtype=torch.int16).unsqueeze(0),
-            'act_signature': torch.tensor(act_signatures, dtype=torch.uint8).unsqueeze(0),
-            'act_context': torch.tensor(act_contexts, dtype=torch.float16).unsqueeze(0),
+            'act_card_idx': pack(act_card_idxs, np.int64, max_materials, fill=MAX_CARDS),
+            'act_type': pack(act_types, np.int64),
+            'act_desc': pack(act_descs, np.int64),
+            'act_effect_slot': pack(act_effect_slots, np.uint8),
+            'act_mask': pack(masks, np.bool_),
+            'act_race': pack(act_races, np.int64),
+            'act_attr': pack(act_attrs, np.int64),
+            'act_code': pack(act_codes, np.int64),
+            'act_place': pack(act_places, np.int64, max_materials),
+            'act_operation': pack(act_operations, np.uint8),
+            'act_summon_method': pack(act_summon_methods, np.uint8),
+            'act_response': pack(act_responses, np.int16),
+            'act_signature': pack(act_signatures, np.uint8, ACTION_SIGNATURE_BYTES),
+            'act_context': contexts,
             'act_turn_facts': torch.from_numpy(act_turn_facts).unsqueeze(0),
-            'act_target_code': torch.tensor(act_target_codes, dtype=torch.int32).unsqueeze(0),
-            'act_target_value': torch.tensor(act_target_values, dtype=torch.uint8).unsqueeze(0),
-            'act_controller': torch.tensor(act_controllers, dtype=torch.uint8).unsqueeze(0),
-            'act_location': torch.tensor(act_locations, dtype=torch.uint8).unsqueeze(0),
-            'act_sequence': torch.tensor(act_sequences, dtype=torch.uint8).unsqueeze(0),
-            'act_position': torch.tensor(act_positions, dtype=torch.uint8).unsqueeze(0),
+            'act_target_code': pack(act_target_codes, np.int32, max_materials),
+            'act_target_value': pack(act_target_values, np.uint8, max_materials, 2),
+            'act_controller': pack(act_controllers, np.uint8),
+            'act_location': pack(act_locations, np.uint8),
+            'act_sequence': pack(act_sequences, np.uint8),
+            'act_position': pack(act_positions, np.uint8),
         }
 
     def _encode_public_observation(self, snapshot, player_id):
@@ -1127,6 +1169,8 @@ class GalateaEncoder:
 
     def encode_state(self, snapshot: GameSnapshot, player_id: int, *, entity_slots=None, turn_rows=None) -> dict:
         """只编码本席局面，逐帧评估无需构造空的动作张量"""
+        original_entities = snapshot.entities
+        grave_blocked = snapshot.public_state_flags[3 + player_id]
         if entity_slots is None:
             entity_slots, _ = self._extra_entity_layout(snapshot, player_id)
         if entity_slots:
@@ -1204,7 +1248,7 @@ class GalateaEncoder:
         for i, e in enumerate(snapshot.entities[:MAX_CARDS]):
             card_zones[i] = self._encode_zone_category(e.location)
             card_positions[i] = self._encode_position_category(e.position)
-            is_visible = self._is_entity_visible_to_player(e, player_id, snapshot.public_state_flags[3 + player_id])
+            is_visible = self._is_entity_visible_to_player(e, player_id, grave_blocked)
             if is_visible:
                 card_indices[i] = self._encode_card_code(e.code)
                 if card_indices[i] >= FIRST_CARD_TOKEN_ID:
@@ -1293,11 +1337,9 @@ class GalateaEncoder:
                 if original_owner in (0, 1):
                     card_owner_roles[i] = 1 if original_owner == player_id else 2
 
-                relations = zip(
-                    list(getattr(e, 'relation_indices', [])),
-                    list(getattr(e, 'relation_types', [])),
-                )
-                for slot, (target_index, relation_type) in enumerate(relations):
+                # 先过滤再限长，隐藏原因卡既不占槽也不挤掉后续公开关系
+                relations = visible_card_relations(e, original_entities, player_id, grave_blocked)
+                for slot, (relation_type, target_index) in enumerate(relations):
                     if slot >= CARD_RELATION_SLOTS:
                         break
                     target_index = entity_slots.get(target_index, target_index)
@@ -1455,6 +1497,7 @@ class GalateaEncoder:
             'card_reason_bytes': torch.from_numpy(card_reason_bytes).unsqueeze(0),
             'card_status_bits': torch.from_numpy(card_status_bits).unsqueeze(0),
             'card_turn_facts': torch.from_numpy(card_turn_facts).unsqueeze(0),
+            'public_chain_facts': self._encode_public_chain_facts(snapshot, player_id),
             'card_owner_role': torch.from_numpy(card_owner_roles).unsqueeze(0),
             'card_relation_idx': torch.from_numpy(card_relation_indices).unsqueeze(0),
             'card_relation_type': torch.from_numpy(card_relation_types).unsqueeze(0),

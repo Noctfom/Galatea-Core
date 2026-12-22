@@ -10,7 +10,9 @@ from pathlib import Path
 
 import torch
 
-from data_types import ACTION_TURN_FEATURE_DIM, CARD_TURN_FEATURE_DIM
+from data_types import (
+    ACTION_TURN_FEATURE_DIM, CARD_TURN_FEATURE_DIM, PUBLIC_CHAIN_HIDDEN, PUBLIC_CHAIN_META_DIM,
+)
 from deck_protocol import OPPONENT_EVIDENCE_MODE
 from protocol_schema import (
     CANDIDATE_CONTEXT_VERSION,
@@ -36,6 +38,8 @@ DEFAULT_MODEL_PREFIX = "galatea"
 MAX_CHECKPOINT_FILE_BYTES = 32 * 1024 * 1024 * 1024
 LEGACY_CARD_EMBEDDING_LAYOUT = 'modulo_v1'
 LEGACY_TURN_FACT_LAYOUT = 'absent_v1'
+LEGACY_CHAIN_FACT_LAYOUT = 'absent_v1'
+_CHAIN_PROJECTIONS = ('chain_fact_in', 'chain_fact_out')
 _TURN_PROJECTIONS = {'card_turn_proj': CARD_TURN_FEATURE_DIM, 'action_turn_proj': ACTION_TURN_FEATURE_DIM}
 # 旧表行数和可单独表示的位数，末行另留给 Lua 的全种族或全属性条件
 _CARD_EMBEDDING_ROWS = {'race_embed.weight': (30, 26), 'attr_embed.weight': (10, 7)}
@@ -282,6 +286,16 @@ def uses_legacy_turn_facts(config):
     return type(revision) is int and 14 <= revision <= 22
 
 
+def uses_legacy_chain_facts(config):
+    """修订 23 已有回合属性，公开链节投影的缺失需单独判断"""
+    if 'legacy_chain_fact_layout' in config:
+        if config['legacy_chain_fact_layout'] != LEGACY_CHAIN_FACT_LAYOUT:
+            raise ValueError('检查点的公开链节布局标记无效')
+        return True
+    revision = config.get('protocol_schema_revision')
+    return type(revision) is int and 14 <= revision <= 23
+
+
 def _opening_style_shapes(config):
     """双方开局分支具有相同的分层调制、场面和规划投影形状"""
     # v1 的分层投影宽度和规划维度为固定值，读取外部检查点时无需构造网络
@@ -340,6 +354,19 @@ def _validate_policy_weights(checkpoint):
             for k, shape in shapes.items()
         ):
             raise ValueError('检查点的回合属性投影与权重布局不符')
+    legacy_chain = uses_legacy_chain_facts(config)
+    present_chain = {k for k in weights if k.startswith(('chain_fact_in.', 'chain_fact_out.'))}
+    if present_chain or present_turn or 'card_status_proj.weight' in weights:
+        width = config.get('d_model', 512)
+        shapes = {} if legacy_chain else {
+            'chain_fact_in.weight': (PUBLIC_CHAIN_HIDDEN, 2 * width + PUBLIC_CHAIN_META_DIM),
+            'chain_fact_out.weight': (width, PUBLIC_CHAIN_HIDDEN),
+        }
+        if present_chain != shapes.keys() or any(
+            not torch.is_tensor(weights[k]) or tuple(weights[k].shape) != shape
+            for k, shape in shapes.items()
+        ):
+            raise ValueError('检查点的公开链节投影与权重布局不符')
     legacy = uses_legacy_card_embeddings(config)
     if any(name in weights for name in _CARD_EMBEDDING_ROWS):
         for name, (old_rows, bits) in _CARD_EMBEDDING_ROWS.items():
@@ -651,6 +678,15 @@ def restore_model_state_strict(model, checkpoint):
             raise ValueError('旧回合属性布局不应包含回合属性投影')
         weights = {**weights, **{f'{name}.weight': torch.zeros_like(getattr(model, name).weight)
                                 for name in _TURN_PROJECTIONS if hasattr(model, name)}}
+    if uses_legacy_chain_facts(checkpoint.get('net_config', {})):
+        if any(key.startswith(('chain_fact_in.', 'chain_fact_out.')) for key in weights):
+            raise ValueError('旧公开链节布局不应包含链节投影')
+        if hasattr(model, 'chain_fact_in'):
+            from galatea_net import initial_chain_fact_weights
+            # 复用网络实例切回旧模型时也要恢复确定性基底，只有出口补零
+            basis, output = initial_chain_fact_weights(model.d_model)
+            weights = {**weights, 'chain_fact_in.weight': basis.weight.detach(),
+                       'chain_fact_out.weight': output.weight.detach()}
     model.load_state_dict(weights, strict=True)
     if opponent is not None:
         if migrate_opponent:
@@ -666,6 +702,7 @@ def training_network_config(config):
     normalized = apply_current_protocol_metadata(config)
     normalized.pop('legacy_card_embedding_layout', None)
     normalized.pop('legacy_turn_fact_layout', None)
+    normalized.pop('legacy_chain_fact_layout', None)
     normalized["candidate_context_version"] = CANDIDATE_CONTEXT_VERSION
     normalized["opponent_film_version"] = OPPONENT_FILM_VERSION
     normalized["self_style_version"] = SELF_STYLE_VERSION
@@ -699,6 +736,8 @@ def restore_training_optimizer(optimizer, model, checkpoint):
         new_params.extend(cards.parameters())
     if uses_legacy_turn_facts(checkpoint.get('net_config', {})):
         new_params.extend(getattr(model, name).weight for name in _TURN_PROJECTIONS if hasattr(model, name))
+    if uses_legacy_chain_facts(checkpoint.get('net_config', {})):
+        new_params.extend(getattr(model, name).weight for name in _CHAIN_PROJECTIONS if hasattr(model, name))
     if new_params:
         groups = state["param_groups"]
         if len(groups) != 1 or len(optimizer.param_groups) != 1:
@@ -716,7 +755,8 @@ def restore_training_optimizer(optimizer, model, checkpoint):
             retired = 6 if id(next(opponent.predictor.parameters())) in current_ids else 2
             tail = {id(p) for name, p in model.named_parameters()
                     if name.startswith(('subseries.', 'opening_style.', 'opening_cards.',
-                                        'card_turn_proj.', 'action_turn_proj.'))}
+                                        'card_turn_proj.', 'action_turn_proj.',
+                                        'chain_fact_in.', 'chain_fact_out.'))}
         for index, param in enumerate(current):
             if id(param) not in added:
                 retained_ids[index] = len(retained_ids) + (retired if id(param) in tail else 0)

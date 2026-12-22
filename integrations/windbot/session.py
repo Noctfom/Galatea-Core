@@ -220,6 +220,7 @@ def run_controlled_duel(*, executor, runtime=None, mono=None, opponent_executor=
                 for index, message in enumerate(messages):
                     kind = message[0]
                     interpreter.apply_message(message)
+                    retry_policy.observe_message(message)
                     if kind == 1:
                         raise ValueError('Core Retry rejected the submitted response; abort without substitution')
                     if kind in DECISIONS:

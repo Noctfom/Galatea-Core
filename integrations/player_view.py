@@ -70,7 +70,7 @@ def input_source_group(name):
         return 'effect_history'
     if name.startswith('event_'):
         return 'transitions'
-    if name.startswith(('hint_', 'known_deck_', 'current_context_')) or name == 'public_state_flags':
+    if name.startswith(('hint_', 'known_deck_', 'current_context_')) or name in ('public_state_flags', 'public_chain_facts'):
         return 'public_context'
     if name.startswith('act_'):
         return 'actions'

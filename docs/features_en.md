@@ -2,7 +2,7 @@
 
 > Complete guide to all Galatea-Core modules, including WebUI and CLI tools.
 
-> Model Protocol V4, checkpoint format 3, observation revision 23. See [public observations](public_observations_en.md) for checkpoint and replay compatibility.
+> Model Protocol V4, checkpoint format 3, observation revision 27. See [public observations](public_observations_en.md) for checkpoint and replay compatibility.
 
 ---
 
@@ -180,7 +180,8 @@ Each run under `arena_benchmarks/windbot/` contains `plan.json`, raw game captur
 
 Win rates include terminal wins, draws and losses. Truncations and aborts have separate counts. A paired difference requires both seats to finish for both models. The 95% bootstrap interval resamples whole deals within each executor. Sparse or constant strata can yield a wider bounded interval.
 
-An intervention starts when five closed returns accumulate at an entry. The single-leaf count tracks interventions where the same deepest action occurred only once in that window. A changed choice counts a decision where the soft restriction changed the legal greedy first choice. One intervention can change more than one choice. Rates per thousand use the model's decisions.
+“Interventions” counts how often the model starts avoiding a branch. “Early Type26 interventions” (`type26_cycle_interventions`) counts the subset triggered early by two identical Type 26 cycles. “Leaf tried once” counts interventions where the deepest action occurred only once.
+“Greedy choice changes” counts decisions where soft restrictions changed the legal greedy first choice. One intervention may change zero, one or several choices. Rates per thousand use the model’s decisions.
 
 “Select/unselect changes” counts switches to untried replies during repeated material selection. A switch that alters the original greedy first choice also counts toward “Greedy choice changes”. The two counts can overlap. Older reports leave this field blank.
 
@@ -578,21 +579,20 @@ python main.py duel [options]
 
 #### Leaf-first Arena retries
 
-Arena loads each P0/P1 checkpoint's embedded architecture without external overrides. All three modes
-use **leaf-first retries**: after five complete returns from an entry to the same unchanged state,
-avoid the deepest choice that caused the return. Move toward parent entries only after that node's
-currently encodable choices have been tried. Repeated “special summon → material selection → cancel”
-therefore tries another material-layer choice before abandoning the summon entry.
+Arena loads the architecture stored in each P0 and P1 checkpoint. The following rules apply in all three decision modes in regular Arena games, fixed benchmarks and the native model side of controlled WindBot duels. Main training retains its sampling and repetition penalties.
 
-First cancellations and progressing Select/Unselect sequences are not failures by themselves; the
-engine must actually return to the same prompt. Each seat keeps its own path while its opponent acts. Concealed card reordering preserves that path. Visible changes to resources, cards or chain state start a fresh count on the seat's next decision.
-The visible prompt, its purpose, parent branches and response identities are retained, then remapped to
-current indices after macro-pool reordering. No answers are inserted. Engine Retry remains a hard
-rejection; exhausted soft restrictions retain the least-visited legal choice. This orders attempts
-in the actual duel without rewinding Core, simulating futures or adding queries/model forwards.
-The decision limit remains in place.
+**Ordinary returns** After five complete returns to the same entry on an unchanged visible board, the model first avoids the deepest option that led back. It tries a different parent entry only after exhausting the encodable alternatives at that level. A first cancellation or a selection in progress can proceed normally.
 
-**Repeated selection and deselection (Type 26)** apply from the 16th consecutive selection at the same seat, visible board and prompt context. If the model would select or deselect using a reply already accepted at least five times in the exact same visible menu, it tries an untried legal reply. Greedy takes the highest score among those replies. Both sampling modes resample among them at their original temperature. When no untried reply remains, the original choice stands. Finish and Cancel compete on equal terms and always stand when selected directly. Copies at different positions count separately. A seat change, visible progress, a new prompt context, another decision or an accepted exit ends the sequence. This applies to model players in Arena, fixed benchmarks and controlled WindBot duels. Main training retains its existing sampling and repetition penalties.
+**Early Type26 interventions** Within the last 64 decisions, the same seat must complete one of these paths twice in succession on the same visible board.
+
+- Select and deselect cards in Type 26, returning to the original selection and menu
+- Take the same battle or Main Phase entry (Type 10 or 11), enter Type 26 and cancel back to the original menu. For example, after two identical cancellations at material selection for a Special Summon, the model tries other materials first
+
+Both passes must match at every step in the full visible prompt, candidate order, submitted slot and operation. The only intervening messages allowed are material selection hints to the acting seat between the entry and Type 26, or repeated hints with the same value to that seat between Type 26 prompts. Other messages, a seat change, visible progress or an engine rejection break the consecutive run.
+
+**Long selection sequences** Starting at step 16 of a continuous selection by the same seat on the same visible board and prompt context, the model may try a fresh reply even without a repeated path. If it would select or deselect using a reply already accepted five times in the same visible menu, it tries an untried legal reply. Greedy uses the highest score among these replies. Both sampling modes resample at the original temperature. If no fresh reply remains, the original choice stands. This rule respects a direct choice of Finish or Cancel. Copies at different positions count separately. A seat change, visible progress, a new prompt context, another decision or an accepted exit ends the sequence.
+
+Each seat keeps its ordinary retry path through concealed card reordering. Visible changes to cards, counters, chains or resources restart the count on that seat’s next decision. The model matches responses by identity after macro-pool reordering. Engine Retry remains a hard rejection. Exhausted soft restrictions retain the least-visited legal choices. Retries respect the step limit and require no Core rewind, extra queries or additional model forwards.
 
 `greedy` selects the highest filtered logit for deterministic stress checks. `training` samples from
 the same `Categorical(logits)` distribution used during training at fixed T=1.0. `deployment` uses
@@ -613,7 +613,7 @@ Results include model hashes, per-game outcomes, abort rate, seat splits, infere
 temperature, and a 95% Wilson
 interval for P0 win rate. Plans are under `arena_benchmarks/plans/` and results under
 `arena_benchmarks/results/`; changed deck contents invalidate an old plan.
-New results record `loop_policy=leaf_first_v3`, a threshold of five and the candidate proposal version. When comparing results, distinguish v3, v2, v1 and files that predate the retry-policy field. The seed fixes the
+New results record `loop_policy=leaf_first_v4`, the ordinary return threshold of five and the candidate proposal version. Results from v1–v3 and files without a version remain readable. Check the retry policy before comparing runs. The seed fixes the
 schedule and framework RNG sources, but different hardware or inference backends may still have
 low-level numerical nondeterminism.
 

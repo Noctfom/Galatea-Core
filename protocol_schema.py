@@ -45,6 +45,8 @@ from data_types import (
     CARD_REASON_BYTES,
     CARD_STATUS_BITS,
     TURN_NAME_BYTES,
+    PUBLIC_CHAIN_ROWS,
+    PUBLIC_CHAIN_WIDTH,
     FIELD_ZONE_BITS,
     FIELD_ZONE_BYTES,
     GLOBAL_FEATURE_DIM,
@@ -81,7 +83,7 @@ class ObservationProtocolMismatchError(ValueError):
 
 
 MODEL_PROTOCOL_VERSION = 4
-PROTOCOL_SCHEMA_REVISION = 23
+PROTOCOL_SCHEMA_REVISION = 27
 CANDIDATE_CONTEXT_VERSION = 1
 OPPONENT_FILM_VERSION = 2
 SELF_STYLE_VERSION = 3
@@ -159,6 +161,7 @@ def _schema_descriptor(card_vocabulary):
                 "known_deck_idx",
                 "event_public_code",
                 "current_context_code",
+                "public_chain_facts",
             ],
         },
         "global_state": {
@@ -207,6 +210,25 @@ def _schema_descriptor(card_vocabulary):
             "slots": "exact_zero_based_lsb_first_8",
             "action_rows": "visible_action_code_then_aligned_explicit_target_codes",
         },
+        "public_chain_facts": {
+            "shape": [PUBLIC_CHAIN_ROWS, PUBLIC_CHAIN_WIDTH],
+            "storage": "int16",
+            "columns": [
+                "source_token", "effect_slot_plus_one", "trigger_role", "turn_age", "status_bits",
+                "moved_token", "old_role", "old_zone_mask", "new_role", "new_zone_mask",
+                "count", "overflow", "description_byte_0", "description_byte_1",
+                "description_byte_2", "description_byte_3",
+            ],
+            "token_columns": [0, 5],
+            "roles": "unknown_0_self_1_opponent_2",
+            "turn_age": "current_1_previous_2",
+            "status_bits": ["MSG73_processed", "MSG75_activation_negated", "MSG76_effect_disabled"],
+            "scope": "per_viewer_MSG74_completed_chains_reset_on_reload",
+            "movement": "MSG50_reason_effect_to_public_zone_during_MSG72_processing",
+            "absence": "explicit_negation_without_movement_zeroes_columns_5_to_9",
+            "description": "uint32_little_endian",
+            "retention": "most_recent_distinct_rows_count_saturates_255_overflow_only_first_row",
+        },
         "public_card_state": {
             "source": "public_legacy_ygopro_core_query_card",
             "query_mode": "full_snapshot_without_cache",
@@ -228,6 +250,7 @@ def _schema_descriptor(card_vocabulary):
                 "index_input": "card_relation_idx",
                 "type_input": "card_relation_type",
                 "slots": CARD_RELATION_SLOTS,
+                "reason_card_projection": "filter_untrackable_locations_per_viewer_before_slot_limit",
                 "values": [
                     "none",
                     "equip_target",
@@ -421,6 +444,7 @@ def _schema_descriptor(card_vocabulary):
         "transition_history": {
             "event_protocol": get_transition_event_protocol_descriptor(),
             "history_size": TRANSITION_EVENT_HISTORY_SIZE,
+            "retention": "latest_visible_per_player_before_history_limit",
             "order": "oldest_to_newest_after_visibility_filtering",
             "visibility": "field_level_player_mask_before_tensor_encoding",
             "inputs": {
@@ -533,9 +557,42 @@ def _protocol_descriptor_hash(descriptor):
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _revision_26_descriptor(card_vocabulary):
+    """重建撤选到空集时仍把焦点卡记作目标的旧观测描述"""
+    descriptor = _schema_descriptor(card_vocabulary)
+    descriptor['schema_revision'] = 26
+    descriptor['transition_history']['event_protocol'].pop('type_26_unselect')
+    return descriptor
+
+
+def _revision_25_descriptor(card_vocabulary):
+    """重建先截取双方最近事件再按席过滤的旧观测描述"""
+    descriptor = _revision_26_descriptor(card_vocabulary)
+    descriptor['schema_revision'] = 25
+    descriptor['transition_history'].pop('retention')
+    return descriptor
+
+
+def _revision_24_descriptor(card_vocabulary):
+    """重建按内核位置直接引用原因卡的旧观测描述"""
+    descriptor = _revision_25_descriptor(card_vocabulary)
+    descriptor['schema_revision'] = 24
+    descriptor['public_card_state']['relations'].pop('reason_card_projection')
+    return descriptor
+
+
+def _revision_23_descriptor(card_vocabulary):
+    """重建未保留跨回合公开链节事实的观测描述"""
+    descriptor = _revision_24_descriptor(card_vocabulary)
+    descriptor['schema_revision'] = 23
+    descriptor.pop('public_chain_facts')
+    descriptor['card_identity']['indexed_inputs'].remove('public_chain_facts')
+    return descriptor
+
+
 def _revision_22_descriptor(card_vocabulary):
     """重建尚未加入本次入区时间和同名发动记录的观测描述"""
-    descriptor = _schema_descriptor(card_vocabulary)
+    descriptor = _revision_23_descriptor(card_vocabulary)
     descriptor['schema_revision'] = 22
     descriptor.pop('turn_facts')
     return descriptor
@@ -615,7 +672,7 @@ def observation_protocol_update(container, *, card_vocabulary=None):
     vocabulary = card_vocabulary or get_default_card_vocabulary()
     source = container.get('protocol_schema_revision')
     if (container.get('model_protocol_version') != MODEL_PROTOCOL_VERSION
-            or type(source) is not int or source not in (14, 15, 16, 17, 18, 19, 20, 21, 22)):
+            or type(source) is not int or source not in (14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26)):
         return None
     if source == 14:
         previous = _revision_14_schema_hash(vocabulary)
@@ -623,7 +680,9 @@ def observation_protocol_update(container, *, card_vocabulary=None):
         describe = {15: _revision_15_descriptor, 16: _revision_16_descriptor,
                     17: _revision_17_descriptor, 18: _revision_18_descriptor,
                     19: _revision_19_descriptor, 20: _revision_20_descriptor,
-                    21: _revision_21_descriptor, 22: _revision_22_descriptor}[source]
+                    21: _revision_21_descriptor, 22: _revision_22_descriptor,
+                    23: _revision_23_descriptor, 24: _revision_24_descriptor,
+                    25: _revision_25_descriptor, 26: _revision_26_descriptor}[source]
         previous = _protocol_descriptor_hash(describe(vocabulary))
     if container.get('protocol_schema_hash') != previous:
         return None
@@ -636,12 +695,18 @@ def observation_protocol_update(container, *, card_vocabulary=None):
                    16: "receiver_visible_selection_candidates", 17: "alternate_art_projection",
                    18: "card_feature_encoding", 19: "unordered_extra_selection",
                    20: "selection_state_and_sort_order", 21: "extra_hint_removal_order",
-                   22: "visible_card_turn_facts"}[source],
+                   22: "visible_card_turn_facts", 23: "public_chain_facts",
+                   24: "viewer_visible_reason_card_positions", 25: "viewer_visible_transition_history",
+                   26: "type_26_unselect_result_targets"}[source],
         "weights_preserved": True,
         "message": ("" if source >= 19 else "模型合并确认的异画，种族和属性按位拆分旧权重，子系列补充向量从零输出开始，")
                    + ("" if source >= 21 else "额外区个体状态、多选组合和排序应答已更新，")
                    + ("" if source >= 22 else "连锁结束时的同组额外区提示撤销已按序号整理，原模型出招可能变化，")
-                   + "新增可见卡片的入区时间和同名发动记录，新增投影从零开始，旧 ONNX 需从对应 PTH 重导出",
+                   + ("" if source >= 23 else "新增可见卡片的入区时间和同名发动记录，")
+                   + ("" if source >= 24 else "新增本回合与上一回合的公开链节事实，新增分支从零输出开始，空实体池化修正可能影响这类局面的出招，")
+                   + ("" if source >= 25 else "按本席可见性过滤原因卡位置引用，")
+                   + ("" if source >= 26 else f"各席保留最近 {TRANSITION_EVENT_HISTORY_SIZE} 条可见事件，")
+                   + "Type26 撤选历史保留被撤卡作为来源，撤空后目标数为零，旧 ONNX 需从对应 PTH 重导出",
     }
 
 

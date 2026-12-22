@@ -1,6 +1,6 @@
 # Canonical Core trajectories, AI predictions and external ingestion
 
-This document applies to **v3.17.5**: Model Protocol **4**, Checkpoint Format **3**, schema revision **16**. See [public hand memory](public_observations_en.md#3175-position-free-opponent-hand-memory).
+This document applies to **v3.21.6**, model protocol **4**, checkpoint format **3** and observation revision **27**. See [visible history per seat](public_observations_en.md#visible-history) for selection event targets.
 Canonical traces and prediction replay arrived in 3.13.1, fixed Core decoding in 3.13.2,
 public observations in 3.13.3, and external ingestion/quality gates in 3.13.5.
 Independent `TRAJECTORY_SCHEMA_VERSION=2` in `core_trajectory.py` adds
@@ -648,7 +648,7 @@ Protocol4, Checkpoint3, revision14 and the existing 108 input fields are unchang
 | `deck` (14 fields) | `deck_*` | Own initial Main/Extra, confirmed movement and existing remaining-composition semantics; no opponent build, Side or hidden order |
 | `chain` (7 fields) | `c_*` | Visible chain card, effect slot and context; no inferred private choices |
 | `effect_history` (3 fields) | `h_*` | Existing eight-activation history, not a replay or persistent-effect tracker |
-| `transitions` (27 fields) | `event_*` | Existing 16-transition window and visible events; native boundaries use both players' responses, which a one-player client cannot invent |
+| `transitions` (27 fields) | `event_*` | Filter for [visibility to each seat](public_observations_en.md#visible-history) before taking the latest 16 transitions. Native boundaries use both players' responses, which a one-player client cannot invent. Type 26 unselect targets are the expected remaining cards. An empty selection retains the source and operation |
 | `public_context` (15 fields) | `hint_*`, `known_deck_*`, `public_state_flags` | Hint kinds, references/clear events, public positions and shuffle invalidation; omitted160 delivery does not mean no hints |
 | `actions` (20 fields) | `act_*` | Current own prompt and packer; unchanged candidate order, masks and responses, without injected expert answers |
 

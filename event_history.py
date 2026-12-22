@@ -1,5 +1,6 @@
 """维护决策之间的公开状态转移事件，并执行生命周期与可见性校验"""
 
+from collections import deque
 from dataclasses import dataclass, replace
 from typing import Iterable, Optional
 
@@ -160,11 +161,13 @@ class _PendingTransition:
 
 
 class TransitionEventRecorder:
-    """按动作提交和下一决策边界聚合最近 16 个状态转移事件"""
+    """按席保留各自最近 16 条可见的已完成转移"""
 
     def __init__(self, retain_completed_events=False):
-        self._history = []
-        # 网络只读取最近 16 项；完整列表仅在单局结束时构建后验辅助标签
+        # 两席共享不可变事件，按完成顺序保存两个窗口的并集
+        self._history = {}
+        self._visible_ids = (deque(), deque())
+        # 完整列表仅在单局结束时构建后验辅助标签
         self._completed_events = [] if retain_completed_events else None
         self._pending = None
         self._next_sequence_id = 0
@@ -177,9 +180,14 @@ class TransitionEventRecorder:
     def has_pending_boundary(self):
         return self._pending is not None and self._pending.boundary is not None
 
+    def _clear_history(self):
+        self._history.clear()
+        for window in self._visible_ids:
+            window.clear()
+
     def reset(self):
         """清空单局事件与未完成转移"""
-        self._history.clear()
+        self._clear_history()
         if self._completed_events is not None:
             self._completed_events.clear()
         self._pending = None
@@ -230,11 +238,13 @@ class TransitionEventRecorder:
             if operation_id in _PUBLIC_INTENT_OPERATIONS
             else actor_mask
         )
+        # Type26 撤选的焦点只标识被撤的卡，不能用它补写撤选后的集合或剩余卡的身份
+        unselect = prompt_type == 26 and operation_id == ActionOperation.UNSELECT
         target_locations = tuple(
             int(value)
             for value in (getattr(action, "macro_target_locations", None) or ())
         )
-        if not target_locations:
+        if not target_locations and not unselect:
             location = int(getattr(action, "target_location_raw", -1))
             if location >= 0:
                 target_locations = (location,)
@@ -242,7 +252,7 @@ class TransitionEventRecorder:
             int(value) & 0x7FFFFFFF
             for value in (getattr(action, "macro_target_codes", None) or ())
         )
-        if not target_codes and target_locations:
+        if not target_codes and target_locations and not unselect:
             action_code = int(getattr(action, "code", 0)) & 0x7FFFFFFF
             target_codes = (action_code,) if action_code else ()
         target_count = max(len(target_locations), len(target_codes))
@@ -449,22 +459,28 @@ class TransitionEventRecorder:
         )
         if self._completed_events is not None:
             self._completed_events.append(event)
-        self._history.append(event)
-        if len(self._history) > TRANSITION_EVENT_HISTORY_SIZE:
-            self._history.pop(0)
+        # 私下选择可能产生公开结果，必须等结算后再决定占用哪一席的窗口
+        self._history[event.sequence_id] = event
+        for seat, window in enumerate(self._visible_ids):
+            if event.event_visibility_mask & (1 << seat):
+                window.append(event.sequence_id)
+                if len(window) > TRANSITION_EVENT_HISTORY_SIZE:
+                    expired = window.popleft()
+                    if expired not in self._visible_ids[1 - seat]:
+                        del self._history[expired]
         self._pending = None
         return event
 
     def snapshot(self):
-        """返回按时间从旧到新排列的不可变事件副本"""
-        return list(self._history)
+        """返回按时序去重的双席窗口，编码时再按观察席截取和脱敏"""
+        return list(self._history.values())
 
     def invalidate_context(self, digest):
         """场面重载时终结旧转移并清空近期上下文，不复用已分配事件编号"""
         if self._pending is not None:
             self.mark_boundary(TransitionBoundary.RETRY)
             self.finalize(digest)
-        self._history.clear()
+        self._clear_history()
 
     def completed_snapshot(self):
         """返回本局完整事件引用，供局末构建训练后验标签"""
@@ -500,19 +516,33 @@ def mask_transition_event_for_player(event, player_id):
 
 def visible_transition_history(events, player_id):
     """过滤对指定玩家完全不可见的内部选择，并抹除字段级隐私"""
-    visible = []
-    for event in events:
-        masked = mask_transition_event_for_player(event, player_id)
-        if masked is not None:
-            visible.append(masked)
-    return visible[-TRANSITION_EVENT_HISTORY_SIZE:]
+    if player_id not in (0, 1):
+        raise ValueError(f"player_id must be 0 or 1, got {player_id}")
+    player_mask = 1 << player_id
+    visible = [event for event in events if event.event_visibility_mask & player_mask]
+    return [mask_transition_event_for_player(event, player_id)
+            for event in visible[-TRANSITION_EVENT_HISTORY_SIZE:]]
+
+
+_VALID_BOUNDARIES = frozenset(int(item) for item in TransitionBoundary)
 
 
 def validate_transition_history(events: Iterable[StateTransitionEvent]):
     """校验事件顺序、边界、长度及可见性掩码，发现污染时立即拒绝"""
-    events = list(events)
-    if len(events) > TRANSITION_EVENT_HISTORY_SIZE:
+    if not isinstance(events, (list, tuple)):
+        events = list(events)
+    if len(events) > 2 * TRANSITION_EVENT_HISTORY_SIZE:
         raise ValueError("transition history exceeds its fixed capacity")
+    if len(events) > TRANSITION_EVENT_HISTORY_SIZE:
+        # 每一条都应属于至少一席的最近窗口，不能把额外容量当成公共历史
+        counts = [0, 0]
+        for event in reversed(events):
+            mask = event.event_visibility_mask
+            if not ((mask & 1 and counts[0] < TRANSITION_EVENT_HISTORY_SIZE)
+                    or (mask & 2 and counts[1] < TRANSITION_EVENT_HISTORY_SIZE)):
+                raise ValueError("transition history exceeds its fixed capacity")
+            counts[0] += mask & 1
+            counts[1] += (mask >> 1) & 1
     previous_sequence = -1
     for event in events:
         if event.sequence_id <= previous_sequence:
@@ -529,7 +559,7 @@ def validate_transition_history(events: Iterable[StateTransitionEvent]):
         ):
             if mask & ~ALL_PLAYERS_VISIBILITY_MASK or not (mask & actor_mask):
                 raise ValueError("transition visibility mask is invalid")
-        if event.boundary not in {int(item) for item in TransitionBoundary}:
+        if event.boundary not in _VALID_BOUNDARIES:
             raise ValueError("transition boundary is invalid")
         if len(event.zone_deltas) != 2 * TRANSITION_ZONE_COUNT:
             raise ValueError("transition zone delta width is invalid")
@@ -571,6 +601,7 @@ def get_transition_event_protocol_descriptor():
         "zone_count_per_player": TRANSITION_ZONE_COUNT,
         "zone_order": TRANSITION_ZONE_NAMES,
         "target_slots": ACTION_TARGET_SLOTS,
+        "type_26_unselect": "source_is_removed_card_targets_are_expected_remaining_selection_including_empty",
         "message_type_slots": MAX_RECORDED_MESSAGE_TYPES,
         "message_groups": TRANSITION_MESSAGE_GROUP_NAMES,
         "public_notification_slots": MAX_PUBLIC_NOTIFICATIONS,

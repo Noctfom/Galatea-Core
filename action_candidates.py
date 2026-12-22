@@ -7,7 +7,7 @@ import numpy as np
 
 import rule_bot
 from data_types import ActionOperation, GameAction
-from feature_encoder import MAX_ACTIONS, entity_identity_visible, visible_chain_target
+from feature_encoder import MAX_ACTIONS, entity_identity_visible, visible_card_relations, visible_chain_target
 from game_constants import LocationInfo
 from selection_protocol import CANCEL_RESPONSE, MATERIAL_PROPOSAL_REVISION, parse_selection_prompt
 
@@ -113,7 +113,7 @@ _GLOBAL_PROPERTIES = (
 )
 
 
-def _visible_entity_key(entity, player, grave_blocked):
+def _visible_entity_key(entity, entities, player, grave_blocked):
     slot = (entity.owner, entity.location, entity.sequence, entity.position)
     if not entity_identity_visible(entity, player, grave_blocked):
         return slot
@@ -124,7 +124,7 @@ def _visible_entity_key(entity, player, grave_blocked):
             tuple(map(props.get, _ENTITY_PROPERTIES)),
             setcodes, tuple(props.get('overlay_codes') or ()),
             tuple(tuple(pair) for pair in props.get('counter_items', ())),
-            tuple(zip(props.get('relation_types', ()), props.get('relation_indices', ()))))
+            tuple(visible_card_relations(entity, entities, player, grave_blocked)))
 
 
 def _visible_world_key(snapshot, player):
@@ -132,7 +132,8 @@ def _visible_world_key(snapshot, player):
     viewer = 1 << player
     flags = getattr(snapshot, 'public_state_flags', ())
     grave_blocked = bool(flags and flags[3 + player])
-    entities = tuple(_visible_entity_key(entity, player, grave_blocked) for entity in snapshot.entities)
+    entities = tuple(_visible_entity_key(entity, snapshot.entities, player, grave_blocked)
+                     for entity in snapshot.entities)
     chains = tuple((tuple(map(item.get, _CHAIN_PROPERTIES)),
                     tuple(visible_chain_target(target, player) for target in item.get('targets', ())))
                    for item in snapshot.chain_stack)

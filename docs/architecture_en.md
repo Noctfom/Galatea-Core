@@ -2,11 +2,13 @@
 
 > In-depth introduction to Galatea-Core's technical architecture and core algorithms. Suitable for users who want to understand internals or contribute to development.
 
-The model uses protocol V4, checkpoint format 3 and observation revision 23 with 118 inputs. Independent imitation learning uses expert actions as labels. Main training against WindBot optimizes the model seat’s actions with PPO. The single-player online receiver provides diagnostic projections.
+The model uses protocol V4, checkpoint format 3 and observation revision 27 with 119 inputs. Independent imitation learning uses expert actions as labels. Main training against WindBot optimizes the model seat’s actions with PPO. The single-player online receiver provides diagnostic projections.
 
-Eight of these inputs describe the current prompt and chain. They reuse notification parameters to inform chain and global representations, then policy, value and planning. Compatible PTH checkpoints from revisions 14–22 can resume training. Older ONNX graphs require re-export. See [public observations and compatibility](public_observations_en.md).
+Eight of these inputs describe the current prompt and chain. They reuse notification parameters to inform chain and global representations, then policy, value and planning. Compatible PTH checkpoints from revisions 14–26 can resume training. Older ONNX graphs require re-export. See [public observations and compatibility](public_observations_en.md).
 
 Two more inputs describe [visible turn facts](public_observations_en.md#turn-facts). A 24-component projection joins each entity before relation aggregation, so the policy, value and planner can use it. The action tower projects 22 components for the source and 22 for the targets. Ordinary selections sum the target rows. Type 25 applies the ordering weights. Both projections start at zero and receive gradients directly. With width 512 they add 34,816 weights and the two packed inputs add 3,480 bytes per observation.
+
+The [public chain records](public_observations_en.md#chain-facts) share the existing card embeddings. Each row combines the source and moved card with 112 metadata bits through a 32-unit linear layer and SiLU. This preserves which source went with which card when two branches move the same set of cards. Sum valid rows, divide by the square root of their count and project into the shared state before normalization. Empty lists contribute zero. Only the output projection starts at zero. The first gradient can update it, then gradients reach the input projection. At width 512 this adds 52,736 parameters and 640 bytes per observation.
 
 > 💡 **Framework's unique handling logic** (Semantic Module, 142 Announce Pool, Multi-Select Chunk Wrapper, Hand Tracker, Deck Weights, Disguise Pools) — see [Special Handling Logic Document](special_handling_en.md).
 
@@ -355,13 +357,14 @@ Each gate learns one `tanh` coefficient per model dimension. Both start at zero 
 Workers disable deck FiLM for 10% of training duels. Both branches use one `deck_film_mask` per duel. Central inference and PPO replay the same mask. Direct paths to the shared state and planner remain active when modulation is disabled. Arena and deployment enable deck FiLM by default.
 
 The event protocol uses `TRANSITION_EVENT_FORMAT_VERSION=2`. An event starts after an
-action is successfully submitted to Core and ends at the next decision, Retry, or terminal boundary;
-the latest 16 completed transitions are retained. Each event carries actor, turn/phase, action
+action is successfully submitted to Core and ends at the next decision, Retry, or terminal boundary.
+Each event carries actor, turn/phase, action
 semantics, source/targets/effect slot/summon method, public Core message labels, and LP, eight-zone-per-
 player, and chain-depth deltas. Cancel, decline, selection finish, Retry, chain negation, and disable
-have deterministic result bits. Event existence, intent, source, and targets have separate player
-visibility masks: fully private internal selections disappear from the opponent sequence while public
-consequences remain.
+have deterministic result bits. [Each seat](public_observations_en.md#visible-history) filters completed events by visibility
+before retaining the latest 16. Intent, source and targets have separate masks, so a public
+outcome can remain visible even when the selection is private.
+In a Type 26 unselect event, the source identifies the removed card. The targets describe the expected remaining selection, which may be empty.
 
 The encoder converts seat-visible events to fixed-shape compact tensors.
 Sources recover exact Lua effect-slot semantics, while targets use card identity and all-code semantic
@@ -791,7 +794,7 @@ Select Central Inference Data Transfer in the training WebUI or use the CLI:
 | Batched Transfer (recommended) | `--inference-transport packed`, default | Normal CPU/CUDA training; reduces overhead from many small copies |
 | Per-field Transfer (original) | `--inference-transport fields` | Compare performance with the original method or investigate problems with batched transfer |
 
-Each observation contains 118 fields, including scene cards, action candidates, event history and current prompt context.
+Each observation contains 119 fields, including scene cards, action candidates, event history and current prompt context.
 The original method allocates shared storage per field, then gathers and transfers each field
 separately. Batched transfer puts fields of the same data type into continuous storage, currently
 eight blocks, while retaining each field's name, shape and numeric type.
@@ -1020,7 +1023,7 @@ Reuse requires exact dtype, shape and content equality for every non-action inpu
 
 Each historical runtime holds one full ONNX session and one smaller action session. This adds CPU memory and graph-analysis time at loading, with no CUDA allocation. Thread counts retain the Trainer's per-worker budget and graph execution is sequential; no automatic thread increase is introduced. Unsupported graphs, unknown boundaries, random operators or reuse failures retain full ONNX inference. Only a full ONNX failure invokes the existing PTH fallback.
 
-The existing `--use_onnx` historical-opponent path enables reuse automatically. Reuse works with current 118-input graphs and requires no additional files. Re-export older revisions before enabling ONNX. `model_artifacts.py` derives graphs; `worker.py` manages sessions and the temporary cache. Episode audit lines add full-forward, state-reuse, changed-state and disabled-reuse counts; timing stays in the historical CPU and Pass1 columns.
+The existing `--use_onnx` historical-opponent path enables reuse automatically. Reuse works with current 119-input graphs and requires no additional files. Re-export older revisions before enabling ONNX. `model_artifacts.py` derives graphs; `worker.py` manages sessions and the temporary cache. Episode audit lines add full-forward, state-reuse, changed-state and disabled-reuse counts; timing stays in the historical CPU and Pass1 columns.
 
 Benefits depend on history's share, material/multi-selection frequency, successful reuse and load cost. Pair-forward speedups are not whole-collection speedups. This does not accelerate current-policy/self-play central inference, ordinary single-pass historical inference or WindBot execution.
 

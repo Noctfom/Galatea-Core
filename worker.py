@@ -1251,6 +1251,8 @@ def worker_process(
                         # ==================================================================================
                         # [Two-Pass 架构] 拦截多选/排序等复杂指令，进行意图打分与降维 (NumPy 极限向量化版)
                         # ==================================================================================
+                        # 只在本次询问内复用第一遍编码，重试和下一条消息须重新采集
+                        same_prompt_inputs = None
                         if msg_type in MACRO_ACTION_MSGS:
                             if current_macro_pool is None:
                                 # [前置意图感知] 先问问网络喜欢哪张卡
@@ -1299,6 +1301,7 @@ def worker_process(
                                                 probs = torch.softmax(action_logits, dim=-1).squeeze(0).cpu().numpy()
                                         perf_ledger['t_pass1_cpu'] += (time.monotonic() - t_infer_p1)
                                         
+                                    same_prompt_inputs = dict_pass1
                                 except Exception as e:
                                     print(f"⚠️ [Worker {worker_id}] 意图感知阶段发生错误，跳过打分: {e}")
 
@@ -1321,7 +1324,8 @@ def worker_process(
                                 # 宏动作中的 locs 是引擎原始位置，必须重新生成快照映射为实体索引。
                                 brain.current_valid_actions = current_macro_pool
                                 t_macro_snapshot = time.monotonic()
-                                current_snap = brain.get_snapshot(env)
+                                # 同一询问内只改了动作池，沿用刚校准的场面，避免重复查询每个卡位
+                                current_snap = brain.get_snapshot()
                                 perf_ledger['t_cpp_env'] += (time.monotonic() - t_macro_snapshot)
                             else:
                                 brain.current_valid_actions = current_macro_pool
@@ -1333,7 +1337,14 @@ def worker_process(
                         try:
                             t_enc_anchor = time.monotonic()# 计时器2
                             # 修复旧版错写成 agent.encoder 的 Bug，确保能兼容不同权重的对手
-                            tensor_dict = current_agent.encoder.encode(current_snap, player_id=player)
+                            if same_prompt_inputs is None:
+                                tensor_dict = current_agent.encoder.encode(current_snap, player_id=player)
+                            else:
+                                # 新的组合需要完整的动作指针、掩码和签名，双方场面及历史未推进
+                                tensor_dict = same_prompt_inputs.copy()
+                                tensor_dict.update(current_agent.encoder.encode_actions(
+                                    current_snap.valid_actions, current_snap, player
+                                ))
                             if is_training_agent or opp_type == 'self':
                                 opening.apply(tensor_dict, learner=is_training_agent)
                             perf_ledger['t_encoder'] += (time.monotonic() - t_enc_anchor) # 计时器2

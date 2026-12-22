@@ -19,6 +19,7 @@ from data_types import (
     CARD_RELATION_TYPE_COUNT,
     CARD_STATUS_BITS,
     CARD_TURN_FEATURE_DIM,
+    PUBLIC_CHAIN_HIDDEN, PUBLIC_CHAIN_META_DIM,
     ACTION_TURN_FEATURE_DIM,
     FIELD_ZONE_BITS,
     GLOBAL_FEATURE_DIM,
@@ -557,6 +558,16 @@ class OpponentPolicyFiLM(nn.Module):
         return policy_state + amplitude * (policy_state * gamma + beta)
 
 
+def initial_chain_fact_weights(d_model):
+    """在 CPU 上确定性创建处理事实的投影，接续时仅出口清零并隔离随机流"""
+    with torch.random.fork_rng(devices=[]), torch.device('cpu'):
+        torch.default_generator.manual_seed(0)
+        entry = nn.Linear(2 * d_model + PUBLIC_CHAIN_META_DIM, PUBLIC_CHAIN_HIDDEN, bias=False)
+        output = nn.Linear(PUBLIC_CHAIN_HIDDEN, d_model, bias=False)
+        nn.init.zeros_(output.weight)
+        return entry, output
+
+
 class GalateaNet(DeckCardFeatures, nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -867,6 +878,22 @@ class GalateaNet(DeckCardFeatures, nn.Module):
         # 固定查表直接展开字节，避免为每个多选目标构造八份长整数中间张量
         self.register_buffer('_turn_bits', (torch.arange(256)[:, None] & self._bit_masks).ne(0).float(),
                              persistent=False)
+
+        # 同一份旧权重在不同进程内接续时使用一致的初始投影，不推进主采样器
+        self.chain_fact_in, self.chain_fact_out = initial_chain_fact_weights(self.d_model)
+
+    def _public_chain_context(self, facts):
+        """先逐行绑定来源、移动卡和处理事实，再汇合到当前局面"""
+        indices = facts.long()
+        source = self.card_embed(indices[..., 0])
+        moved = self.card_embed(indices[..., 5])
+        fields = torch.cat((indices[..., 1:5], indices[..., 6:]), dim=-1)
+        meta = self._turn_bits[fields].flatten(2)
+        # 线性求和会抹平两条记录交换移动卡的差别，非线性必须放在合并之前
+        rows = F.silu(self.chain_fact_in(torch.cat((source, moved, meta), dim=-1)))
+        valid = indices[..., 10:11].ne(0).to(rows.dtype)
+        pooled = (rows * valid).sum(dim=1, keepdim=True) / valid.sum(dim=1, keepdim=True).clamp_min(1).sqrt()
+        return self.chain_fact_out(pooled)
 
     def _turn_name_features(self, packed):
         """按我方和对方依次展开三种发动标志与八个已知槽，未知槽单独保留"""
@@ -1313,19 +1340,22 @@ class GalateaNet(DeckCardFeatures, nn.Module):
         x = x + self.pos_embed[:, :seq_len, :]
         
         # --- Transformer 局势推演 ---
-        src_mask = ~batch_dict['padding_mask'] 
+        src_mask = ~batch_dict['padding_mask']
+        # 空实体局面给注意力保留一个占位，避免静态图对全遮挡行求 softmax
+        empty = src_mask.all(dim=1, keepdim=True)
+        attention_mask = torch.cat((src_mask[:, :1] & ~empty, src_mask[:, 1:]), dim=1)
         
         if self.training:
             # 强行向 PyTorch 声明这是一个需要计算梯度的连续隐空间，同时带入控制信号
             memory = checkpoint(
                 self.transformer,
                 x,
-                src_mask,
+                attention_mask,
                 layered_film,
                 use_reentrant=False,
             )
         else:
-            memory = self.transformer(x, src_mask, layered_film)
+            memory = self.transformer(x, attention_mask, layered_film)
         
         # --- 全局局面掌控 ---
         player_context = batch_dict['player_context'].long()
@@ -1342,7 +1372,9 @@ class GalateaNet(DeckCardFeatures, nn.Module):
             )
         ).unsqueeze(1)
         masked_memory = memory.masked_fill(src_mask.unsqueeze(-1), -65000.0)
-        pooled = torch.max(masked_memory, dim=1)[0].unsqueeze(1) 
+        pooled = torch.max(masked_memory, dim=1)[0].unsqueeze(1)
+        # 占位不代表真实卡片，空场不让填充值进入共享局面
+        pooled = pooled.masked_fill(empty.unsqueeze(-1), 0.0)
         
         # --- 上帝视角的语义化 ---
         if 'deck_idx' in batch_dict:
@@ -1463,6 +1495,7 @@ class GalateaNet(DeckCardFeatures, nn.Module):
             + history_pooled
             + event_pooled
             + public_context
+            + self._public_chain_context(batch_dict['public_chain_facts'])
         )
         v_input = self.v_norm(v_input)
         state_repr = v_input.squeeze(1)

@@ -412,7 +412,8 @@ class GalateaEnv:
             
             msg_len = self.lib.get_message(self.pduel, ctypes.cast(self.msg_buf, ctypes.POINTER(ctypes.c_byte)))
             if msg_len > 0:
-                return bytearray(self.msg_buf)[:msg_len]
+                # 只复制本次有效字节，后续内核消息可以立即复用缓冲区
+                return bytearray(memoryview(self.msg_buf)[:msg_len])
             
             if res == 0:
                 return None 

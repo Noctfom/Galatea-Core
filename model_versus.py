@@ -8,6 +8,7 @@ import numpy as np
 import torch
 import struct
 import traceback
+from collections import deque
 from dataclasses import dataclass, field
 import torch.nn.functional as F
 
@@ -23,7 +24,7 @@ from action_candidates import (
 from galatea_env import GalateaEnv
 from gamestate import MessageParser, DuelState
 from selection_protocol import project_selection_payload
-from core_message_protocol import CORE_MESSAGE_PROTOCOL, is_empty_chain_prompt, decision_player_from_message
+from core_message_protocol import CORE_MESSAGE_PROTOCOL, is_empty_chain_prompt, decision_player_from_message, parse_hint
 from ai_bot import AiBot
 from feature_encoder import MAX_CARDS, MAX_ACTIONS
 from data_types import ActionOperation
@@ -48,7 +49,7 @@ from arena_benchmark import (
 
 
 ARENA_LOOP_SOFT_BAN_THRESHOLD = 5
-ARENA_LOOP_POLICY = 'leaf_first_v3'
+ARENA_LOOP_POLICY = 'leaf_first_v4'
 ARENA_TYPE26_MIN_STEPS = 16
 ARENA_POLICY_GREEDY = "greedy"
 ARENA_POLICY_TRAINING = "training"
@@ -127,8 +128,11 @@ class ArenaBranchRetry:
         self.visits = DecisionVisits()
         self._seats = {}
         self._selection = None
+        # 常规路径在每次返回后折叠，额外保留近期实际回复用于核对两段完整选撤
+        self._recent = deque(maxlen=64)
         self.audit = {str(side): dict(model_decisions=0, greedy_decisions=0, closed_returns=0,
-            interventions=0, single_leaf_interventions=0, greedy_choices_changed=0, type26_changes=0)
+            interventions=0, single_leaf_interventions=0, greedy_choices_changed=0, type26_changes=0,
+            type26_cycle_interventions=0)
             for side in (0, 1)} if audit else {}
 
     @staticmethod
@@ -149,6 +153,44 @@ class ArenaBranchRetry:
     def end_selection(self):
         """非模型回复也会中断连续选卡，保留原有的分席末端重试路径"""
         self._selection = None
+        self._recent.clear()
+
+    def observe_message(self, message):
+        """允许本席进入选材的提示和同一选材提示的重发，其他中间事件中断连续路径"""
+        if not self._recent or message[0] in (10, 11, 26):
+            return
+        previous = self._recent[-1][0]
+        # 提示内容随行动席可见的询问上下文一起比较，不读取另一席的私有提示值
+        if message[0] == 2 and len(message) == 7 and message[1] == 3 and message[2] == previous.player:
+            if previous.msg_type in (10, 11):
+                return
+            # 同调等选材可能在每次点选后重发相同用途，换用途后即使再换回来也要重新累计
+            hint = (2, *parse_hint(message[1:]))
+            if any(item[:4] == hint for item in previous.prompt[0]):
+                return
+        self._recent.clear()
+
+    def _repeated_selection_length(self, key, base):
+        """仅识别选撤回到原选集、选材取消回到原主菜单这两类连续两遍的闭环"""
+        if len(self._recent) < 4:
+            return 0
+        last = self._recent[-1]
+        ending = ActionOperation.UNSELECT if key.msg_type == 26 else ActionOperation.CANCEL
+        if last[0].msg_type != 26 or last[2] != ending:
+            return 0
+        steps = list(self._recent)
+        for size in range(2, len(steps) // 2 + 1):
+            # 逐项核对可见菜单、完整询问、操作和最终提交槽位
+            if steps[-size][0] != key or steps[-size][1] != base:
+                continue
+            block = steps[-size:]
+            if block != steps[-2 * size:-size]:
+                continue
+            materials = block if key.msg_type == 26 else block[1:-1]
+            if all(k.msg_type == 26 and op in (ActionOperation.SELECT, ActionOperation.UNSELECT)
+                   for k, _, op, _ in materials):
+                return size
+        return 0
 
     def enter(self, state_key, snapshot=None, *, payload=None, engine_retry=False):
         """只把被引擎接受后回到相同候选状态的路径记为闭合回退"""
@@ -163,8 +205,11 @@ class ArenaBranchRetry:
         path = seat.path
         # 生产入口提供行动方所见的完整询问，宏池重排时仍能识别同一分支
         base = state_key.menu if payload is None else (state_key.msg_type, state_key.prompt, bytes(payload))
+        if (changed or engine_retry or state_key.msg_type not in (10, 11, 26)
+                or (self._recent and self._recent[-1][0].player != player)):
+            self._recent.clear()
         if state_key.msg_type != 26:
-            self.end_selection()
+            self._selection = None
         elif (changed or self._selection is None or self._selection.player != player
               or self._selection.prompt != state_key.prompt):
             self._selection = _SelectionRun(player, state_key.prompt)
@@ -193,9 +238,15 @@ class ArenaBranchRetry:
                         leaf = (path[-1]['scope'], path[-1]['token'])
                         leaf_counts = seat.leaf_returns.setdefault(signature, {})
                         leaf_counts[leaf] = leaf_counts.get(leaf, 0) + 1
-                if count >= self.threshold:
+                # 只对这一次闭合的路径提前处理，不降低其他入口和长选卡保护的门槛
+                cycle_length = 0
+                if 2 <= count < self.threshold and self.threshold == ARENA_LOOP_SOFT_BAN_THRESHOLD:
+                    cycle_length = self._repeated_selection_length(state_key, base)
+                if cycle_length or count >= self.threshold:
+                    self._recent.clear()
                     if self.audit:
                         stats['interventions'] += 1
+                        stats['type26_cycle_interventions'] += int(bool(cycle_length))
                         stats['single_leaf_interventions'] += int(leaf_counts[leaf] == 1)
                         del seat.leaf_returns[signature]
                     seat.cycles[signature] = 0
@@ -207,6 +258,8 @@ class ArenaBranchRetry:
                         self.bans[node['key']] = {index for index, token in enumerate(node['tokens']) if token in banned}
                         changes.append({'msg_type': node['key'][0], 'action_index': node['action'],
                             'description': node['description'], 'depth': depth - position + 1, 'repeat_count': count})
+                        if cycle_length:
+                            changes[-1]['type26_cycle_length'] = cycle_length
                         hard = {node['tokens'][index] for index in self.retry_bans.get(node['key'], ())
                                 if 0 <= index < len(node['tokens'])}
                         if node['available'] - banned - hard:
@@ -251,6 +304,8 @@ class ArenaBranchRetry:
         allowed = (torch.isfinite(logits[:count]) & (logits[:count] > -64000.0)).nonzero().flatten().tolist()
         seat = self._seats[state_key.player]
         base, scope = seat.current
+        if state_key.msg_type in (10, 11, 26):
+            self._recent.append((state_key, base, snapshot.valid_actions[selected].operation_id, selected))
         if self._selection is not None:
             self._selection.pending = (base, self._selection.reply(snapshot.valid_actions[selected]))
         if self.audit:
@@ -286,7 +341,10 @@ def report_arena_branch_retry(changes):
     if changes:
         details = '; '.join(f"层{item['depth']} Msg={item['msg_type']} [{item['action_index']}] "
                             f"{item['description']}" for item in changes)
-        print(f"🔁 [Arena] 同场面闭合回退累计{changes[0]['repeat_count']}次，末端优先避开: {details}")
+        length = changes[0].get('type26_cycle_length')
+        reason = (f"连续两次重复相同的 Type26 回退路径（每次 {length} 步）" if length
+                  else f"同场面闭合回退累计{changes[0]['repeat_count']}次")
+        print(f"🔁 [Arena] {reason}，末端优先避开: {details}")
 
 
 def resolve_arena_policy(policy_mode, temperature=0.8):
@@ -803,6 +861,7 @@ class ModelArena:
             msg_type = msg[0]
             engine_retry = msg_type == 1
             interpreter.apply_message(msg)
+            branch_retry.observe_message(msg)
 
             # 自动应答完整留痕，但不采样、不消耗决策预算、不分割学习事件
             if is_empty_chain_prompt(msg_type, msg[1:]):

@@ -708,6 +708,11 @@ def _onnx_update_examples(network):
         # 同时覆盖未知槽、最高效果槽和回合归属
         batch['card_turn_facts'][:, 0] = torch.tensor([len(examples), 5, 0, 3, 129])
         batch['act_turn_facts'][:, 0, 0] = batch['card_turn_facts'][:, 0, 1:]
+        # 同时核对公开效果移动和无移动的明确无效，覆盖双词号及描述高位
+        batch['public_chain_facts'][:, :2] = torch.tensor([
+            [tokens[0], 8, 1, len(examples), 1, tokens[-1], 2, 16, 2, 32, 2, 0, 4, 3, 2, 1],
+            [tokens[-1], 0, 2, 1, 2, 0, 0, 0, 0, 0, 1, 0, 255, 0, 0, 128],
+        ], dtype=torch.int16)
         # 覆盖复合位掩码、高位子系列和不同系列的同名子位，防止空样本掩盖导出差异
         for prefix in ('card', 'deck', 'deck_profile'):
             batch[f'{prefix}_race'][:, 0] = (1 << 25) | 1
@@ -788,7 +793,7 @@ def _export_updated_onnx(checkpoint, graph_path):
     inputs = {item.name for item in session.get_inputs()}
     from public_observation import CURRENT_CONTEXT_INPUT_SPECS
     if (not inputs.issubset(keys) or not set(CURRENT_CONTEXT_INPUT_SPECS).issubset(inputs)
-            or not {'card_turn_facts', 'act_turn_facts'}.issubset(inputs)
+            or not {'card_turn_facts', 'act_turn_facts', 'public_chain_facts'}.issubset(inputs)
             or [item.name for item in session.get_outputs()] != ['action_logits', 'values']):
         raise ValueError('导出的ONNX输入或输出不符合当前模型推理合同')
     errors = []
@@ -958,7 +963,7 @@ def _refresh_checkpoint_assets(checkpoint, protocol):
     from protocol_schema import apply_current_protocol_metadata
     from checkpoint_utils import (
         LEGACY_TURN_FACT_LAYOUT, checkpoint_semantic_update, checkpoint_observation_history,
-        uses_legacy_turn_facts,
+        uses_legacy_turn_facts, LEGACY_CHAIN_FACT_LAYOUT, uses_legacy_chain_facts,
     )
 
     changed = any(checkpoint.get(key) != value for key, value in protocol.items())
@@ -987,6 +992,8 @@ def _refresh_checkpoint_assets(checkpoint, protocol):
         refreshed['net_config']['legacy_card_embedding_layout'] = LEGACY_CARD_EMBEDDING_LAYOUT
     if uses_legacy_turn_facts(checkpoint['net_config']):
         refreshed['net_config']['legacy_turn_fact_layout'] = LEGACY_TURN_FACT_LAYOUT
+    if uses_legacy_chain_facts(checkpoint['net_config']):
+        refreshed['net_config']['legacy_chain_fact_layout'] = LEGACY_CHAIN_FACT_LAYOUT
     refreshed['semantic_asset_updates'] = history
     refreshed['observation_protocol_updates'] = checkpoint_observation_history(checkpoint)
     compatibility = semantic_compatibility_descriptor(get_static_semantic_lookup())
