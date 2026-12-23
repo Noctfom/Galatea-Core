@@ -223,7 +223,9 @@ class PackedObservationLayout:
 
 
 class CentralInferenceDiagnostics:
-    """有限窗口的中央路径计时，不读取观测内容或消耗模型随机数"""
+    """首批详细计时，整轮汇总批量并稀疏测量墙钟，不读取观测内容或消耗模型随机数"""
+
+    _SAMPLE_LIMIT = 256
 
     def __init__(self, max_batches):
         import threading
@@ -239,12 +241,43 @@ class CentralInferenceDiagnostics:
         """仅在本轮Worker启动前重置窗口"""
         with self._lock:
             self._records = []
+            self._round_batches = 0
+            self._by_batch_size = {}
+            self._sample_stride = 32
+            self._samples = []
             self._iteration = int(iteration)
             self._active = True
 
     @property
     def active(self):
         return self._active and len(self._records) < self.max_batches
+
+    @property
+    def sample_due(self):
+        """每隔若干微批仅取一组主机时间戳，不创建额外 CUDA 事件"""
+        return self._active and self._round_batches % self._sample_stride == 0
+
+    def record_forward(self, batch_size, execution, sample_start_ns=0, sample_dispatch_ns=0):
+        """按已回到主机的微批计数，混合截断估值按整批单列"""
+        import time
+        returned_ns = time.perf_counter_ns() if sample_start_ns else 0
+        with self._lock:
+            if not self._active:
+                return
+            count = self._by_batch_size.get(batch_size)
+            if count is None:
+                count = self._by_batch_size[batch_size] = {}
+            count[execution] = count.get(execution, 0) + 1
+            index = self._round_batches
+            self._round_batches += 1
+            if index == self._sample_stride * self._SAMPLE_LIMIT:
+                # 整轮等间距压缩，保留后续批次的采样空间
+                self._sample_stride *= 2
+                self._samples = [row for row in self._samples if row[0] % self._sample_stride == 0]
+            if index % self._sample_stride == 0 and 0 < sample_start_ns <= sample_dispatch_ns <= returned_ns:
+                self._samples.append((index, execution, batch_size,
+                                      (sample_dispatch_ns - sample_start_ns) / 1e6,
+                                      (returned_ns - sample_dispatch_ns) / 1e6))
 
     def begin_batch(self, requests, received, metadata, device):
         """达到上限后不再创建计时器或CUDA事件"""
@@ -263,6 +296,8 @@ class CentralInferenceDiagnostics:
             self._active = False
             records, self._records = self._records, []
             iteration = self._iteration
+            round_batches, by_size = self._round_batches, self._by_batch_size
+            samples, stride = self._samples, self._sample_stride
         from collections import Counter
         batches, requests, executions, incomplete = [], [], [], 0
         for record in records:
@@ -284,7 +319,29 @@ class CentralInferenceDiagnostics:
                 return values[low] + (values[high] - values[low]) * (at - low)
             return {"count": len(values), "mean": sum(values) / len(values),
                     "p50": percentile(0.5), "p95": percentile(0.95), "max": values[-1]}
+
+        # 按整轮批次进度分段，避免把冷启动窗口误当作中段或收尾性能
+        phases = {name: {} for name in ('startup', 'middle', 'tail')}
+        for index, mode, size, collect_ms, service_ms in samples:
+            phase = 'startup' if 10 * index < round_batches else 'tail' if 10 * index >= 9 * round_batches else 'middle'
+            phases[phase].setdefault(mode, []).append((size, collect_ms, service_ms))
+        round_inference = {
+            "batches": round_batches,
+            "requests": sum(size * sum(counts.values()) for size, counts in by_size.items()),
+            "by_batch_size": {str(size): counts for size, counts in sorted(by_size.items())},
+            "sample_stride": stride,
+            "timed_batches": len(samples),
+            "phases": {phase: {
+                "timed_batches": sum(map(len, modes.values())),
+                "by_execution": {mode: {
+                    "batch_size": summary(row[0] for row in group),
+                    "collect_ms": summary(row[1] for row in group),
+                    "service_ms": summary(row[2] for row in group),
+                } for mode, group in modes.items()},
+            } for phase, modes in phases.items()},
+        }
         return {"format_version": 1, "iteration": iteration, "max_batches": self.max_batches,
+            "round_inference": round_inference,
             "measured_batches": len(batches), "incomplete_batches": incomplete,
             "measured_requests": len(requests),
             "cuda_timing_failures": sum(record.cuda_error is not None for record in records),

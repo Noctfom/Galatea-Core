@@ -140,7 +140,7 @@ Configure and launch AI training tasks.
 - **Export ONNX**: Export synchronously at every 10-iteration checkpoint for historical opponents in workers
 - **Core protocol**. Training reads the layout used by the bundled public Core. Verify message compatibility before switching engines.
 - **Central Inference Data Transfer**: keep Batched Transfer (recommended) for normal CPU/CUDA training. Per-field Transfer (original) is for performance comparisons or investigating problems. See [batched transfers](architecture_en.md#dtype-packed-transfers)
-- **Central inference timing**: enable when collection is slow to inspect time spent waiting, transferring data and computing. Measures the first 200 batches per iteration by default; leave it off for normal training. Reports are under Storage & Logs → Runtime Diagnostics; see [field definitions](architecture_en.md#central-inference-timing-diagnostics)
+- **Central inference timing**: enable when collection is slow to inspect time spent waiting, transferring data and computing. Detailed timing covers the first 200 batches by default. Full-iteration counts, sparse timing samples and worker load times are included. Leave it off for normal training. Reports are under Storage & Logs → Runtime Diagnostics; see [field definitions](architecture_en.md#central-inference-timing-diagnostics)
 
 RuleBot self-check optionally compares native and player observations at the first 32 decision
 points across both players. It adds query/encoding cost, never drives a model and does not enable
@@ -510,7 +510,7 @@ python main.py train [options]
 | `--use_onnx` | Export ONNX at checkpoints and accelerate historical opponents | - |
 | `--no_compile` | Disable compilation | - |
 | `--protocol-audit` | Generate V3 protocol and effect-slot diagnostics | Off |
-| `--inference-profile-batches` | Maximum central microbatches timed per iteration: 1–10000; 0 disables, without limiting rollout/PPO batches | 0 |
+| `--inference-profile-batches` | Detailed timing for the first 1–10000 central microbatches per iteration. Set 0 to disable diagnostics | 0 |
 | `--inference-transport` | `packed`: batched transfer recommended for normal training; `fields`: original per-field transfer for performance comparison or troubleshooting | packed |
 | `--inference-cuda-graph` | Replay central forward for small GPU batches; warm up each iteration, use extra GPU memory during collection, release before PPO and rebuild next iteration; no Torch Compile required; CPU or capture failure uses normal inference | CLI off; WebUI checked by default |
 | `--gamma` | Discount factor | 0.998 |

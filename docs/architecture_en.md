@@ -833,10 +833,14 @@ not require `torch.compile`: graphs accelerate collection; the existing compile 
 The server automatically captures forward passes for exact batch sizes without adding dummy rows.
 Shared slots, request order and completion IDs retain their behavior. Sampling, log-prob calculation
 and result delivery stay outside graphs. Packed transfers reuse device storage and make float fields
-contiguous inside the graph; per-field transfers use fixed device buffers. At most16 batch sizes are
+contiguous inside the graph; per-field transfers use fixed device buffers. At most 16 batch sizes are
 cached, with normal inference for additional sizes.
 
-The first request for a batch size in each iteration includes warm-up, capture and an output check.
+When the previous iteration used more than 16 distinct action batch sizes, the trainer reserves up to 12 slots for the most frequent sizes seen at least twice. Smaller sizes win ties. Other slots go to new sizes in arrival order. A batch that would take a reserved slot runs immediately without a graph. When the same size appears again, it can take the lowest-priority unused reservation. Captured graphs stay in place. The first iteration, changed sampling settings and replaced model storage start without reservations.
+
+Only batch sizes carry over for this optimization. Workers and graphs are rebuilt each iteration. Mixed action and bootstrap batches use a regular forward pass because their temporary input addresses change. Reservation works with diagnostics off.
+
+Each new capture includes warm-up and an output check.
 Each batch size has a separate private pool; total GPU cost depends on the model, cached sizes and
 intermediate tensors. `memory_allocated()` alone does not measure that cost. Warm-up and capture share
 one persistent CUDA stream to avoid creating separate library workspaces for each capture. Before PPO,
@@ -860,6 +864,18 @@ Use the existing stage-timing switch and JSON reports:
 | `setup_batches` | Batches containing first-time setup, including setup followed by fallback |
 | `steady_batch_ms` | Stage timings excluding setup batches; original `batch_ms` still includes the full window |
 | `collection_phase_seconds` | Full-iteration setup, Worker startup, wait, reaping and merge seconds from a monotonic clock, separate from the bounded inference window |
+
+The detailed timing limit applies to the first batches. Once enabled, the report also covers the entire collection.
+
+| Field | How to read it |
+|---|---|
+| `round_inference.by_batch_size` | Counts by real batch size and execution mode after results reach the CPU. Mixed and value-only bootstrap calls count separately. Opening deck encoding is excluded |
+| `round_inference.phases` | Startup, middle and tail cover the first 10%, middle 80% and last 10% by batch index. Sampling starts every 32 batches and doubles its stride to keep at most 256 points. Check sample counts before comparing percentiles |
+| `collect_ms` / `service_ms` | Host time from socket readiness to gathering inputs, then from gathering to receiving results on CPU. The first interval may include opening encoding. Excludes reply publication. No additional CUDA timing events |
+| `inference_execution` | Compare preferred and cached sizes, deferred batches and capture time for this iteration. Deferred batches run immediately. Size sums do not measure memory usage |
+| `collection_cuda_memory` | PyTorch peak allocated and reserved bytes from the start of collection to worker cleanup. Resets these peak counters at collection start. Excludes merge and PPO |
+| `worker_backends.workers` | Initial controller, first history load, ONNX and PyTorch setup, fallbacks, task waits and writes. The last wait is included in total wait. A missing or partial record does not imply zero cost |
+| `source_last_commit_seconds` / `last_worker_commit_gap_seconds` | Last local positive-step commit by source since collection started and the gap between the final two workers with commits. Includes valid truncations. With incomplete profiles, these are the latest reported times. Check `complete_profiles` and merged step counts separately |
 
 Reports are generated after collection and before PPO, so cumulative releases cover previous updates.
 The current release is printed before PPO and included in the next report.

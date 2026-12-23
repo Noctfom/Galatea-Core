@@ -557,7 +557,9 @@ def worker_process(
 ):
     """在固定 CPU Worker 中运行对局采集并请求中央模型推理"""
 
-    telemetry = CollectionTelemetry(collection_telemetry, (opp_config or {}).get('type', 'self'), collection_started_at)
+    telemetry = CollectionTelemetry(collection_telemetry, (opp_config or {}).get('type', 'self'),
+                                    collection_started_at, profile=inference_profile)
+    profile = telemetry.profile
 
     try:
         from system_logger import setup_global_logger
@@ -678,7 +680,9 @@ def worker_process(
             use_onnx_p1 = False
             telemetry.backend = 'PyTorch'
             ort_session_p1 = None
-            ensure_historical_pytorch_fallback(opp_agent, opp_config)
+            if profile is not None:
+                profile['hist_onnx_runtime_fallbacks'] += 1
+            telemetry.timed_call('hist_torch_seconds', ensure_historical_pytorch_fallback, opp_agent, opp_config)
             opponent_cache[(opp_config['type'], opp_config.get('path'))] = (opp_agent, False, None)
             print(
                 f"⚠️ [Worker {worker_id}] 历史对手 ONNX 运行失败，"
@@ -703,11 +707,16 @@ def worker_process(
             telemetry.backend = ('ONNX' if use_onnx_p1 else 'PyTorch') if config['type'] == 'hist' else 'central'
             return
         opp_agent, use_onnx_p1, ort_session_p1 = None, False, None
+        history_load = profile is not None and config['type'] == 'hist'
+        if history_load:
+            started = time.monotonic()
+            load_timer = time.perf_counter()
         if use_onnx and opp_config.get("type") == "hist":
+            if history_load:
+                profile['hist_onnx_attempts'] += 1
             try:
-                ort_session_p1, hist_onnx_path = create_historical_onnx_session(
-                    opp_config,
-                    cpu_threads,
+                ort_session_p1, hist_onnx_path = telemetry.timed_call(
+                    'hist_onnx_seconds', create_historical_onnx_session, opp_config, cpu_threads,
                 )
                 use_onnx_p1 = True
                 print(
@@ -715,6 +724,8 @@ def worker_process(
                     f"({os.path.basename(hist_onnx_path)}) 挂载成功！"
                 )
             except Exception as onnx_error:
+                if history_load:
+                    profile['hist_onnx_load_failures'] += 1
                 if isinstance(onnx_error, SemanticLookupMismatchError):
                     print(f'ℹ️ [Worker {worker_id}] 历史ONNX固化语义已过期，改用支持新语义的PTH；'
                           '保留历史权重，更新ONNX需从对应PTH重新导出')
@@ -725,12 +736,16 @@ def worker_process(
                     )
 
         # ONNX 正常时只创建轻量历史控制器；缺失或关闭时仍加载原 PTH 网络
-        opp_agent = create_worker_opponent_agent(
-            agent,
-            net_config,
-            opp_config,
+        opp_agent = telemetry.timed_call(
+            'hist_torch_seconds' if history_load and not use_onnx_p1 else None,
+            create_worker_opponent_agent, agent, net_config, opp_config,
             local_history_required=not use_onnx_p1,
         )
+        if history_load:
+            if not profile['hist_loads']:
+                profile['hist_first_start'] = started
+                profile['hist_first_load_seconds'] = time.perf_counter() - load_timer
+            profile['hist_loads'] += 1
         try:
             worker_rss, worker_private = get_worker_process_memory_status()
             opponent_type = str(opp_config.get("type", "self"))
@@ -840,7 +855,7 @@ def worker_process(
                     accepted_source_steps(sources, steps)) if collection_token is not None else
                     f'tmp_rollout_iter_{iteration}_worker_{worker_id}.pt')
             try:
-                save_worker_rollout(path, columns, steps, worker_id=worker_id,
+                telemetry.timed_call('write_seconds', save_worker_rollout, path, columns, steps, worker_id=worker_id,
                     profiles=deck_profile_registry.export() if steps else {}, sources=sources, stats=stats,
                     rewards=episode_rewards, lengths=episode_lens,
                     deck_records=deck_records, windbot_records=windbot_records,
@@ -850,6 +865,8 @@ def worker_process(
                 # torch.save 也可能将底层写入失败包装成 RuntimeError
                 exit_code = ROLLOUT_WRITE_FAILED
                 raise
+            if profile is not None:
+                profile['writes'] += 1
             columns = None
             if task_client is not None:
                 task_client.mark_saved()
@@ -891,7 +908,7 @@ def worker_process(
                 activate_opponent(episode_opp_config if task_client is not None else opp_config)
                 env = GalateaEnv()
                 env.auto_seed_rng = random.SystemRandom()
-                telemetry.environment_ready()
+                telemetry.environment_ready(opp_config['type'])
                 if task_client is not None:
                     task_client.task_started = time.monotonic()
                 if time.monotonic() >= rollout_deadline(collection_deadline):

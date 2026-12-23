@@ -326,7 +326,7 @@ def render_arena_deck_source(prefix, catalog, allow_follow=False):
 # ==========================================
 # 🚀 全局版本控制与智能探测器
 # ==========================================
-LOCAL_VERSION = "3.21.12"  # 当前本地版本号
+LOCAL_VERSION = "3.21.13"  # 当前本地版本号
 REMOTE_VERSION_URL = "https://raw.githubusercontent.com/Noctfom/Galatea-Core/main/version.txt"
 
 @st.cache_data(ttl=10800, show_spinner=False) # 缓存 3 小时，绝不拖慢用户启动速度
@@ -1648,10 +1648,10 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
             help=_("采集速度慢时开启，查看时间主要花在等待、数据传输还是模型计算上。报告在“存储与日志仓库 → 运行诊断”查看。诊断本身会增加少量耗时，正常训练时保持关闭即可",
                    "Enable when rollout collection is slow to see whether time is spent waiting, transferring data, or running the model. View reports under Storage & Logs → Runtime Diagnostics. Timing adds some overhead; leave it off for normal training"))
         t_inference_profile_batches = st.number_input(
-            _("每轮诊断微批数上限", "Maximum Timed Microbatches per Iteration"), min_value=1, max_value=10000, value=200,
+            _("每轮开头详细计时的微批数", "Initial Microbatches for Detailed Timing"), min_value=1, max_value=10000, value=200,
             disabled=not c_inference_profile, key='training_inference_profile_batches',
-            help=_("每轮统计前多少批推理请求，默认200批。调大可观察更多请求，也会增加诊断耗时。这里不调整训练批量或采集步数；最初几批可能包含模型预热耗时",
-                   "How many initial inference batches to measure per iteration; the default is 200. A larger value observes more requests and adds measurement overhead. This does not set the training batch size or rollout steps. Initial batches may include model warm-up"))
+            help=_("默认详细测量每轮前 200 批，包含模型预热。想看稳定期和收尾速度，直接查看同一报告的整轮抽样和 Worker 耗时即可。调大数值会增加计时开销，不改变训练批量或采集步数",
+                   "Detailed timing covers the first 200 batches by default, including warm-up. For mid-iteration and tail performance, check the same report for timing samples and worker costs. Higher limits add overhead without changing training batches or rollout steps"))
         t_inference_transport = st.selectbox(_("中央推理数据传输方式", "Central Inference Data Transfer"), ['packed', 'fields'],
             key='training_inference_transport',
             format_func=lambda value: _("批量传输（推荐）", "Batched Transfer (recommended)") if value == 'packed' else _("逐字段传输（原方式）", "Per-field Transfer (original)"),

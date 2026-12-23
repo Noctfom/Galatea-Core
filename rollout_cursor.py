@@ -21,14 +21,49 @@ COLLECTION_FIELDS = ('committed_steps', 'completed_games', 'truncated_games', 'a
                      't_local_opponent', 't_pass1_cpu', 't_windbot', 't_rule_bot')
 COLLECTION_BACKENDS = ('starting', 'central', 'ONNX', 'PyTorch', 'rule', 'windbot')
 _PROGRESS_SIZE = 5 + len(COLLECTION_SOURCES) * len(COLLECTION_FIELDS)
-COLLECTION_SLOT_SIZE = _PROGRESS_SIZE + 3  # 进程入口、环境就绪、首次中央请求
+_PROFILE_COUNTS = ('hist_loads', 'hist_onnx_attempts', 'hist_onnx_load_failures',
+                   'hist_onnx_runtime_fallbacks', 'writes')
+_PROFILE_FIELDS = (*_PROFILE_COUNTS, 'hist_first_start', 'hist_first_load_seconds',
+                   'hist_onnx_seconds', 'hist_torch_seconds', 'task_wait_seconds',
+                   'final_wait_seconds', 'write_seconds')
+# 中段依次存放诊断标志、首个来源、首个后端、累计值和各来源提交时刻
+_PROFILE_SIZE = 3 + len(_PROFILE_FIELDS) + len(COLLECTION_SOURCES)
+COLLECTION_SLOT_SIZE = _PROGRESS_SIZE + _PROFILE_SIZE + 3  # 进程入口、环境就绪、首次中央请求
+
+
+def read_worker_profile(shared, started_at):
+    """回收后读取本轮诊断，将单调时钟换算为距整轮开始的秒数"""
+    if shared is None or len(shared) != COLLECTION_SLOT_SIZE or int(shared[0]) % 2:
+        return {}
+    enabled, source, backend, *values = shared[_PROGRESS_SIZE:-3]
+    if not enabled:
+        return {}
+    row = dict(zip(_PROFILE_FIELDS, values))
+    for field in _PROFILE_COUNTS:
+        row[field] = int(row[field])
+    row['profile_complete'] = bool(shared[1])
+    row['initial_source'] = COLLECTION_SOURCES[int(source) - 1] if source else None
+    row['initial_backend'] = COLLECTION_BACKENDS[int(backend)] if backend else None
+    first = row.pop('hist_first_start')
+    row['hist_first_start_seconds'] = first - started_at if row['hist_loads'] else None
+    if not row['hist_loads']:
+        row['hist_first_load_seconds'] = None
+    row['last_commit_seconds'] = {
+        name: when - started_at if when else None
+        for name, when in zip(COLLECTION_SOURCES, values[len(_PROFILE_FIELDS):])
+    }
+    return row
 
 
 class CollectionTelemetry:
     """复用单局审计账本，仅向固定共享槽发布计数，不传输观测张量"""
 
-    def __init__(self, shared, source='self', started_at=None):
+    def __init__(self, shared, source='self', started_at=None, *, profile=False):
         self.shared = shared
+        self.profile = dict.fromkeys(_PROFILE_FIELDS, 0.) if profile else None
+        if profile:
+            self.initial_controller = (0, 0)
+            self.last_commit = dict.fromkeys(COLLECTION_SOURCES, 0.)
         self.source = source if source in COLLECTION_SOURCES else 'self'
         self.sources = {name: dict.fromkeys(COLLECTION_FIELDS, 0.0) for name in COLLECTION_SOURCES}
         self.backend = 'starting'
@@ -39,10 +74,16 @@ class CollectionTelemetry:
         self.last_publish = 0.0
         self.first_request_pending = True
         if shared is not None:
+            if len(shared) == COLLECTION_SLOT_SIZE:
+                shared[_PROGRESS_SIZE] = 0.
             shared[-3] = time.monotonic()
         self.publish(force=True)
 
-    def environment_ready(self):
+    def environment_ready(self, source=None):
+        if self.profile is not None:
+            # 记录首次真正加载的后端，空闲进程首次领取的任务可能与初始占位配置不同
+            self.initial_controller = (COLLECTION_SOURCES.index(source or self.source) + 1,
+                                       COLLECTION_BACKENDS.index(self.backend))
         if self.shared is not None:
             self.shared[-2] = time.monotonic()
 
@@ -50,6 +91,16 @@ class CollectionTelemetry:
         self.first_request_pending = False
         if self.shared is not None:
             self.shared[-1] = time.monotonic()
+
+    def timed_call(self, field, fn, *args, **kwargs):
+        """仅在后端挂载或轨迹写盘时使用，失败尝试也计时"""
+        if self.profile is None or field is None:
+            return fn(*args, **kwargs)
+        started = time.perf_counter()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            self.profile[field] += time.perf_counter() - started
 
     def _account_time(self, now):
         self.sources[self.source]['worker_seconds'] += max(0.0, now - self.last_tick)
@@ -74,6 +125,8 @@ class CollectionTelemetry:
             row['committed_steps'] += steps
             if steps:
                 self.segments.append((self.source, int(steps)))
+                if self.profile is not None:
+                    self.last_commit[self.source] = time.monotonic()
         for key in COLLECTION_FIELDS[5:]:
             row[key] += float(self.ledger.get(key, 0.0))
         self.ledger = None
@@ -94,6 +147,9 @@ class CollectionTelemetry:
                   COLLECTION_SOURCES.index(self.source), now]
         values.extend(self.sources[source][key] for source in COLLECTION_SOURCES for key in COLLECTION_FIELDS)
         self.shared[1:_PROGRESS_SIZE] = values
+        if self.profile is not None and len(self.shared) == COLLECTION_SLOT_SIZE:
+            self.shared[_PROGRESS_SIZE:-3] = [1., *self.initial_controller,
+                *(self.profile[name] for name in _PROFILE_FIELDS), *self.last_commit.values()]
         self.shared[0] = sequence + 2
 
     def export(self):
@@ -307,20 +363,31 @@ class CollectionTaskClient:
                 for name, row in self.telemetry.sources.items()}, 'saved_counts': dict(self.saved_counts)}
 
     def next_task(self):
+        profile = self.telemetry.profile
+        waiting_since = None
         if self.initial is not None:
             task, self.initial = self.initial, None
         else:
+            if profile is not None:
+                waiting_since = time.perf_counter()
             self.connection.send(self.snapshot('ready'))
             self.task_started = None
             while True:
                 remaining = rollout_deadline(self.deadline) - time.monotonic()
                 if remaining <= 0:
-                    return None
+                    task = None
+                    break
                 if self.connection.poll(min(0.25, remaining)):
                     task = self.connection.recv()
                     break
         now = time.monotonic()
-        if task is None or now >= rollout_deadline(self.deadline):
+        stopped = task is None or now >= rollout_deadline(self.deadline)
+        if waiting_since is not None:
+            elapsed = time.perf_counter() - waiting_since
+            profile['task_wait_seconds'] += elapsed
+            if stopped:
+                profile['final_wait_seconds'] = elapsed
+        if stopped:
             return None
         self.task_started = now
         return task

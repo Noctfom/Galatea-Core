@@ -345,7 +345,7 @@ def main():
         help='启用对手开局风格调制及 5%% 真值训练局，默认继承检查点开关，新模型默认开启。关闭后预测头仍独立学习')
     train_parser.add_argument('--windbot', action='store_true', help='显式启用WindBot主训练对手，关闭时不加载可选模块')
     train_parser.add_argument('--inference-profile-batches', type=int, default=0,
-        help='每轮中央推理诊断的最大批次数，0关闭，1～10000；记录CPU分段与CUDA流区间，会增加诊断窗口开销')
+        help='每轮开头详细计时的微批数，1～10000，同时记录整轮批量和抽样耗时，0 关闭诊断')
     train_parser.add_argument('--inference-transport', choices=('packed', 'fields'), default='packed',
         help='中央推理数据传输：packed为推荐的批量传输，适合日常训练；fields为原逐字段方式，用于性能比较或排查运行问题；CPU/CUDA均可用')
     train_parser.add_argument('--inference-cuda-graph', action='store_true',

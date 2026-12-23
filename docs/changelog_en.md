@@ -4,6 +4,11 @@
 
 ---
 
+## [v3.21.13] - 2026-12-23
+
+- Prioritize frequent batch sizes within the existing 16 CUDA Graph slots. Rebuild graphs each iteration and isolate temporary bootstrap inputs
+- Extend the optional report with full-iteration batch counts, sparse timings, collection GPU memory peaks and worker load, queue and write times
+
 ## [v3.21.12] - 2026-12-23
 
 - Size CPU pools using process affinity and visible cgroup limits. Show the budget under effective runtime configuration and record throttling counters when available

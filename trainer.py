@@ -57,7 +57,7 @@ from galatea_env import GalateaEnv
 from worker import ROLLOUT_WRITE_FAILED, worker_process
 from rollout_cursor import (
     COLLECTION_SOURCES, COLLECTION_SLOT_SIZE, ROLLOUT_DRAIN_SECONDS,
-    summarize_collection_slots, accepted_source_steps, SampleQuotaScheduler, saved_collection_counts,
+    summarize_collection_slots, accepted_source_steps, SampleQuotaScheduler, saved_collection_counts, read_worker_profile,
 )
 from ai_bot import AiBot
 from data_types import (
@@ -869,8 +869,9 @@ def central_inference_results(network, observation, device, amp_dtype, graph_run
             if action_rows:
                 action_index = torch.tensor(action_rows, device=device)
                 action_obs = {name: value.index_select(0, action_index) for name, value in observation.items()}
-                scores, values, _ = (graph_runner.forward(action_obs) if graph_runner is not None
-                                    else network(action_obs))
+                # 混合批的动作行来自临时副本，不能用它替换常规批次绑定的固定地址
+                actor = graph_runner.network if graph_runner is not None else network
+                scores, values, _ = actor(action_obs)
                 logits[action_index] = scores.float()
             if measurement is not None:
                 measurement.forward_execution = ('mixed_bootstrap' if action_rows else 'eager_bootstrap')
@@ -908,6 +909,8 @@ class CentralInferenceCudaGraph:
     """仅重放中央推理前向，采样和 PPO 仍由原流程处理"""
 
     MAX_CACHED_BATCHES = 16
+    # 至少四个位置随本轮到达顺序分配，过期的预留不能一直占着空位
+    MAX_PREFERRED = 12
 
     def __init__(self, device, amp_dtype):
         self.device = torch.device(device)
@@ -923,6 +926,12 @@ class CentralInferenceCudaGraph:
         self.policy_releases = 0
         self.released_graphs = 0
         self.capture_ms = 0.0
+        self._round_capture_start = 0.0
+        self._collection_key = None
+        self._size_counts = {}
+        self._preferred = self._next_preferred = ()
+        self._pending = []
+        self._deferred = 0
         self.last_execution = 'eager'
 
     def prepare(self, network):
@@ -933,8 +942,42 @@ class CentralInferenceCudaGraph:
             (*network.named_parameters(), *network.named_buffers())))
         if self._binding is not None and binding != self._binding:
             self._graphs.clear()
+            self._clear_preferences()
             self.rebindings += 1
         self.network, self._binding = network, binding
+
+    def _clear_preferences(self):
+        self._size_counts.clear()
+        self._preferred = self._next_preferred = ()
+        self._pending.clear()
+        self._deferred = 0
+
+    def begin_collection(self, key):
+        """仅在新一轮启动前领取上轮的批量编号，动态配置变化时重新统计"""
+        preferred = self._next_preferred if key == self._collection_key else ()
+        self._clear_preferences()
+        self._collection_key = key
+        self._round_capture_start = self.capture_ms
+        self._preferred = preferred
+        self._pending.extend(preferred)
+
+    def _allow_capture(self, batch_size):
+        """为上轮常用批量预留空位，未命中的批量仍按原大小立即执行"""
+        if len(self._graphs) >= self.MAX_CACHED_BATCHES:
+            return False
+        if not self._pending:
+            return True
+        if batch_size in self._pending:
+            self._pending.remove(batch_size)
+            return True
+        if len(self._graphs) + len(self._pending) < self.MAX_CACHED_BATCHES:
+            return True
+        # 同一新批量最多因预留转一次普通前向，再次出现可接替尚未到达的最低优先项
+        if self._size_counts[batch_size] > 1:
+            self._pending.pop()
+            return True
+        self._deferred += 1
+        return False
 
     @staticmethod
     def _contiguous_inputs(observation):
@@ -979,18 +1022,20 @@ class CentralInferenceCudaGraph:
         self.last_execution = 'eager'
         if self.enabled:
             batch_size = next(iter(observation.values())).shape[0]
-            binding = self._input_binding(observation)
+            self._size_counts[batch_size] = self._size_counts.get(batch_size, 0) + 1
             entry = self._graphs.get(batch_size)
-            if entry is not None and entry[0] != binding:
-                del self._graphs[batch_size]
-                entry = None
-                self.rebindings += 1
-            if entry is not None:
-                entry[1].replay()
-                self.replays += 1
-                self.last_execution = 'cuda_graph'
-                return entry[2]
-            if len(self._graphs) < self.MAX_CACHED_BATCHES:
+            # 确定走普通前向时跳过逐字段地址检查，已有图始终校验绑定
+            if entry is not None or self._allow_capture(batch_size):
+                binding = self._input_binding(observation)
+                if entry is not None:
+                    if entry[0] == binding:
+                        entry[1].replay()
+                        self.replays += 1
+                        self.last_execution = 'cuda_graph'
+                        return entry[2]
+                    del self._graphs[batch_size]
+                    del entry
+                    self.rebindings += 1
                 started = time.perf_counter()
                 try:
                     graph, outputs, inputs = self._capture(observation)
@@ -1002,6 +1047,7 @@ class CentralInferenceCudaGraph:
                     self.enabled = False
                     self.failures += 1
                     self._graphs.clear()
+                    self._pending.clear()
                     self.disabled_reason = str(error)[:240]
                     self.last_execution = 'cuda_graph_setup_fallback'
                     print(f'⚠️ [中央推理/CUDA图] 捕获未启用，已回退常规前向: {self.disabled_reason}')
@@ -1017,12 +1063,22 @@ class CentralInferenceCudaGraph:
             'replays_total': self.replays, 'eager_batches_total': self.eager_batches,
             'failures_total': self.failures, 'rebindings_total': self.rebindings,
             'policy_releases_total': self.policy_releases, 'released_graphs_total': self.released_graphs,
-            'capture_ms_total': self.capture_ms, 'sampling_in_graph': False}
+            'capture_ms_total': self.capture_ms, 'sampling_in_graph': False,
+            'round_capture_ms': self.capture_ms - self._round_capture_start,
+            'preferred_batch_sizes': list(self._preferred), 'deferred_batches': self._deferred,
+            'pending_batch_sizes': sorted(self._pending), 'cached_batch_size_sum': sum(self._graphs)}
 
     def release_for_policy_update(self):
         """采集结束后释放图私有池，下一轮按当前权重自动重新捕获"""
         count = len(self._graphs)
         self._graphs.clear()
+        # 未遇到容量竞争时维持原先到达顺序，竞争时仅传递重复出现的批量编号
+        counts = self._size_counts
+        self._next_preferred = ()
+        if self.enabled and len(counts) > self.MAX_CACHED_BATCHES:
+            ranked = sorted((size for size in counts if counts[size] > 1), key=lambda size: (-counts[size], size))
+            self._next_preferred = tuple(ranked[:self.MAX_PREFERRED])
+        counts.clear()
         if count:
             self.policy_releases += 1
             self.released_graphs += count
@@ -1031,6 +1087,8 @@ class CentralInferenceCudaGraph:
     def close(self):
         """推理线程结束后释放图及其固定输入输出"""
         self._graphs.clear()
+        self._clear_preferences()
+        self._collection_key = None
         self.network = self._binding = None
         self._capture_stream = None
 
@@ -2084,6 +2142,19 @@ class PPOTrainer:
                   f"环境就绪 {len(ready)}/{len(rows)} | 从各自发起到就绪 中位 {np.median(ready):.2f}s "
                   f"最慢 {max(ready):.2f}s")
 
+    def _worker_profile(self, started_at, launched):
+        """按本轮采集起点对齐各进程的末次样本提交，等待和写盘时长单独记录"""
+        rows = [dict(worker=i, **read_worker_profile(self.collection_slots[i], started_at))
+                for i in range(launched)]
+        last = [row.get('last_commit_seconds', {}) for row in rows]
+        by_source = {source: max((r[source] for r in last if r.get(source) is not None), default=None)
+                     for source in COLLECTION_SOURCES}
+        finishes = sorted(max(t for t in r.values() if t is not None)
+                          for r in last if any(t is not None for t in r.values()))
+        return dict(workers=rows, complete_profiles=sum(bool(row.get('profile_complete')) for row in rows),
+                    source_last_commit_seconds=by_source,
+                    last_worker_commit_gap_seconds=finishes[-1] - finishes[-2] if len(finishes) >= 2 else None)
+
     def _service_collection_tasks(self, connections, pending, active_workers, config_for_source, *, deadline=math.inf):
         """父进程串行处理整局任务，避免可被终止的Worker持有共享调度锁"""
         scheduler = self._collection_scheduler
@@ -2126,12 +2197,17 @@ class PPOTrainer:
             check_rollout_space(self.shared_buffers[0], self.update_timesteps)
         self.opponent_deck_catalog = OpponentDeckCatalog()
         graph_runner = getattr(self, 'inference_graph', None)
-        if graph_runner is not None:
-            self.agent.net.eval()
-            graph_runner.prepare(self.agent.net)
         diagnostics = getattr(self, 'inference_diagnostics', None)
+        self.worker_backend_profile = None
+        self.collection_cuda_memory = None
         if diagnostics is not None:
             diagnostics.start(self.iteration)
+            if self.device.type == 'cuda':
+                try:
+                    torch.cuda.reset_peak_memory_stats(self.device)
+                    self.collection_cuda_memory = {}
+                except RuntimeError as exc:
+                    print(f'⚠️ [采集诊断] 本轮无法重置显存峰值 {exc}')
         print(f"📥 [Iter {self.iteration}] 唤醒 {self.num_workers} 个工人 | 目标: {self.update_timesteps} 步")
         t0 = time.monotonic()
         self.collection_phase_seconds = {'elapsed_clock': 'monotonic'}
@@ -2168,6 +2244,13 @@ class PPOTrainer:
         weights = getattr(self, 'league_weights', None) or resolve_league_weights(
             windbot_enabled=windbot_config is not None, legacy_windbot_rate=(windbot_config or {}).get('rate'))
         quota_mode = getattr(self, 'collection_allocation', 'worker_probability') == 'sample_quota'
+        if graph_runner is not None:
+            with getattr(self, 'inference_lock', None) or nullcontext():
+                self.agent.net.eval()
+                graph_runner.prepare(self.agent.net)
+                graph_runner.begin_collection((self.num_workers, self.update_timesteps, quota_mode,
+                    tuple(sorted(weights.items())), bool(historical_models),
+                    (windbot_config or {}).get('mirror_probability')))
         self._collection_scheduler = None
         # 两种模式都只合并本次启动的轨迹，避免同轮接续时读到上次残留
         collection_token = f'{os.getpid()}_{time.time_ns()}'
@@ -2348,6 +2431,14 @@ class PPOTrainer:
             phase_start = time.monotonic()
             self.collection_phase_seconds['worker_reap'] = phase_start - reap_start
         self._record_worker_startup(launches)
+        if diagnostics is not None:
+            try:
+                self.worker_backend_profile = self._worker_profile(t0, len(launches))
+                if self.collection_cuda_memory is not None:
+                    self.collection_cuda_memory = dict(peak_allocated_bytes=torch.cuda.max_memory_allocated(self.device),
+                                                       peak_reserved_bytes=torch.cuda.max_memory_reserved(self.device))
+            except (IndexError, ValueError, RuntimeError) as exc:
+                print(f'⚠️ [采集诊断] 本轮部分统计不可用 {exc}')
         self._publish_runtime(force=True, phase='merging')
         self._publish_collection_progress(force=True)
         accepted_counts = dict.fromkeys(COLLECTION_SOURCES, 0)
@@ -2725,6 +2816,7 @@ class PPOTrainer:
             try:
                 socks = dict(poller.poll(100))
                 if socket in socks:
+                    sample_start_ns = time.perf_counter_ns() if diagnostics is not None and diagnostics.sample_due else 0
                     requests = []
                     diagnostic_received, diagnostic_metadata = {}, {}
                     value_only_requests = set()
@@ -2835,6 +2927,7 @@ class PPOTrainer:
                     # --- 4. 中央设备微批推理 (动态切片) ---
                     # 密集装填有效行，基础切片保留锁页属性并避免108个字段重复索引分配
                     batch_size = len(requests)
+                    sample_dispatch_ns = time.perf_counter_ns() if sample_start_ns else 0
                     measurement = (diagnostics.begin_batch(requests, diagnostic_received, diagnostic_metadata, self.device)
                                    if diagnostics is not None and diagnostics.active else None)
                     if observation_layout is not None:
@@ -2876,6 +2969,11 @@ class PPOTrainer:
                             batch_obs = None
                     if measurement is not None:
                         measurement.mark('returned')
+                    if diagnostics is not None:
+                        execution = graph_runner.last_execution if graph_runner is not None else 'eager'
+                        if value_only_requests:
+                            execution = 'eager_bootstrap' if len(value_only_requests) == batch_size else 'mixed_bootstrap'
+                        diagnostics.record_forward(batch_size, execution, sample_start_ns, sample_dispatch_ns)
                     for i, wid in enumerate(requests):
                         request_id, addr = pending_requests[wid]
                         # A. 基础槽（供 Pass 2 或 自对局决策流抽样消费）
@@ -2923,6 +3021,8 @@ class PPOTrainer:
                 input_fields=len(self.input_specs), model_protocol_version=MODEL_PROTOCOL_VERSION)
             report['collection_phase_seconds'] = dict(getattr(self, 'collection_phase_seconds', {}))
             report['worker_startup_seconds'] = getattr(self, 'worker_startup_profile', [])
+            report['worker_backends'] = getattr(self, 'worker_backend_profile', None)
+            report['collection_cuda_memory'] = getattr(self, 'collection_cuda_memory', None) or None
             report['cpu_budget'] = getattr(self, 'cpu_budget', None)
             report['cpu_quota_periods'] = getattr(self, 'cpu_period_delta', None)
             graph_runner = getattr(self, 'inference_graph', None)
