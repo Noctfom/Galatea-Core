@@ -577,9 +577,12 @@ def _hash_code_block(self, code_block):
 
 The [TensorBoard Metric Reference](tensorboard_metrics_en.md) documents exact training/auxiliary/planning aggregation and source locations, separating training fit, actual updates and independent playing-strength evaluation.
 
-`ppo_control.py` centralizes GAE lambda=0.98, at most four epochs, and target KL=0.02.
-CLI/WebUI support explicit 0.95/0.99 comparisons or target KL=0 to disable the finite-shift threshold.
-Before each backward pass, sampled old/new action log-probabilities estimate
+Mixed-precision training and inference run deck semantic projection and the deck encoder in FP32 for opening, remaining and per-card outputs. Other layers retain their existing precision settings. Small batch-dependent differences can remain.
+
+`ppo_control.py` centralizes GAE lambda=0.99, at most four epochs, and target KL=0.02.
+With γ = 0.998 the direct effect of the final reward on the unnormalized advantage halves every 57.5 decisions by the learning seat. Larger λ also carries more variation from later actions.
+CLI/WebUI support explicit 0.98/0.995 comparisons or target KL=0 to disable the finite-shift threshold.
+By default, before each backward pass, sampled old/new action log-probabilities estimate
 `mean(expm1(log_ratio)-log_ratio)`. Above 1.5×target, all remaining policy, value, auxiliary, and
 planning updates stop for that rollout. Nonfinite shifts always stop. No extra network pass is
 required; this is not a strict trust region or rollback. Full mini-batches and random-tail omission
@@ -604,7 +607,13 @@ Current mini-batch **sampled-action** log-probs estimate
 `mean(expm1(new_log_prob-old_log_prob)-(new_log_prob-old_log_prob))`.
 This nonnegative estimate is not exact full-rollout KL or another network call.
 Default `target_kl=0.02` gives an actual `1.5×0.02=0.03` threshold.
-Checks occur after forward, before backward; excessive or nonfinite drift exits all remaining epochs.
+Checks run between forward and backward. By default, sampled KL above the threshold or any nonfinite KL ends the remaining updates for this rollout.
+
+**Optional first-pass check** (`--kl-first-pass`, off by default). With a positive target T, Workers save the learning seat’s final candidate scores. PPO compares old and current policies on the same candidate set for each row and averages KL(old ‖ new) over the mini-batch. Call this F and the sampled estimate S.
+
+- Stop if F > 1.5 T. If S > 1.5 T, continue only when both F and its trailing mean are at most T. The mean includes the current mini-batch and up to two preceding mini-batches from the shuffled first pass.
+- A missing score column or an absolute selected log-probability mismatch above 0.0001 falls back to sampled KL for the remaining updates. Nonfinite KL always stops. Later passes use the default rule.
+- Reusing scores requires no extra forward pass. At 120 FP32 slots per row the extra raw data amounts to 30 MiB per 65,536 rows in each copy. These scores stay out of checkpoints.
 
 Completed optimizer steps remain: **no rollback, training termination or rejection of the whole rollout**.
 Policy/value/auxiliary/planning share the network, so remaining joint updates stop together.

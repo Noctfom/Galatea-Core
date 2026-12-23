@@ -256,6 +256,9 @@ KL 衡量策略改变的幅度，不衡量改变后的优劣；低 KL 可能表�
 | `PPO_Update/Samples_Updated` | 完成优化器更新的样本次数总和，重复 epoch 重复计数 | 不等于独立环境交互数量 |
 | `PPO_Update/Skipped_Tail_Samples_Per_Epoch` | 本轮样本数 % mini_batch_size | 当前不更新随机尾部；512 批量最多 511 行，不等于本轮全部丢弃量 |
 | `PPO_Update/KL_Early_Stop` | 本轮是否触发 KL 停止，0/1 | 长期 1 说明更新受边界限制，不是每轮训练失败或已经收敛 |
+| `PPO_Update/First_Pass_KL_Skipped` | 因 KL 停止跳过的首遍行数，含触发批，排除随机尾数及此前梯度跳步 | 同等预算下越低，首遍覆盖越完整。为 0 且触发停止，通常说明停在后续遍历 |
+| `PPO_Update/First_Pass_Full_KL_Max` | 首遍有效检查中最高的小批全候选平均 KL，有有效数据才显示 | 超过目标的 1.5 倍会直接停止。与采样尖峰对照，判断偏移是否也出现在完整分布中 |
+| `PPO_Update/First_Pass_KL_Continued` | 首遍因全候选复核而获准继续的采样尖峰次数，单位为小批 | 配合首遍跳过行数和实际更新次数判断覆盖。放行后仍可能遇到梯度溢出，次数多不代表棋力更高 |
 | `PPO_Update/Target_KL` | 配置目标值，默认 0.02 | target=0 可关闭有限值阈值，非有限保护仍保留；频繁停止本身不代表阈值错误 |
 | `PPO_Update/KL_Stop_Threshold` | 1.5×Target_KL，默认 0.03 | 是触发条件，不是所有记录值的严格上界 |
 | `PPO_Update/Approx_KL_Mean` | 所有登记小批 KL 均值的再均值 | 不是更新后重新评估整批的最终 KL；包含过程中的检查 |

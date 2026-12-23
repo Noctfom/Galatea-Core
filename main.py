@@ -216,6 +216,7 @@ def run_training_command(args, parser):
             clip_eps=args.clip_eps,
             ppo_epochs=args.ppo_epochs,
             target_kl=args.target_kl,
+            kl_first_pass=getattr(args, 'kl_first_pass', False),
             opponent_style_film=getattr(args, 'opponent_style_film', None),
             use_onnx=args.use_onnx,
             model_prefix=args.model_prefix,
@@ -330,10 +331,15 @@ def main():
     train_parser.add_argument('--gamma', type=float, default=0.998, help='目光长远度 (推荐0.998)')
     train_parser.add_argument('--lr', type=float, default=1e-4, help='学习率 (大脑神经元重塑速度)')
     train_parser.add_argument('--entropy', type=float, default=0.03, help='探索欲/好奇心系数')
-    train_parser.add_argument('--gae_lambda', type=float, default=DEFAULT_GAE_LAMBDA, help='GAE Lambda，V4 默认 0.98，可对照 0.95/0.99')
+    train_parser.add_argument(
+        '--gae_lambda', type=float, default=DEFAULT_GAE_LAMBDA,
+        help='新训和接续使用的 GAE λ，默认 %(default)s，显式指定可覆盖默认值',
+    )
     train_parser.add_argument('--clip_eps', type=float, default=0.2, help='单次顿悟的上限')
     train_parser.add_argument('--ppo-epochs', type=int, default=DEFAULT_PPO_EPOCHS, choices=range(1, 5), help='每轮 PPO 更新次数上限（1～4）')
-    train_parser.add_argument('--target-kl', type=float, default=DEFAULT_TARGET_KL, help='目标 KL；超过 1.5 倍目标停止本轮共享更新，0 关闭')
+    train_parser.add_argument('--target-kl', type=float, default=DEFAULT_TARGET_KL, help='目标 KL，停止线为目标的 1.5 倍，0 关闭')
+    train_parser.add_argument('--kl-first-pass', action='store_true',
+        help='首遍增加全候选 KL 确认，减少单个采样动作引发的过早停止，第二遍起沿用采样 KL')
     train_parser.add_argument('--opponent-style-film', action=argparse.BooleanOptionalAction, default=None,
         help='启用对手开局风格调制及 5%% 真值训练局，默认继承检查点开关，新模型默认开启。关闭后预测头仍独立学习')
     train_parser.add_argument('--windbot', action='store_true', help='显式启用WindBot主训练对手，关闭时不加载可选模块')

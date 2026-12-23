@@ -256,6 +256,9 @@ Definitions: [PPOUpdateAudit](../ppo_control.py#L47). Ordering: [trainer.py](../
 | `PPO_Update/Samples_Updated` | Sample uses in completed optimizer updates, counting repeated epochs | Not unique environment interactions |
 | `PPO_Update/Skipped_Tail_Samples_Per_Epoch` | Accepted row count % mini_batch_size | Random incomplete tails are unused; up to511 at batch512, not all discarded rows |
 | `PPO_Update/KL_Early_Stop` | Whether KL stopping triggered, 0/1 | Persistent1 means update-limited, not failed training or proven convergence |
+| `PPO_Update/First_Pass_KL_Skipped` | First-pass rows skipped by KL stopping, including the triggering batch, excluding the random tail and earlier gradient skips | Lower means better first-pass coverage at equal budgets. Zero with a stop flag usually means a later pass stopped |
+| `PPO_Update/First_Pass_Full_KL_Max` | Largest verified first-pass mean KL over all final candidates, when available | Above 1.5×target directly stops the update. Check isolated sampled spikes against this value |
+| `PPO_Update/First_Pass_KL_Continued` | Sampled spikes cleared by the optional check, in mini-batches | Read with skipped rows and actual updates. Clearance alone does not prove an optimizer step or a win-rate gain |
 | `PPO_Update/Target_KL` | Configured target, default0.02 | Zero disables the finite threshold, not nonfinite protection; frequent stops alone do not establish an incorrect threshold |
 | `PPO_Update/KL_Stop_Threshold` | 1.5×Target_KL, default0.03 | A trigger, not a strict bound on every logged value |
 | `PPO_Update/Approx_KL_Mean` | Mean of inspected mini-batch mean KL values | Not final full-batch re-evaluation; includes checks along the update path |

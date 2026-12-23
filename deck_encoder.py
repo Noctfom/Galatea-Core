@@ -282,7 +282,7 @@ def opening_card_statistics(model, profiles, references):
     for start in range(0, len(rows), 16):
         selected = rows[start:start + 16]
         batch = {k: v[selected].to(gates.device) for k, v in profiles.items()}
-        features = model.deck_encoder(*model._deck_profile_inputs(batch, opening=True), return_per_card=True)[2]
+        features = model.encode_deck_profile(batch, opening=True, return_per_card=True)[2]
         cards.append(features.float().cpu())
 
     # 先按同一卡类去均值，避免把不同卡名本身的距离当成构筑差异

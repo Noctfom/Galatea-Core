@@ -12,7 +12,7 @@ independent imitation still requires separate startup.
 
 | Item | Current stable | V4 target | Switch point |
 | --- | ---: | ---: | --- |
-| Framework | 3.21.7 | 3.x, then 4.0.0 after the deck-building/BO3 layer | Per release stage |
+| Framework | 3.21.9 | 3.x, then 4.0.0 after the deck-building/BO3 layer | Per release stage |
 | Observation revision | 27 (119 inputs) | Independent of the model protocol | Input fields, shapes or encoding semantics change |
 | Model Protocol | 4 | 4 | Switched when exact card identity landed |
 | Checkpoint Format | 3 | 3 | Required V4 metadata has landed |
@@ -157,7 +157,7 @@ Future summaries cover next decision, chain end, turn end, and terminal state. A
 ## 5. Training and data
 
 - Keep current terminal rewards and confirmed extreme-deadlock safeguards.
-- Keep `gamma=0.998`; test GAE `lambda=0.98` against `0.95` and `0.99`.
+- Default to `gamma=0.998` and `lambda=0.99`. Compare λ values of 0.98, 0.99 and 0.995 at equal collection budgets.
 - Use at most four PPO epochs with target-KL early stopping and detailed optimizer metrics.
 - Core owns one canonical trajectory interpreter; Link and YRP provide raw messages, responses, and source metadata.
 - YRP enters behavior cloning only after deterministic replay and unique legal-candidate mapping.
@@ -245,4 +245,4 @@ Before long training: 5–10 iterations at 4K/8K steps, 50 iterations at 32,768 
 
 ## 10. Parameters requiring measurement
 
-Macro target capacity, rare-message/relation capacity, 4 versus 8 deck latents, target KL, auxiliary weights, GAE `0.98` versus `0.99`, and whether `plan_latent` should become persistent remain measurement-driven decisions.
+Macro target capacity, rare-message/relation capacity, 4 versus 8 deck latents, target KL, auxiliary weights, GAE at `0.98`, `0.99` and `0.995`, and whether `plan_latent` should become persistent remain measurement-driven decisions.

@@ -46,6 +46,10 @@ def _choice(obj, key, options):
 
 
 def _validate_training(s):
+    # 旧预设没有首遍确认字段，恢复时沿用采样判据
+    if isinstance(s, dict) and "kl_first_pass" in s:
+        _flags(s, ("kl_first_pass",))
+        s = {k: v for k, v in s.items() if k != "kl_first_pass"}
     _fields(s, (*TRAIN_CACHE, *ARCH, *TRAIN_FIELDS, "windbot", "league_weights"), "training")
     _flags(s, TRAIN_FLAGS)
     _integer(s, "steps", 1)
@@ -165,6 +169,8 @@ def training_snapshot(state, checkpoint):
     s = {k: state[f"widget_t_{k}"] for k in TRAIN_CACHE}
     s.update({k: state[f"arch_{k}_{checkpoint}"] for k in ARCH})
     s.update({k: state[f"training_{k}"] for k in TRAIN_FIELDS})
+    if state.get("training_kl_first_pass", False):
+        s["kl_first_pass"] = True
     s.update(windbot=None, league_weights=None)
     if s["windbot_enabled"]:
         s["windbot"] = {k: state[f"training_windbot_{k}_{checkpoint}"] for k in ("train", "holdouts", "mode")}
@@ -181,6 +187,7 @@ def training_updates(s, checkpoint, catalog):
     if checkpoint == "None":
         updates.update({f"arch_{k}_{checkpoint}": s[k] for k in ARCH})
     updates.update({f"training_{k}": s[k] for k in TRAIN_FIELDS})
+    updates["training_kl_first_pass"] = s.get("kl_first_pass", False)
     wb = s["windbot"]
     if wb:
         missing = (set(wb["train"]) | set(wb["holdouts"])) - catalog.keys()

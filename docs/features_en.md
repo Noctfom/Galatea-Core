@@ -516,10 +516,11 @@ python main.py train [options]
 | `--gamma` | Discount factor | 0.998 |
 | `--lr` | Learning rate | 1e-4 |
 | `--entropy` | Entropy regularization coefficient | 0.03 |
-| `--gae_lambda` | GAE smoothing coefficient | 0.98 |
+| `--gae_lambda` | GAE smoothing coefficient | 0.99 |
 | `--clip_eps` | PPO clipping threshold | 0.2 |
 | `--ppo-epochs` | PPO epoch limit, range 1–4 | 4 |
 | `--target-kl` | Approximate-KL target; 0 disables the finite threshold | 0.02 |
+| `--kl-first-pass` | Check all final candidates on the first PPO pass when target KL is positive | Off |
 
 `--target-iteration` and `--additional-iterations` are mutually exclusive. Resume requires one
 of them explicitly; new training defaults to 1,000 additional iterations when both are omitted.
@@ -752,10 +753,11 @@ These parameters can be adjusted in WebUI or CLI for fine-grained PPO algorithm 
 | Discount Factor | `--gamma` | Future reward weighting | 0.998 | Higher = more emphasis on long-term, good for long games |
 | Learning Rate | `--lr` | Neural plasticity speed | 1e-4 | Too high = unstable, too low = slow convergence |
 | Exploration Coef | `--entropy` | Curiosity/exploration strength | 0.03 | Encourages trying new actions and stays at the configured value during training |
-| GAE Lambda | `--gae_lambda` | Generalized Advantage Estimation λ | 0.98 | Extends credit assignment; compare 0.95/0.99 on fixed benchmarks |
+| GAE Lambda | `--gae_lambda` | Generalized Advantage Estimation λ | 0.99 | Higher values carry more of the outcome and more sampling noise back to earlier decisions |
 | PPO Clip Epsilon | `--clip_eps` | Policy update clipping threshold | 0.2 | Limits single update magnitude, prevents overshooting |
 | Epoch Limit | `--ppo-epochs` | Maximum epochs per rollout | 4 | Range 1–4; KL may stop earlier |
-| Target KL | `--target-kl` | Stop all joint updates above 1.5×target | 0.02 | 0 disables the finite threshold; nonfinite shifts always stop |
+| Target KL | `--target-kl` | Default stop threshold for sampled KL is 1.5×target | 0.02 | 0 disables the finite threshold. Nonfinite KL always stops |
+| First-pass full KL | `--kl-first-pass` | Check sampled spikes against the full distribution and stop independently on large full KL | Off | Useful for repeated first-pass stops. Adds 30 MiB of temporary scores per 65,536 rows at 120 slots |
 
 TensorBoard `PPO_Update/*` reports actual updates and early stopping by collection iteration;
 the text tab `Configuration/PPO` stores launch settings. Audits keep small-batch scalars only,

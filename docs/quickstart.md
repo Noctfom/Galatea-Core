@@ -356,11 +356,13 @@ WindBot Worker 在多局间复用只读运行资源，每局启动独立的机�
 
 ### PPO 更新控制
 
-训练高级参数区提供 GAE lambda（默认 0.98）、PPO epoch 上限（默认 4）和
-目标 KL（默认 0.02，0 关闭有限阈值）。CLI 等价：
+新训和接续均使用本次启动参数。要沿用旧值，请显式传入 `--gae_lambda 0.98`，或在 WebUI 填写 `0.980`。导入预设后以界面显示值为准。
+
+训练高级参数区提供 GAE lambda（默认 0.99）、PPO epoch 上限（默认 4）和
+目标 KL（默认 0.02，0 关闭有限阈值）。命令行可以使用以下设置。
 
 ```bash
-python main.py train --gae_lambda 0.98 --ppo-epochs 4 --target-kl 0.02 --no_compile
+python main.py train --gae_lambda 0.99 --ppo-epochs 4 --target-kl 0.02 --no_compile
 ```
 
 TensorBoard 的 `PPO_Update/Effective_Epochs` 表示实际更新样本数÷本轮有效样本数，
@@ -368,6 +370,8 @@ TensorBoard 的 `PPO_Update/Effective_Epochs` 表示实际更新样本数÷本�
 `Approx_KL_P95` / `Clip_Fraction_P95` 统计小批均值而非逐动作分布。当前配置保存在文本页
 `Configuration/PPO`。若经常第一小批就停止，应先核查采样/更新模式和 old log-prob，
 不应直接把阈值无限放宽。
+
+若 `PPO_Update/First_Pass_KL_Skipped` 经常偏高，可在目标 KL 大于 0 时勾选“首遍用全候选 KL 确认提前停止”或追加 `--kl-first-pass`。仅首遍复核，默认关闭。
 
 KL 提前停止只结束**本轮剩余更新**，不结束训练，也不撤销已完成的参数更新。默认目标为
 0.02，实际停止阈值为 `1.5×0.02=0.03`，且在触发小批的反向之前检查；策略/价值/辅助/规划

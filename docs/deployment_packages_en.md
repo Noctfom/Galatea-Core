@@ -1,6 +1,6 @@
 # GKG packages: shared content and import contract
 
-> Applies to Galatea-Core v3.21.7. Community tools and Link readers can use the public container contract in this guide.
+> Applies to Galatea-Core v3.21.9. Community tools and Link readers can use the public container contract in this guide.
 
 PTH stores the deck architecture in `net_config.self_style_version` and ONNX in `galatea.self_style_version`. A missing field or zero selects the current profile alone. Version 1 uses both the opening list and the current profile. Version 2 also conditions individual cards on the player's opening list. Version 3 also connects uniquely matched Special Summon candidates from the player's Extra Deck to the action gate. PTH and ONNX for the same training counts must match. ONNX clients must provide the [119 inputs of observation revision 27](public_observations_en.md#visible-history). For PTH, a legacy_turn_fact_layout value of `absent_v1` in `net_config` denotes older weights with refreshed metadata. Initialize both turn projections to zero for that layout. A separate `legacy_chain_fact_layout=absent_v1` marks missing chain projections. Use the deterministic input projection and zero the output projection when loading these weights.
 

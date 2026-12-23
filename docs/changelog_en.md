@@ -4,6 +4,16 @@
 
 ---
 
+## [v3.21.9] - 2026-12-23
+
+- Run deck semantic projection and opening, remaining and per-card deck encoding in FP32 under mixed precision. This reduces batch-size sensitivity without changing model parameters, observation fields or checkpoint format
+- Add an optional first-pass check over all final candidates with `--kl-first-pass` and report how many first-pass rows KL stopping skipped. The default still uses sampled actions. GAE λ stays at 0.99
+
+## [v3.21.8] - 2026-12-23
+
+- New and resumed PPO runs default to GAE λ 0.99 with γ unchanged at 0.998. Set `--gae_lambda 0.98` to retain the previous setting
+- The WebUI accepts three decimal places. The displayed value takes precedence, including values loaded from presets. Existing checkpoints and ONNX exports remain compatible
+
 ## [v3.21.7] - 2026-12-22
 
 - Each seat’s visible history now scales LP changes and clips zone changes and chain depths once per window. The encoder reuses the 41 bits for identical visible card types and Link Arrows

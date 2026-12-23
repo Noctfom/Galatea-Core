@@ -326,7 +326,7 @@ def render_arena_deck_source(prefix, catalog, allow_follow=False):
 # ==========================================
 # 🚀 全局版本控制与智能探测器
 # ==========================================
-LOCAL_VERSION = "3.21.7"  # 当前本地版本号
+LOCAL_VERSION = "3.21.9"  # 当前本地版本号
 REMOTE_VERSION_URL = "https://raw.githubusercontent.com/Noctfom/Galatea-Core/main/version.txt"
 
 @st.cache_data(ttl=10800, show_spinner=False) # 缓存 3 小时，绝不拖慢用户启动速度
@@ -756,6 +756,7 @@ def render_training_runtime():
                 'Gamma / GAE lambda': f"{config.get('gamma')} / {config.get('gae_lambda')}",
                 'Entropy / Clip': f"{config.get('entropy')} / {config.get('clip_eps')}",
                 'PPO epochs / Target KL': f"{config.get('ppo_epochs')} / {config.get('target_kl')}",
+                _('首遍全候选 KL 确认', 'First-pass full KL check'): bool(config.get('kl_first_pass')),
                 _('使用对手开局风格', 'Use opponent opening style'): config.get('opponent_style_film', '—'),
                 _('对手开局风格系数（0 为关闭）', 'Opponent opening coefficient (0 = off)'): config.get('opponent_style_film_strength', '—'),
                 'ONNX / compile / CUDA Graph': f"{config.get('onnx')} / {config.get('compile')} / {config.get('inference_cuda_graph')}",
@@ -1522,7 +1523,7 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
                                     key="widget_t_steps", on_change=cache_val, args=('t_steps',),
                                     help=_("根据上方模式解释为绝对停止轮次或追加轮数。", "Interpreted as an absolute target or additional count."))
             t_workers = st.number_input(_("进程数 (CPU Workers)", "CPU Workers"), 
-                                        value=st.session_state.ui_cache['t_workers'], min_value=1, max_value=32, 
+                                        value=st.session_state.ui_cache['t_workers'], min_value=1, 
                                         key="widget_t_workers", on_change=cache_val, args=('t_workers',),
                                         help=_("同时开启几个后台 YGOPro 环境。不要超过 CPU 物理核心数！", "Number of parallel environment processes."))
         with col_r2:
@@ -1572,10 +1573,19 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
                                             key="widget_t_entropy", on_change=cache_val, args=('t_entropy',),
                                             help=_("鼓励 AI 尝试新操作；训练期间保持所设定的系数。", "Encourages exploration and remains at the configured value during training."))
             with hc3:
-                t_gae = st.number_input(_("GAE Lambda", "GAE Lambda"), 
-                                        value=float(st.session_state.ui_cache['t_gae']), format="%.2f", step=0.01, 
-                                        key="widget_t_gae", on_change=cache_val, args=('t_gae',),
-                                        help=_("V4 默认 0.98，可与 0.95/0.99 做固定卡组基准对照；较高值延长信用分配，也可能增加方差。", "V4 defaults to 0.98. Compare 0.95/0.99 on a fixed benchmark; higher values extend credit assignment but can increase variance."))
+                t_gae = st.number_input(
+                    _("GAE Lambda", "GAE Lambda"),
+                    value=float(st.session_state.ui_cache['t_gae']),
+                    min_value=0.0, max_value=1.0, format="%.3f", step=0.001,
+                    key="widget_t_gae", on_change=cache_val, args=('t_gae',),
+                    help=_(
+                        f"新训和接续默认 {DEFAULT_GAE_LAMBDA:.3f}，按本栏数值启动。数值越高，终局胜负对早期选择的直接影响越强，"
+                        "也更容易受后续随机操作影响。沿用旧设置可填 0.980，长局对照可试 0.995。",
+                        f"New and resumed runs default to {DEFAULT_GAE_LAMBDA:.3f} and use the value shown here. "
+                        "Higher values give early choices more direct feedback from the outcome, with more noise "
+                        "from later actions. Use 0.980 for the previous setting or try 0.995 for long duels.",
+                    ),
+                )
                 t_ppo_epochs = st.number_input(
                     _("PPO 更新上限 (Epochs)", "PPO Epoch Limit"),
                     value=int(st.session_state.ui_cache['t_ppo_epochs']),
@@ -1590,9 +1600,15 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
                     min_value=0.0, step=0.005, format="%.3f",
                     key="widget_t_target_kl", on_change=cache_val,
                     args=('t_target_kl',),
-                    help=_("默认 0.02；近似 KL 超过目标的 1.5 倍时停止本轮策略、价值与辅助共享更新。", "Default 0.02; approximate KL above 1.5 times target stops policy, value, and shared auxiliary updates for the current rollout."),
+                    help=_("默认 0.02，停止线为目标的 1.5 倍。越线后跳过触发小批和本轮剩余更新，下轮照常采集。设为 0 关闭有限值门槛。", "The stop threshold is 1.5 times the target (default 0.02). Stopping skips this batch and the remaining updates for this rollout. The next rollout proceeds normally. Set to 0 to disable the threshold."),
                 )
         
+            kl_first_pass = st.checkbox(
+                _("首遍用全候选 KL 确认提前停止", "Check all candidates before stopping the first PPO pass"),
+                key="training_kl_first_pass", value=False, disabled=t_target_kl <= 0,
+                help=_("适合首遍经常没跑完的训练。开启后，完整分布越过停止线会直接停。只有采样值越线时，还需本批或最近三批的完整 KL 均值超过目标才停。每 65536 步多保存约 30 MiB 临时分数。关闭或进入第二遍后只看采样 KL。",
+                       "Useful when the first pass often stops early. Full KL above the stop threshold stops immediately. A sampled spike alone needs full KL above target in this batch or on average over the last three batches. Adds about 30 MiB of temporary scores per 65,536 steps. Later passes and the default mode use sampled KL."),
+            )
             style_modes = {
                 'inherit': _('沿用检查点开关（新模型默认开启）', 'Inherit checkpoint setting (on for new models)'),
                 'enable': _('使用预测并抽取真值对照局', 'Use predictions and sample oracle games'),
@@ -1878,6 +1894,8 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
                     "--ppo-epochs", str(t_ppo_epochs),
                     "--target-kl", str(t_target_kl),
                 ]
+                if kl_first_pass and t_target_kl > 0:
+                    cmd.append("--kl-first-pass")
                 if t_resume != "None":
                     cmd.extend(['--init-from' if is_bc_initialization else '--resume', t_resume])
                     if not is_bc_initialization:

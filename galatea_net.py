@@ -1086,21 +1086,31 @@ class GalateaNet(DeckCardFeatures, nn.Module):
             batch_dict['deck_profile_mask'],
         )
 
-    def encode_deck_profile(self, batch_dict, *, return_per_card=True):
-        """保留原有接口，按当前余量返回风格、latent 和可选的逐卡表示"""
-        return self.deck_encoder(*self._deck_profile_inputs(batch_dict), return_per_card=return_per_card)
+    # 逐卡语义投影的低精度误差可能被构筑编码器放大，单路和双路都从投影开始使用 FP32
+    @torch.autocast('cpu', enabled=False)
+    @torch.autocast('cuda', enabled=False)
+    def encode_deck_profile(self, batch_dict, *, return_per_card=True, opening=False):
+        """默认按当前余量编码，开局模式只读静态牌表并可返回逐卡表示"""
+        inputs = self._deck_profile_inputs(batch_dict, opening=opening)
+        return self.deck_encoder(*inputs, return_per_card=return_per_card)
 
     def encode_self_opening_style(self, batch_dict):
         """只读取构筑静态字段，按本次调用的模型权重编码开局风格"""
-        return self.deck_encoder(*self._deck_profile_inputs(batch_dict, opening=True), return_per_card=False)[0]
+        return self.encode_deck_profile(batch_dict, opening=True, return_per_card=False)[0]
 
     def encode_self_current_style(self, batch_dict):
         """按原始投入与当前余量编码，缺少余量时不以开局值代替"""
         return self.encode_deck_profile(batch_dict, return_per_card=False)[0]
 
-    def encode_self_styles(self, batch_dict) -> SelfDeckStyles:
-        """同一批样本同时需要两种风格时，只查一次逐卡语义和静态特征"""
-        return self.deck_encoder.encode_styles(*self._deck_profile_inputs(batch_dict))
+    @torch.autocast('cpu', enabled=False)
+    @torch.autocast('cuda', enabled=False)
+    def encode_self_styles(
+        self, batch_dict, *, return_opening_cards=False,
+    ) -> SelfDeckStyles | tuple[SelfDeckStyles, torch.Tensor]:
+        """开局、当前余量和可选的开局逐卡表示共享一次静态特征投影"""
+        return self.deck_encoder.encode_styles(
+            *self._deck_profile_inputs(batch_dict), return_opening_cards=return_opening_cards,
+        )
 
     def encode_event_history(self, batch_dict):
         """编码可见事件历史，并复用模型侧静态 Lua 语义资产"""
@@ -1210,9 +1220,7 @@ class GalateaNet(DeckCardFeatures, nn.Module):
             if self.opening_cards is None:
                 self_opening_style, self_current_style = self.encode_self_styles(batch_dict)
             else:
-                styles, features = self.deck_encoder.encode_styles(
-                    *self._deck_profile_inputs(batch_dict), return_opening_cards=True,
-                )
+                styles, features = self.encode_self_styles(batch_dict, return_opening_cards=True)
                 self_opening_style, self_current_style = styles
                 profile_tokens = self.opening_cards._profile_tokens(batch_dict)
                 opening_cards = self.opening_cards(batch_dict, features, profile_tokens)

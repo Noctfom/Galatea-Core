@@ -48,6 +48,7 @@ from ppo_control import (
     DEFAULT_TARGET_KL,
     TARGET_KL_STOP_MULTIPLIER,
     PPOUpdateAudit,
+    full_policy_shift,
     policy_shift_statistics,
 )
 from galatea_env import GalateaEnv
@@ -162,7 +163,7 @@ else:
 # === 超参数配置 ===
 LR = 1e-4               # Learning Rate: 步长，决定学得有多快（太快容易震荡）
 GAMMA = 0.998            # Discount Factor: 远视眼程度，0.998表示很看重未来收益
-GAE_LAMBDA = DEFAULT_GAE_LAMBDA  # GAE 参数：V4 默认 0.98，可显式做对照
+GAE_LAMBDA = DEFAULT_GAE_LAMBDA  # 训练入口和 Worker 共用同一默认值
 UPDATE_TIMESTEPS = 2048 # Batch Size: 攒多少经验升一级
 EPOCHS = DEFAULT_PPO_EPOCHS  # PPO 每批最多更新四个 epoch
 MINIBATCH_SIZE = 128    # Mini-batch: 梯度下降时的切片大小
@@ -627,6 +628,7 @@ def estimate_rollout_commit_requirement(
     *,
     steps_per_worker,
     num_workers,
+    kl_first_pass=False,
 ):
     """估算全部 Worker 轨迹池、进程基础空间和 Trainer 安全余量"""
     bytes_per_step = 0
@@ -644,6 +646,8 @@ def estimate_rollout_commit_requirement(
         bytes_per_step += torch.empty((), dtype=torch.int32).element_size()
     # 3.12.0 Worker 还会保存独立于观测的紧凑后验标签
     bytes_per_step += AUXILIARY_TARGET_BYTES_PER_STEP
+    if kl_first_pass and 'act_mask' in input_specs:
+        bytes_per_step += input_specs['act_mask'][0][-1] * torch.empty((), dtype=torch.float32).element_size()
 
     max_worker_steps = int(steps_per_worker) + MAX_EPISODE_STEPS + 100
     rollout_pool_bytes = bytes_per_step * max_worker_steps * int(num_workers)
@@ -924,7 +928,7 @@ def ensure_rule_opponent_coverage(worker_opp_configs, iteration):
 
 class PPOTrainer:
     def __init__(self, save_dir="./models", deck_dir="./decks", net_config=None, resume_path=None,
-                 update_timesteps=4096, mini_batch_size=512, num_workers=4, training_device='auto', compile_model=True, worker_timeout=300, gamma=0.998, lr=1e-4, entropy=0.03, gae_lambda=DEFAULT_GAE_LAMBDA, clip_eps=0.2, use_onnx=False, model_prefix=None, preloaded_resume_checkpoint=None, protocol_audit=False, ppo_epochs=DEFAULT_PPO_EPOCHS, target_kl=DEFAULT_TARGET_KL, windbot_training=None, league_weights=None, inference_profile_batches=0, inference_transport='packed', inference_cuda_graph=False, collection_allocation='worker_probability', opponent_style_film=None):
+                 update_timesteps=4096, mini_batch_size=512, num_workers=4, training_device='auto', compile_model=True, worker_timeout=300, gamma=0.998, lr=1e-4, entropy=0.03, gae_lambda=DEFAULT_GAE_LAMBDA, clip_eps=0.2, use_onnx=False, model_prefix=None, preloaded_resume_checkpoint=None, protocol_audit=False, ppo_epochs=DEFAULT_PPO_EPOCHS, target_kl=DEFAULT_TARGET_KL, windbot_training=None, league_weights=None, inference_profile_batches=0, inference_transport='packed', inference_cuda_graph=False, collection_allocation='worker_probability', opponent_style_film=None, kl_first_pass=False):
         self.save_dir = save_dir
         self.deck_dir = deck_dir
         self.update_timesteps = update_timesteps
@@ -964,6 +968,7 @@ class PPOTrainer:
         self.clip_eps = clip_eps
         self.ppo_epochs = ppo_epochs
         self.target_kl = target_kl
+        self.kl_first_pass = bool(kl_first_pass and target_kl > 0)
         self.windbot_training = None
         self.league_weights = resolve_league_weights(league_weights, windbot_enabled=windbot_training is not None,
             legacy_windbot_rate=(windbot_training or {}).get('rate'))
@@ -1208,6 +1213,7 @@ class PPOTrainer:
                 'clip_eps': self.clip_eps,
                 'ppo_epochs': self.ppo_epochs,
                 'target_kl': self.target_kl,
+                'kl_first_pass': self.kl_first_pass,
                 'kl_stop_multiplier': TARGET_KL_STOP_MULTIPLIER,
                 'mini_batch_size': self.mini_batch_size,
                 'league_weights': self.league_weights,
@@ -1225,7 +1231,8 @@ class PPOTrainer:
         print(
             f"⚙️ [PPO] Gamma={self.gamma} | GAE Lambda={self.gae_lambda} | "
             f"Epochs≤{self.ppo_epochs} | Target KL={self.target_kl} "
-            f"(停止阈值 {self.target_kl * TARGET_KL_STOP_MULTIPLIER:g}，0 表示关闭)"
+            f"(停止阈值 {self.target_kl * TARGET_KL_STOP_MULTIPLIER:g}，0 表示关闭) | "
+            f"首遍完整分布确认={'开' if self.kl_first_pass else '关'}"
         )
         self.run_id = time_str
         if self.windbot_training is not None:
@@ -1666,6 +1673,7 @@ class PPOTrainer:
             self.input_specs,
             steps_per_worker=steps_per_worker,
             num_workers=self.num_workers,
+            kl_first_pass=getattr(self, 'kl_first_pass', False),
         )
         available_bytes = status["available_bytes"]
         if (
@@ -1808,6 +1816,7 @@ class PPOTrainer:
             'save_dir': os.path.abspath(self.save_dir),
             'gamma': self.gamma, 'gae_lambda': self.gae_lambda, 'entropy': self.entropy,
             'clip_eps': self.clip_eps, 'ppo_epochs': self.ppo_epochs, 'target_kl': self.target_kl,
+            'kl_first_pass': getattr(self, 'kl_first_pass', False),
             'requested_learning_rate': self.lr,
             'optimizer_learning_rates': [float(group['lr']) for group in self.optimizer.param_groups],
             'onnx': self.use_onnx, 'compile': self.enable_compile,
@@ -2057,6 +2066,7 @@ class PPOTrainer:
                     diagnostics is not None,
                     self.collection_slots[i], time.monotonic(),
                     child, collection_token, collection_deadline if quota_mode else None,
+                    getattr(self, 'kl_first_pass', False),
                 ))
                 p.daemon = True
                 try:
@@ -2186,6 +2196,7 @@ class PPOTrainer:
 
         cursor = 0
 
+        collect_logits = getattr(self, 'kl_first_pass', False)
         # 逐文件加载并直接注入预分配的静态内存池，避免一次性加载全部数据导致内存暴涨
         for i, f in enumerate(file_list):
             data = None
@@ -2279,6 +2290,20 @@ class PPOTrainer:
                 # 5. 零拷贝游标注入
                 self.merged_memory['action'][cursor:cursor+s] = data['action'][:s]
                 self.merged_memory['log_prob'][cursor:cursor+s] = data['log_prob'][:s]
+                if collect_logits:
+                    # 任一块缺少同一行的采集分数，整轮退回原判据，避免读到上轮残留
+                    scores = data.get('old_logits')
+                    width = data['obs']['act_mask'].shape[-1]
+                    if scores is None or scores.shape != (len(data['action']), width):
+                        self.merged_memory.pop('old_logits', None)
+                        collect_logits = False
+                    else:
+                        if 'old_logits' not in self.merged_memory:
+                            self.merged_memory['old_logits'] = torch.empty(
+                                (self.max_buffer_steps, width), dtype=torch.float32
+                            )
+                        self.merged_memory['old_logits'][cursor:cursor+s].copy_(scores[:s])
+                    del scores
                 self.merged_memory['return'][cursor:cursor+s] = data['return'][:s]
                 self.merged_memory['advantage'][cursor:cursor+s] = data['advantage'][:s]
                 self.merged_memory['deck_profile_index'][cursor:cursor+s] = (
@@ -2882,6 +2907,11 @@ class PPOTrainer:
             getattr(self, 'target_kl', DEFAULT_TARGET_KL),
         )
         self.last_ppo_update_audit = update_audit
+        first_pass_logits = None
+        if getattr(self, 'kl_first_pass', False) and update_audit.target_kl > 0:
+            first_pass_logits = self.merged_memory.get('old_logits')
+            if first_pass_logits is None:
+                print("⚠️ [PPO] 本轮缺少完整采集分数，首遍沿用采样 KL")
         for _ in range(update_audit.requested_epochs):
             update_audit.epochs_started += 1
             indices = (
@@ -3016,16 +3046,21 @@ class PPOTrainer:
                     self.clip_eps,
                 )
                 # 一次小标量回传同时完成有限性与 KL 检查，不增加模型前向
-                loss_value, kl_value, clip_value = torch.stack((
-                    loss.detach().float(),
-                    approximate_kl,
-                    clip_fraction,
-                )).cpu().tolist()
-                if update_audit.observe(kl_value, clip_value):
+                checks = (loss.detach().float(), approximate_kl, clip_fraction)
+                if first_pass_logits is not None and update_audit.epochs_started == 1:
+                    old_logits = first_pass_logits[mb_idx].to(self.device, non_blocking=self.transfer_non_blocking)
+                    checks += full_policy_shift(logits, old_logits, gpu_actions, gpu_old_log_probs)
+                loss_value, kl_value, clip_value, *confirmation = torch.stack(checks).cpu().tolist()
+                stop = update_audit.observe(kl_value, clip_value, *confirmation)
+                if update_audit.first_pass_fallback and first_pass_logits is not None:
+                    first_pass_logits = None
+                    print("⚠️ [PPO] 完整分数与采样概率不符，本轮余下更新沿用采样 KL")
+                if stop:
+                    full_detail = f"全候选 KL={confirmation[0]:.5f} | " if confirmation else ""
                     self.optimizer.zero_grad(set_to_none=True)
                     print(
                         "🛑 [PPO] 本轮策略更新提前停止: "
-                        f"Approx KL={kl_value:.5f} | "
+                        f"Approx KL={kl_value:.5f} | {full_detail}"
                         f"阈值={update_audit.target_kl * TARGET_KL_STOP_MULTIPLIER:.5f} | "
                         f"已更新 {update_audit.optimizer_updates} 个小批次"
                     )
@@ -3325,6 +3360,7 @@ class PPOTrainer:
                     'clip_eps': self.clip_eps,
                     'ppo_epochs': self.ppo_epochs,
                     'target_kl': self.target_kl,
+                    'kl_first_pass': getattr(self, 'kl_first_pass', False),
                     'training_stage': 'ppo',
                     'opponent_style_film': getattr(self, 'opponent_style_film', True),
                     'windbot_training': getattr(self, 'windbot_training', None),

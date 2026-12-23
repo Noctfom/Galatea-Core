@@ -479,6 +479,8 @@ def save_worker_rollout(path, columns, steps, *, worker_id, profiles, sources,
         batch.update(obs={}, aux={})
         for key in ('action', 'log_prob', 'return', 'advantage', 'deck_profile_index'):
             batch[key] = columns.pop(key)[:steps].clone()
+        if 'old_logits' in columns:
+            batch['old_logits'] = columns.pop('old_logits')[:steps].clone()
         for group in ('obs', 'aux'):
             for key in list(columns[group]):
                 batch[group][key] = columns[group].pop(key)[:steps].clone()
@@ -541,6 +543,7 @@ def worker_process(
     collection_tasks=None,
     collection_token=None,
     collection_deadline=None,
+    kl_first_pass=False,
 ):
     """在固定 CPU Worker 中运行对局采集并请求中央模型推理"""
 
@@ -791,6 +794,8 @@ def worker_process(
                 'return': torch.zeros(max_len, dtype=torch.float32),
                 'advantage': torch.zeros(max_len, dtype=torch.float32)
             }
+            if kl_first_pass:
+                columns['old_logits'] = shared_logits[worker_id].new_empty((max_len, shared_logits[worker_id].numel()))
             for k, v in shared_buffers[worker_id].items():
                 if is_deck_static_observation(k):
                     continue
@@ -1532,6 +1537,9 @@ def worker_process(
                             # 仅当训练代理操作时才录入数据，绝对防止指针错位与重复
                             if is_training_agent and not ai_is_broken[player]:
                                 write_index = rollout_cursor.next_write_pos
+                                # 只保存学习席本次最终候选的分数，与动作共用回滚游标
+                                if kl_first_pass:
+                                    columns['old_logits'][write_index].copy_(shared_logits[worker_id])
 
                                 # 卡组静态字段每个 token 仅登记一次，逐步轨迹只保留动态 token 与画像索引
                                 deck_profile_registry.register_observation(infer_dict)

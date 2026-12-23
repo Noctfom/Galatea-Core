@@ -367,11 +367,13 @@ For a first run, start with three questions.
 
 ### PPO Update Controls
 
-Advanced training settings expose GAE lambda (default 0.98), PPO epoch limit (4),
-and target KL (0.02; 0 disables the finite threshold). CLI equivalent:
+New and resumed PPO runs use the launch settings. To keep the previous value, set `--gae_lambda 0.98` or enter `0.980` in the WebUI. Check the displayed value after importing a preset.
+
+Advanced training settings expose GAE lambda (default 0.99), PPO epoch limit (4),
+and target KL (0.02 by default, 0 disables the finite threshold). The command below uses these settings.
 
 ```bash
-python main.py train --gae_lambda 0.98 --ppo-epochs 4 --target-kl 0.02 --no_compile
+python main.py train --gae_lambda 0.99 --ppo-epochs 4 --target-kl 0.02 --no_compile
 ```
 
 TensorBoard `PPO_Update/Effective_Epochs` is updated samples divided by valid rollout samples;
@@ -380,6 +382,8 @@ are not inherently errors. `Approx_KL_P95` / `Clip_Fraction_P95` summarize mini-
 individual-action distributions. Current controls appear under the text tab `Configuration/PPO`.
 Repeated first-mini-batch stops require checking sampling/update modes and old log-probabilities
 before relaxing thresholds.
+
+If `PPO_Update/First_Pass_KL_Skipped` is often high, try `--kl-first-pass` with a positive KL target. It checks all final candidates only during the first pass. Leave it off for the default comparison.
 
 KL stopping ends only the **remaining updates of this rollout**, not training, and does not undo
 completed optimizer steps. Default target0.02 gives an actual `1.5×0.02=0.03` threshold checked
