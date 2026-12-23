@@ -13,6 +13,7 @@ import time
 import datetime
 import numpy as np
 import random
+import re
 import gc
 import threading
 import tempfile
@@ -22,6 +23,7 @@ import zmq
 import psutil
 import sys
 from contextlib import nullcontext
+from multiprocessing.connection import wait as wait_connections
 from pathlib import Path
 from torch.utils.tensorboard import SummaryWriter
 import torch.multiprocessing as mp
@@ -54,7 +56,7 @@ from ppo_control import (
 from galatea_env import GalateaEnv
 from worker import ROLLOUT_WRITE_FAILED, worker_process
 from rollout_cursor import (
-    COLLECTION_SOURCES, COLLECTION_SLOT_SIZE,
+    COLLECTION_SOURCES, COLLECTION_SLOT_SIZE, ROLLOUT_DRAIN_SECONDS,
     summarize_collection_slots, accepted_source_steps, SampleQuotaScheduler, saved_collection_counts,
 )
 from ai_bot import AiBot
@@ -535,6 +537,112 @@ def split_training_parameter_groups(network):
     return base_parameters, planning_parameters, auxiliary_parameters
 
 
+def _linux_cpu_quota(proc=Path('/proc/self')):
+    """读取当前进程及可见父组中最紧的 CPU 带宽上限，兼容 cgroup v1 和 v2"""
+    try:
+        groups = (proc / 'cgroup').read_text(errors='replace').splitlines()
+        mounts = (proc / 'mountinfo').read_text(errors='replace').splitlines()
+    except OSError:
+        return None, None
+
+    locations = {}
+    for line in groups:
+        parts = line.split(':', 2)
+        if len(parts) != 3 or not parts[2].startswith('/'):
+            continue
+        if not parts[1]:
+            locations['cgroup2'] = parts[2]
+        elif 'cpu' in parts[1].split(','):
+            locations['cgroup'] = parts[2]
+    candidates = []
+    for line in mounts:
+        left, _, right = line.partition(' - ')
+        fields, fs = left.split(), right.split()
+        if len(fields) < 5 or len(fs) < 3 or fs[0] not in locations:
+            continue
+        if fs[0] == 'cgroup' and 'cpu' not in fs[2].split(','):
+            continue
+        root, mount = [re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), x) for x in fields[3:5]]
+        group = locations[fs[0]]
+        matched = root == '/' or group == root or group.startswith(root + '/')
+        candidates.append((fs[0], mount, group[len(root):] if matched else group, matched))
+
+    # 优先匹配本进程的层级，避免误读并列挂载的其他容器配额
+    direct = {kind for kind, _, _, matched in candidates if matched}
+    best, directory = None, None
+    for kind, mount, group, matched in candidates:
+        if not matched and kind in direct:
+            continue
+        # 成员路径可能相对于容器命名空间，最多回溯到挂载点
+        parts = group.strip('/').split('/') if group.strip('/') else []
+        if '..' in parts:
+            parts = []
+        base = Path(mount)
+        for depth in range(len(parts), -1, -1):
+            node = base.joinpath(*parts[:depth])
+            try:
+                if kind == 'cgroup2':
+                    quota, period = (node / 'cpu.max').read_text().split()
+                    if quota == 'max':
+                        continue
+                else:
+                    quota = (node / 'cpu.cfs_quota_us').read_text()
+                    period = (node / 'cpu.cfs_period_us').read_text()
+                amount, interval = int(quota), int(period)
+                if amount > 0 and interval > 0 and (best is None or amount / interval < best):
+                    best, directory = amount / interval, node
+            except (OSError, ValueError, OverflowError):
+                continue
+    return best, directory
+
+
+def _cpu_periods(directory):
+    """只在采集开始和结束时读取限额组的周期数，权限不足时省略统计"""
+    if directory is None:
+        return None
+    try:
+        fields = dict(line.split() for line in (directory / 'cpu.stat').read_text().splitlines())
+        return int(fields['nr_periods']), int(fields['nr_throttled'])
+    except (OSError, KeyError, ValueError):
+        return None
+
+
+def _training_cpu_budget(device, workers):
+    """使用可见 CPU 和配额估算并行度，保留较低的启动线程上限"""
+    logical = psutil.cpu_count(logical=True) or os.cpu_count() or 1
+    physical = psutil.cpu_count(logical=False) or logical
+    try:
+        affinity = len(os.sched_getaffinity(0) if hasattr(os, 'sched_getaffinity') else psutil.Process().cpu_affinity())
+    except (AttributeError, NotImplementedError, OSError, psutil.Error):
+        affinity = 0
+    quota, directory = _linux_cpu_quota() if sys.platform.startswith('linux') else (None, None)
+    available = max(1, min(logical, affinity or logical, int(quota) if quota is not None else logical))
+    initial = torch.get_num_threads()
+    capacity = min(available, physical) if device == 'cpu' else available
+    collection = min(initial, max(1, capacity // (workers + 1)))
+    # CUDA 采集保留原有的单进程并行上限，避免少量历史对手占用所有空闲核
+    worker = collection if device == 'cpu' else min(collection, max(1, logical // physical))
+    return dict(logical=logical, physical=physical, affinity=affinity or None, quota=quota,
+                available=available, initial=initial, collection=collection, worker=worker,
+                policy=min(initial, capacity)), directory
+
+
+def _start_rollout_process(process, threads):
+    """仅在启动采集子进程时传递线程上限，在导入计算库之前限制独立线程池"""
+    limits = {'OPENBLAS_NUM_THREADS': '1', 'NUMEXPR_NUM_THREADS': '1',
+              'OMP_NUM_THREADS': str(threads), 'MKL_NUM_THREADS': str(threads)}
+    previous = {key: os.environ.get(key) for key in limits}
+    try:
+        os.environ.update(limits)
+        process.start()
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
 def get_windows_commit_status():
     """读取 Windows 系统提交量与提交上限，其他平台返回空值"""
     if os.name != "nt":
@@ -606,13 +714,56 @@ def check_rollout_space(buffer, target_steps):
 
 
 def check_rollout_size(iteration, steps, target, mini_batch):
-    """整局收尾允许超额和少量欠额，严重缺失时不能用残批更新或存档"""
-    minimum = max(mini_batch, math.ceil(target * 0.9))
+    """按合并后的有效行数检查，采集目标和各来源配额保持不变"""
+    minimum = max(mini_batch, math.ceil(target * 0.6))
     if (steps or 0) < minimum:
         raise RuntimeError(
             f'第 {iteration} 轮仅合并 {steps or 0}/{target} 步，至少需要 {minimum} 步'
-            '（目标的 90% 且够一个小批次），已停止训练，本轮未更新或存档。'
+            '（目标的 60% 且够一个小批次），已停止训练，本轮未更新或存档。'
             '请检查磁盘空间、Worker 日志及采集超时设置，从最近有效检查点接续')
+    if steps < target:
+        print(f'⚠️ [采集] 第 {iteration} 轮实收 {steps}/{target} 步（{steps / target:.1%}），按实收样本进行 PPO 更新')
+
+
+def _wait_for_workers(processes, connections, active_workers, remaining):
+    """等任务报文或进程退出，定期复核中央服务和时间预算"""
+    handles = [connections[i] if i in connections else processes[i].sentinel for i in active_workers]
+    if not handles or remaining <= 0:
+        return
+    # Windows 单次等待的句柄数有限，超大组只在首组短等，其他组由主循环统一检查
+    if os.name == 'nt' and len(handles) > 60:
+        wait_connections(handles[:60], timeout=min(0.01, remaining))
+    else:
+        wait_connections(handles, timeout=min(0.25, remaining))
+
+
+def _reap_workers(processes, ended_at, write_failures):
+    """向未退出进程一起发信号，每轮共用等待预算，防止逐个超时累加"""
+    for method, seconds in (('terminate', 5.0), ('kill', 2.0)):
+        alive = [i for i, proc in enumerate(processes) if proc.is_alive()]
+        if not alive:
+            break
+        print(f'⏳ [Trainer] 回收未退出的 Worker {alive} ({method})')
+        for i in alive:
+            try:
+                getattr(processes[i], method)()
+            except ProcessLookupError:
+                pass
+        deadline = time.monotonic() + seconds
+        for i in alive:
+            processes[i].join(timeout=max(0.0, deadline - time.monotonic()))
+
+    survivors = []
+    for i, proc in enumerate(processes):
+        if proc.is_alive():
+            survivors.append(i)
+            continue
+        proc.join(timeout=0)
+        if proc.exitcode == ROLLOUT_WRITE_FAILED:
+            write_failures.add(i)
+        ended_at.setdefault(i, time.monotonic())
+        proc.close()
+    return survivors
 
 
 def _remove_rollout(path):
@@ -1090,21 +1241,17 @@ class PPOTrainer:
         self.amp_dtype = torch.float32
         self.transfer_non_blocking = self.device.type == 'cuda'
         self.enable_compile = compile_model
-        self.physical_cpu_cores = psutil.cpu_count(logical=False) or 1
-        logical_cpu_threads = psutil.cpu_count(logical=True) or self.physical_cpu_cores
-        if self.device.type == 'cpu':
-            # CPU 训练时给中央推理和每个 Worker 各留一份物理核心预算
-            self.collection_cpu_threads = max(
-                1,
-                self.physical_cpu_cores // (self.num_workers + 1),
-            )
-            self.worker_cpu_threads = self.collection_cpu_threads
-        else:
-            self.collection_cpu_threads = torch.get_num_threads()
-            self.worker_cpu_threads = max(
-                1,
-                logical_cpu_threads // self.physical_cpu_cores,
-            )
+        self.cpu_budget, self._cpu_quota_dir = _training_cpu_budget(self.device.type, self.num_workers)
+        budget = self.cpu_budget
+        self.collection_cpu_threads = budget['collection']
+        self.worker_cpu_threads = budget['worker']
+        self.cpu_period_delta = None
+        print(f"🧮 [CPU 预算] 宿主逻辑 {budget['logical']} | 亲和性 {budget['affinity'] or '未知'} | "
+              f"可见配额 {budget['quota'] or '未检测到'} | 可用 {budget['available']} | "
+              f"采集主线程与中央推理各 {self.collection_cpu_threads} | "
+              f"每 Worker {self.worker_cpu_threads} | 合并与 PPO {budget['policy']}")
+        if self.num_workers + 1 > budget['available']:
+            print("⚠️ [CPU 预算] Worker 和中央推理将共享 CPU 时间，若采集吞吐偏低可尝试减少 Worker")
 
         if self.device.type == 'cuda':
             self.amp_dtype = torch.float16 # 默认兼容老显卡
@@ -1186,8 +1333,8 @@ class PPOTrainer:
                     self.enable_compile = False
                     print(f"⚠️ 编译跳过: {e}")
 
-        # 初始化环境 (仅用于参数查询等，不参与对战)
-        self.env = GalateaEnv()
+        # 主进程校验内核接口，只有真正开局的进程才需要读入脚本
+        self.env = GalateaEnv(defer_scripts=True)
         
         # [静态内存池] 预先设定最大容量，彻底消灭内存碎片
         self.buffer_allocated = False
@@ -1220,6 +1367,7 @@ class PPOTrainer:
                 'collection_allocation': self.collection_allocation,
                 'runtime': {
                     'workers': self.num_workers, 'rollout_steps': self.update_timesteps,
+                    'cpu_budget': self.cpu_budget,
                     'worker_timeout': self.worker_timeout, 'device': str(self.device),
                     'torch_version': str(torch.__version__), 'cuda_version': torch.version.cuda,
                     'compile': self.enable_compile, 'inference_cuda_graph': self.inference_cuda_graph,
@@ -1260,7 +1408,6 @@ class PPOTrainer:
         self.shared_outputs = []
         self.shared_logits = []
         self.shared_response_ids = []
-        self.worker_events = [mp.Event() for _ in range(self.num_workers)]
         
         # 严密对齐特工的观测维度 specs
         input_specs = {
@@ -1428,10 +1575,17 @@ class PPOTrainer:
         # [新增 ZMQ 配置]
         self.zmq_port = 55555  # 固定一个端口
 
-        self._start_inference_server()
+        try:
+            self._start_inference_server()
+        except Exception:
+            # 构造失败时调用方尚未拿到 Trainer，需在此释放环境和日志
+            self.close()
+            raise
 
     def _start_inference_server(self):
         """启动固定的中央批量推理线程，并接通所有共享结果槽"""
+        self._inference_ready = threading.Event()
+        self._inference_start_error = None
         self.infer_thread = threading.Thread(
             target=self.inference_server,
             args=(
@@ -1444,17 +1598,25 @@ class PPOTrainer:
             ),
             daemon=True,
         )
-        self.infer_thread.start()
+        try:
+            self.infer_thread.start()
+        except Exception:
+            self.infer_thread = None
+            raise
+        # 等待端点绑定和模型准备完成，初始化失败时在创建 Worker 前告知主线程
+        if not self._inference_ready.wait(timeout=self.worker_timeout):
+            self.server_stop_event.set()
+            raise RuntimeError('中央推理服务启动超时')
+        if self._inference_start_error is not None:
+            error = self._inference_start_error
+            raise RuntimeError(f'中央推理服务启动失败 {error}') from error
 
     def _configure_cpu_threads(self, *, for_policy_update):
         """按采集或 PPO 更新阶段调整 CPU 线程数，避免多进程过度争抢"""
-        if self.device.type != 'cpu':
+        budget = getattr(self, 'cpu_budget', None)
+        if budget is None:
             return
-        desired_threads = (
-            self.physical_cpu_cores
-            if for_policy_update
-            else self.collection_cpu_threads
-        )
+        desired_threads = budget['policy' if for_policy_update else 'collection']
         if torch.get_num_threads() != desired_threads:
             torch.set_num_threads(desired_threads)
 
@@ -1811,6 +1973,7 @@ class PPOTrainer:
             'resume_source': self.resume_source_record,
             'network': {key: self.net_config[key] for key in ('d_model', 'n_heads', 'n_layers')},
             'device': str(self.device), 'workers': self.num_workers,
+            'cpu_budget': getattr(self, 'cpu_budget', None),
             'rollout_steps': self.update_timesteps, 'mini_batch_size': self.mini_batch_size,
             'worker_timeout': self.worker_timeout, 'deck_dir': os.path.abspath(self.deck_dir),
             'save_dir': os.path.abspath(self.save_dir),
@@ -1905,7 +2068,23 @@ class PPOTrainer:
                     self.writer.add_scalar(f'Collection/{source}/{tag}', value, self.iteration)
         self._publish_runtime(force=True, collection=summary)
 
-    def _service_collection_tasks(self, connections, pending, active_workers, config_for_source):
+    def _record_worker_startup(self, launches):
+        """启动里程碑均从发起该进程算起，未领到任务的进程保留空值"""
+        rows = []
+        for i, (start, returned) in enumerate(launches):
+            entered, ready, requested = self.collection_slots[i][-3:]
+            rows.append(dict(worker=i, start_call=returned - start,
+                             entry=entered - start if entered else None,
+                             environment_ready=ready - start if ready else None,
+                             first_request=requested - start if requested else None))
+        self.worker_startup_profile = rows
+        ready = [r['environment_ready'] for r in rows if r['environment_ready'] is not None]
+        if ready:
+            print(f"⏱️ [Worker 启动] 发起全部进程 {self.collection_phase_seconds['worker_startup']:.2f}s | "
+                  f"环境就绪 {len(ready)}/{len(rows)} | 从各自发起到就绪 中位 {np.median(ready):.2f}s "
+                  f"最慢 {max(ready):.2f}s")
+
+    def _service_collection_tasks(self, connections, pending, active_workers, config_for_source, *, deadline=math.inf):
         """父进程串行处理整局任务，避免可被终止的Worker持有共享调度锁"""
         scheduler = self._collection_scheduler
         for worker_id, connection in list(connections.items()):
@@ -1928,8 +2107,9 @@ class PPOTrainer:
                 connection.close()
                 del connections[worker_id]
         for worker_id in sorted(pending):
-            source = scheduler.claim(worker_id)
-            if source is None and not scheduler.stopped:
+            accepting = time.monotonic() < deadline
+            source = scheduler.claim(worker_id) if accepting else None
+            if accepting and source is None and not scheduler.stopped:
                 continue
             try:
                 connections[worker_id].send(config_for_source(worker_id, source) if source else None)
@@ -1952,8 +2132,6 @@ class PPOTrainer:
         diagnostics = getattr(self, 'inference_diagnostics', None)
         if diagnostics is not None:
             diagnostics.start(self.iteration)
-        if self.device.type == 'cpu':
-            self._configure_cpu_threads(for_policy_update=False)
         print(f"📥 [Iter {self.iteration}] 唤醒 {self.num_workers} 个工人 | 目标: {self.update_timesteps} 步")
         t0 = time.monotonic()
         self.collection_phase_seconds = {'elapsed_clock': 'monotonic'}
@@ -1981,11 +2159,18 @@ class PPOTrainer:
         
         worker_opp_configs = []
         windbot_config = getattr(self, 'windbot_training', None)
+        # 本轮名单和卡组只在主进程写入一次，任务管道仅传各自的进程登记路径
+        windbot_snapshot = None
+        if windbot_config is not None:
+            payload = json.dumps(windbot_config, ensure_ascii=False).encode('utf-8')
+            windbot_snapshot = mp.RawArray('B', len(payload))
+            memoryview(windbot_snapshot).cast('B')[:] = payload
         weights = getattr(self, 'league_weights', None) or resolve_league_weights(
             windbot_enabled=windbot_config is not None, legacy_windbot_rate=(windbot_config or {}).get('rate'))
         quota_mode = getattr(self, 'collection_allocation', 'worker_probability') == 'sample_quota'
         self._collection_scheduler = None
-        collection_token = f'{os.getpid()}_{time.time_ns()}' if quota_mode else None
+        # 两种模式都只合并本次启动的轨迹，避免同轮接续时读到上次残留
+        collection_token = f'{os.getpid()}_{time.time_ns()}'
         self._collection_token = collection_token
         connections, pending = {}, set()
         registries = []
@@ -2007,7 +2192,7 @@ class PPOTrainer:
                     return {'mode': 'ai', 'type': 'hist', 'path': history_paths[worker_id], 'model_id': self.model_id}
                 if source == 'windbot':
                     return {'mode': 'external', 'type': 'windbot', 'path': None,
-                            'windbot': dict(windbot_config, process_registry=registries[worker_id])}
+                            'windbot': {'process_registry': registries[worker_id]}}
                 return {'mode': 'rule' if source == 'rule' else 'ai', 'type': source or 'self',
                         'path': None, '_quota_idle': source is None}
 
@@ -2020,7 +2205,7 @@ class PPOTrainer:
                 if config['type'] == 'windbot':
                     registry = os.path.abspath(os.path.join('system_logs', 'windbot', 'processes',
                         f'{self.run_id}_{self.iteration}_{i}_{time.time_ns()}.json'))
-                    config['windbot'] = dict(windbot_config, process_registry=registry)
+                    config['windbot'] = {'process_registry': registry}
                 worker_opp_configs.append(config)
 
             # 混合模式优先由普通AI补Rule局，100%外部对手模式不再插入其他对手
@@ -2048,71 +2233,108 @@ class PPOTrainer:
         phase_start = time.monotonic()
         self.collection_phase_seconds['setup'] = phase_start - t0
 
-        # Worker异常或主进程取消时，也要回收其外部对手
+        # 第一批已就绪的进程可以立即采集，最后一次启动返回后统一发布截止时间
+        collection_deadline = mp.RawValue('d', math.inf)
         processes = []
         write_failures = set()
+        launches = []
+        start_wait = None
+        self._collection_live_limit = self.num_workers
+        self.worker_startup_profile = []
+        server = getattr(self, 'infer_thread', None)
+
+        def service_workers():
+            if server is not None and not server.is_alive():
+                raise RuntimeError('中央推理线程异常退出，已停止本轮采集')
+            active = set()
+            for i, proc in enumerate(processes):
+                if i in self._collection_ended_at:
+                    continue
+                if proc.is_alive():
+                    active.add(i)
+                else:
+                    self._collection_ended_at[i] = time.monotonic()
+                    if proc.exitcode == ROLLOUT_WRITE_FAILED:
+                        write_failures.add(i)
+            if not write_failures:
+                if quota_mode:
+                    self._service_collection_tasks(connections, pending, active, config_for_source,
+                                                   deadline=collection_deadline.value)
+                self._publish_collection_progress(active)
+            return active
+
+        quota_dir = getattr(self, '_cpu_quota_dir', None)
+        periods = _cpu_periods(quota_dir)
+        self.cpu_period_delta = None
+        self._configure_cpu_threads(for_policy_update=False)
         try:
-            collection_deadline = time.monotonic() + self.worker_timeout - 30.0
+            last_service = time.monotonic()
             for i in range(self.num_workers):
+                if server is not None and not server.is_alive():
+                    raise RuntimeError('中央推理线程异常退出，已停止启动 Worker')
                 child = None
                 if quota_mode:
                     connections[i], child = mp.Pipe()
+                launched_at = time.monotonic()
+                # 保留真实编号供中央服务路由，每个子进程只接收自己的共享槽
                 p = mp.Process(target=worker_process, args=(
-                    i, self.iteration, self.net_config, self.deck_dir, steps_per_worker,
+                    # 当前模型只在中央运行，历史对手从自己的检查点读取网络配置
+                    i, self.iteration, None, self.deck_dir, steps_per_worker,
                     self.zmq_port, worker_opp_configs[i], self.worker_timeout, self.gamma,
-                    self.gae_lambda, self.worker_cpu_threads, self.shared_buffers,
-                    self.shared_outputs, self.worker_events, self.use_onnx,
-                    self.shared_logits, self.shared_response_ids, self.protocol_audit,
+                    self.gae_lambda, self.worker_cpu_threads, {i: self.shared_buffers[i]},
+                    {i: self.shared_outputs[i]}, None, self.use_onnx,
+                    {i: self.shared_logits[i]}, {i: self.shared_response_ids[i]}, self.protocol_audit,
                     diagnostics is not None,
-                    self.collection_slots[i], time.monotonic(),
-                    child, collection_token, collection_deadline if quota_mode else None,
+                    self.collection_slots[i], launched_at,
+                    child, collection_token, collection_deadline,
                     getattr(self, 'kl_first_pass', False),
+                    windbot_snapshot if quota_mode or worker_opp_configs[i]['type'] == 'windbot' else None,
                 ))
                 p.daemon = True
                 try:
-                    p.start()
+                    _start_rollout_process(p, self.worker_cpu_threads)
                     processes.append(p)
+                    launches.append((launched_at, time.monotonic()))
                 finally:
                     if child is not None:
                         child.close()
-            print(f"   ... 中央批量推理服务 ({self.device.type.upper()}) 运算中 ...")
+                # 边发起进程边响应换局，启动很快时避免逐次扫描所有进程
+                if i + 1 < self.num_workers and time.monotonic() - last_service >= 0.05:
+                    service_workers()
+                    if write_failures:
+                        break
+                    last_service = time.monotonic()
+
             start_wait = time.monotonic()
+            hard_deadline = start_wait + self.worker_timeout
+            collection_deadline.value = hard_deadline - ROLLOUT_DRAIN_SECONDS
             self.collection_phase_seconds['worker_startup'] = start_wait - phase_start
-            while time.monotonic() - start_wait < self.worker_timeout:
-                active_workers = []
-                for i, p in enumerate(processes):
-                    if p.is_alive():
-                        active_workers.append(i)
-                    elif i not in self._collection_ended_at:
-                        self._collection_ended_at[i] = time.monotonic()
-                        if p.exitcode == ROLLOUT_WRITE_FAILED:
-                            write_failures.add(i)
-                if write_failures:
+            while not write_failures and time.monotonic() < hard_deadline:
+                active = service_workers()
+                if write_failures or not active:
                     break
-                if quota_mode:
-                    self._service_collection_tasks(connections, pending, active_workers, config_for_source)
-                self._publish_collection_progress(active_workers)
-                if not active_workers:
-                    break
-                time.sleep(0.05 if quota_mode else 1.0)
+                # 配额模式下空闲进程仍存活，但领到下一局之前不会发起推理
+                self._collection_live_limit = (max(1, len(self._collection_scheduler.inflight))
+                                               if quota_mode else len(active))
+                _wait_for_workers(processes, connections, active, hard_deadline - time.monotonic())
         finally:
             reap_start = time.monotonic()
-            self.collection_phase_seconds['worker_wait'] = reap_start - locals().get('start_wait', reap_start)
-            for i, p in enumerate(processes):
-                if p.is_alive():
-                    print(f'⏳ [Trainer] Worker未完成采集，正在终止并回收进程')
-                    p.terminate()
-                p.join(timeout=5.0)
-                if p.exitcode == ROLLOUT_WRITE_FAILED:
-                    write_failures.add(i)
-                self._collection_ended_at.setdefault(i, time.monotonic())
-                try:
-                    p.close()
-                except Exception as e:
-                    print(f'[Trainer] Worker进程句柄回收失败: {e}')
+            self.collection_phase_seconds['worker_wait'] = reap_start - (start_wait or reap_start)
+            self._collection_live_limit = self.num_workers
+            try:
+                survivors = _reap_workers(processes, self._collection_ended_at, write_failures)
+            finally:
+                self._configure_cpu_threads(for_policy_update=True)
+            if periods is not None:
+                after = _cpu_periods(quota_dir)
+                if after and after[0] >= periods[0] and after[1] >= periods[1]:
+                    total, throttled = after[0] - periods[0], after[1] - periods[1]
+                    self.cpu_period_delta = dict(periods=total, throttled=throttled)
+                    print(f'🧮 [CPU 配额组] 采集期间触发限流的周期 {throttled}/{total}')
+            # 终止中的管道可能只写了一部分，最终以原子发布的轨迹文件核对未结算任务
             if quota_mode:
-                self._service_collection_tasks(connections, pending, [], config_for_source)
-                for i in range(len(processes)):
+                for i, connection in connections.items():
+                    connection.close()
                     self._collection_scheduler.worker_exited(i, saved_collection_counts(self.iteration, i, collection_token))
                 self.collection_rate_estimates = self._collection_scheduler.estimates
             for registry in registries:
@@ -2121,13 +2343,17 @@ class PPOTrainer:
                     reap_worker_bot(registry)
                 except Exception as error:
                     print(f'⚠️ [Trainer] WindBot进程登记回收失败: {error}')
+            if survivors:
+                raise RuntimeError(f'Worker {survivors} 仍未退出，停止训练以避免合并未完成的轨迹')
             phase_start = time.monotonic()
             self.collection_phase_seconds['worker_reap'] = phase_start - reap_start
+        self._record_worker_startup(launches)
         self._publish_runtime(force=True, phase='merging')
         self._publish_collection_progress(force=True)
         accepted_counts = dict.fromkeys(COLLECTION_SOURCES, 0)
         
-        for path in glob.glob(f"tmp_rollout_iter_{self.iteration}_worker_*.pt.tmp"):
+        prefix = f'tmp_rollout_iter_{self.iteration}_worker_*_batch_{collection_token}_*'
+        for path in glob.glob(prefix + '.pt.tmp'):
             _remove_rollout(path)
 
         # =========================================================================
@@ -2153,12 +2379,10 @@ class PPOTrainer:
             print(f"⚠️ 内存检查失败: {mem_check_err}")
 
         # 3. 直接去硬盘收割
-        file_list = sorted(glob.glob(f'tmp_rollout_iter_{self.iteration}_worker_*_batch_{collection_token}_*.pt')) if quota_mode else []
+        file_list = sorted(glob.glob(prefix + '.pt'))
         if not quota_mode:
-            for i in range(self.num_workers):
-                tmp_file = f"tmp_rollout_iter_{self.iteration}_worker_{i}.pt"
-                if os.path.exists(tmp_file):
-                    file_list.append(tmp_file)
+            # 概率模式继续按 Worker 编号合并，避免字符串排序改变样本顺序
+            file_list.sort(key=lambda path: int(path.split('_worker_', 1)[1].split('_', 1)[0]))
 
         if write_failures:
             for path in file_list:
@@ -2458,33 +2682,50 @@ class PPOTrainer:
         shared_response_ids=None,
     ):
         """批量执行中心推理，并用请求号保护共享输出不被旧请求冒用"""
-        print(f" [Server] ZeroMQ ROUTER 硬件级微批处理中枢启动 (Port: {zmq_port})")
-        
-        context = zmq.Context()
-        socket = context.socket(zmq.ROUTER)
-        socket.setsockopt(zmq.ROUTER_HANDOVER, 1)
-        socket.setsockopt(zmq.SNDHWM, 100)
-        socket.setsockopt(zmq.RCVHWM, 100)
-        socket.bind(f"{ZMQ_ADDR}{zmq_port}")
-        
-        poller = zmq.Poller()
-        poller.register(socket, zmq.POLLIN)
+        ready = getattr(self, '_inference_ready', None)
+        context = socket = None
+        try:
+            # 推理线程独立设置并行度，主线程修改不会可靠地传递给已有线程
+            if getattr(self, 'cpu_budget', None):
+                self._configure_cpu_threads(for_policy_update=False)
+            context = zmq.Context()
+            socket = context.socket(zmq.ROUTER)
+            socket.setsockopt(zmq.ROUTER_HANDOVER, 1)
+            socket.setsockopt(zmq.SNDHWM, 100)
+            socket.setsockopt(zmq.RCVHWM, 100)
+            socket.bind(f"{ZMQ_ADDR}{zmq_port}")
 
-        self.agent.net.eval()
-        graph_runner = getattr(self, 'inference_graph', None)
-        if graph_runner is not None:
-            graph_runner.prepare(self.agent.net)
-        last_completed_request_ids = [-1] * self.num_workers
-        diagnostics = getattr(self, 'inference_diagnostics', None)
-        observation_layout = getattr(self, 'observation_layout', None)
-        inference_lock = getattr(self, 'inference_lock', None) or threading.RLock()
+            poller = zmq.Poller()
+            poller.register(socket, zmq.POLLIN)
+
+            self.agent.net.eval()
+            graph_runner = getattr(self, 'inference_graph', None)
+            if graph_runner is not None:
+                graph_runner.prepare(self.agent.net)
+            last_completed_request_ids = [-1] * self.num_workers
+            diagnostics = getattr(self, 'inference_diagnostics', None)
+            observation_layout = getattr(self, 'observation_layout', None)
+            inference_lock = getattr(self, 'inference_lock', None) or threading.RLock()
+            print(f" [Server] ZeroMQ ROUTER 硬件级微批处理中枢启动 (Port: {zmq_port})")
+        except Exception as error:
+            if socket is not None:
+                socket.close(linger=0)
+            if context is not None:
+                context.term()
+            if ready is None:
+                raise
+            self._inference_start_error = error
+            ready.set()
+            return
+        if ready is not None:
+            ready.set()
 
         while not stop_event.is_set():
+            pending_requests = {}
             try:
                 socks = dict(poller.poll(100))
                 if socket in socks:
                     requests = []
-                    pending_requests = {}
                     diagnostic_received, diagnostic_metadata = {}, {}
                     value_only_requests = set()
 
@@ -2569,8 +2810,12 @@ class PPOTrainer:
                         except zmq.Again:
                             break
                     
+                    if not requests:
+                        continue
                     deadline = time.perf_counter() + 0.003
-                    while len(requests) < self.num_workers and not stop_event.is_set():
+                    # 已经退出的 Worker 不会再参与组批，避免尾局反复等待空槽
+                    live_limit = min(self.num_workers, getattr(self, '_collection_live_limit', self.num_workers))
+                    while len(requests) < live_limit and not stop_event.is_set():
                         remaining = deadline - time.perf_counter()
                         if remaining <= 0:
                             break
@@ -2645,14 +2890,22 @@ class PPOTrainer:
                             shared_response_ids[wid].fill_(request_id)
                         last_completed_request_ids[wid] = request_id
                         socket.send_multipart([addr, b'', encode_inference_success(request_id)])
+                        del pending_requests[wid]
                     if measurement is not None:
                         measurement.mark('published')
 
             except Exception as e:
-                print(f"\n🚨 [Server ZeroMQ 熔断] 核心推推演异常已拦截: {e}")
+                # 只回报尚未完成的请求，通知 Worker 立即回滚并重连
+                for request_id, addr in pending_requests.values():
+                    try:
+                        socket.send_multipart([addr, b'', encode_inference_error(request_id, 'INFERENCE_FAILED')],
+                                              flags=zmq.NOBLOCK)
+                    except zmq.ZMQError:
+                        pass
+                print(f"\n🚨 [Server ZeroMQ 熔断] 核心推演异常已拦截: {e}")
                 time.sleep(0.01)
                 
-        socket.close()
+        socket.close(linger=0)
         context.term()
 
     def _write_inference_profile(self, *, collection_seconds=None, total_steps=None):
@@ -2669,6 +2922,9 @@ class PPOTrainer:
                 inference_transport=getattr(self, 'inference_transport', 'fields'),
                 input_fields=len(self.input_specs), model_protocol_version=MODEL_PROTOCOL_VERSION)
             report['collection_phase_seconds'] = dict(getattr(self, 'collection_phase_seconds', {}))
+            report['worker_startup_seconds'] = getattr(self, 'worker_startup_profile', [])
+            report['cpu_budget'] = getattr(self, 'cpu_budget', None)
+            report['cpu_quota_periods'] = getattr(self, 'cpu_period_delta', None)
             graph_runner = getattr(self, 'inference_graph', None)
             report['inference_execution'] = graph_runner.summary() if graph_runner is not None else {'requested': False}
             directory = os.path.join('system_logs', 'inference_profiles')
@@ -3424,6 +3680,9 @@ class PPOTrainer:
             self.infer_thread.join(timeout=5.0)
             if self.infer_thread.is_alive():
                 print("⚠️ 中央推理线程未在 5 秒内退出，将随主进程结束。")
+        budget = getattr(self, 'cpu_budget', None)
+        if budget and torch.get_num_threads() != budget['initial']:
+            torch.set_num_threads(budget['initial'])
         if hasattr(self, 'writer') and self.writer is not None:
             if getattr(self, 'inference_diagnostics', None) is not None:
                 self._write_inference_profile()

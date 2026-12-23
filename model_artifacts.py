@@ -1539,9 +1539,14 @@ def build_historical_onnx_reuse_graphs(graph_path):
     original_outputs = [value.name for value in model.graph.output]
     for name in sorted(boundary - set(original_outputs)):
         model.graph.output.append(values[name])
-    onnx.checker.check_model(head)
-    onnx.checker.check_model(model)
-    return model.SerializeToString(), head.SerializeToString(), original_outputs
+    # 直接校验交给推理会话的字节，避免校验器内部再次序列化大图
+    action_bytes = head.SerializeToString()
+    del head
+    onnx.checker.check_model(action_bytes)
+    full_bytes = model.SerializeToString()
+    del model
+    onnx.checker.check_model(full_bytes)
+    return full_bytes, action_bytes, original_outputs
 
 
 def describe_onnx_artifact(

@@ -11,6 +11,7 @@ import time
 import random
 import os
 import gc
+import json
 import math
 import struct
 import zmq
@@ -40,6 +41,7 @@ import deck_utils
 import rule_bot
 from rollout_cursor import (
     RolloutCursor, CollectionTelemetry, CollectionTaskClient, accepted_source_steps, rollout_chunk_path,
+    ROLLOUT_DRAIN_SECONDS, ROLLOUT_BOUNDARY_SECONDS, rollout_deadline,
 )
 from ppo_control import DEFAULT_GAE_LAMBDA
 from deck_trajectory import (
@@ -185,13 +187,18 @@ def select_episode_opponent_config(base_config, forced_rule_games_remaining):
     return base_config, False
 
 
+_INFERENCE_SEND_MS = 15000
+_INFERENCE_RECEIVE_MS = 60000
+_INFERENCE_TIMEOUT_SECONDS = (_INFERENCE_SEND_MS + _INFERENCE_RECEIVE_MS) / 1000
+
+
 def _create_inference_socket(context, worker_id, zmq_port, generation):
     """创建带唯一身份和超时限制的中心推理请求 Socket。"""
     socket = context.socket(zmq.REQ)
     identity = f"worker_{worker_id}_{os.getpid()}_{generation}".encode("ascii")
     socket.setsockopt(zmq.IDENTITY, identity)
-    socket.setsockopt(zmq.RCVTIMEO, 60000)
-    socket.setsockopt(zmq.SNDTIMEO, 15000)
+    socket.setsockopt(zmq.RCVTIMEO, _INFERENCE_RECEIVE_MS)
+    socket.setsockopt(zmq.SNDTIMEO, _INFERENCE_SEND_MS)
     socket.connect(f"{ZMQ_ADDR}{zmq_port}")
     return socket
 
@@ -346,6 +353,8 @@ def create_historical_onnx_session(opp_config, cpu_threads):
     sess_options.intra_op_num_threads = max(1, int(cpu_threads))
     sess_options.inter_op_num_threads = 1
     sess_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    # 两个历史推理会话轮流工作，空闲线程让出 CPU
+    sess_options.add_session_config_entry('session.intra_op.allow_spinning', '0')
     full = action = full_graph = action_graph = None
     try:
         full_graph, action_graph, outputs = build_historical_onnx_reuse_graphs(hist_onnx_path)
@@ -544,6 +553,7 @@ def worker_process(
     collection_token=None,
     collection_deadline=None,
     kl_first_pass=False,
+    windbot_snapshot=None,
 ):
     """在固定 CPU Worker 中运行对局采集并请求中央模型推理"""
 
@@ -596,6 +606,16 @@ def worker_process(
             shared_response_ids[worker_id] if shared_response_ids is not None else None
         )
 
+        if telemetry.first_request_pending:
+            telemetry.first_request()
+        now = time.monotonic()
+        stop_at = rollout_deadline(collection_deadline)
+        if truncation_started is not None:
+            stop_at = min(stop_at, truncation_started)
+        # 启动过程中尚未发布公共时限，最早也要等本次请求之后才开始整轮计时
+        if math.isinf(stop_at):
+            stop_at = now + worker_timeout - ROLLOUT_DRAIN_SECONDS
+        deadline = stop_at + ROLLOUT_BOUNDARY_SECONDS
         try:
             return request_shared_inference_result(
                 socket,
@@ -604,7 +624,8 @@ def worker_process(
                 response_id_slot,
                 result_slot,
                 **({'value_only': True} if value_only else {}),
-                **({'deadline': truncation_started + 15.0} if truncation_started is not None else {}),
+                # 远离截止时间时保留原来的快速路径，发送和接收最多分别等待 15、60 秒
+                **({'deadline': deadline} if deadline - now <= _INFERENCE_TIMEOUT_SECONDS else {}),
                 **({'opening_profile': opening_profile} if opening_profile is not None else {}),
                 **({'phase': phase, 'input_fill_ns': input_fill_ns}
                    if inference_profile and opening_profile is None else {}),
@@ -730,17 +751,8 @@ def worker_process(
         telemetry.publish(force=True)
 
     try:
-        time.sleep(worker_id * 0.4) # 让 0~N 号工人错开 0.4 秒启动
-
-        # 中央推理模式下当前模型不在 Worker 本地执行，只保留编码器与动作封包器
-        agent = AiBot(
-            device='cpu',
-            net_config=net_config,
-            initialize_network=False,
-        )
-
-        activate_opponent(opp_config)
-        env = GalateaEnv()
+        # 首次领到任务才载入编码器和 Lua，不让空闲进程预加载整套环境
+        agent = env = None
         rollout_cursor = RolloutCursor()
         
         consecutive_ai_fails = 0 # 死亡熔断计数器
@@ -748,11 +760,9 @@ def worker_process(
         last_episode_abort_key = None
 
         worker_start_time = time.monotonic()
-        # 给 Worker 留出充足的保存时间 (至少 30s)，防止 torch.save 大文件时被 p.terminate() 抢先杀掉
-        max_worker_uptime = float(worker_timeout) - 30.0
-        if collection_deadline is not None:
-            max_worker_uptime = max(0.0, min(max_worker_uptime, collection_deadline - worker_start_time))
-        
+        if collection_deadline is None:
+            collection_deadline = worker_start_time + float(worker_timeout) - ROLLOUT_DRAIN_SECONDS
+
         # 统计数据
         episode_rewards = []
         episode_lens = []
@@ -771,6 +781,7 @@ def worker_process(
 
         deck_records = []
         windbot_records = []
+        windbot_config = None
         opening_slot = shared_buffers[worker_id].get('opponent_opening_override')
         opening_stats = {} if opening_slot is not None else None
         reset_failures = 0
@@ -808,7 +819,7 @@ def worker_process(
         chunk_index = 0
         if collection_tasks is not None:
             task_client = CollectionTaskClient(collection_tasks, None if opp_config.get('_quota_idle') else opp_config, telemetry,
-                                               worker_start_time + max_worker_uptime)
+                                               collection_deadline)
 
         def flush_chunk():
             """只保存完整提交区，已写出的块不受后续任务失败影响"""
@@ -826,7 +837,7 @@ def worker_process(
             if task_client is not None:
                 sources['segments'] = sources['segments'][task_client.segment_start:]
             path = (rollout_chunk_path(iteration, worker_id, collection_token, chunk_index,
-                    accepted_source_steps(sources, steps)) if task_client is not None else
+                    accepted_source_steps(sources, steps)) if collection_token is not None else
                     f'tmp_rollout_iter_{iteration}_worker_{worker_id}.pt')
             try:
                 save_worker_rollout(path, columns, steps, worker_id=worker_id,
@@ -861,7 +872,7 @@ def worker_process(
         # print(f"👷 Worker {worker_id} 启动 | 目标: {target_steps} 步")
 
         while task_client is not None or rollout_cursor.collected_steps < target_steps:
-            if time.monotonic() - worker_start_time > max_worker_uptime:
+            if time.monotonic() >= rollout_deadline(collection_deadline):
                 break
 
             if task_client is not None:
@@ -874,6 +885,17 @@ def worker_process(
             else:
                 episode_opp_config, force_rule_episode = select_episode_opponent_config(
                     opp_config, forced_rule_games_remaining)
+
+            if env is None:
+                agent = AiBot(device='cpu', net_config=net_config, initialize_network=False)
+                activate_opponent(episode_opp_config if task_client is not None else opp_config)
+                env = GalateaEnv()
+                env.auto_seed_rng = random.SystemRandom()
+                telemetry.environment_ready()
+                if task_client is not None:
+                    task_client.task_started = time.monotonic()
+                if time.monotonic() >= rollout_deadline(collection_deadline):
+                    break
 
             # 确认有下一局才分配轨迹池，空闲或刚写完最后一块的 Worker 无需再申请
             if columns is None:
@@ -902,9 +924,18 @@ def worker_process(
             
             # 记录本局实际使用的对手类型，强制 Rule 局不会改写 Worker 原配置
             opp_type = episode_opp_config.get("type", "self")
+            # 同一 Worker 首次遇到 WindBot 才解码本轮构筑，单局选法仍在下方独立抽取
+            if opp_type == 'windbot' and windbot_snapshot is not None:
+                if windbot_config is None:
+                    windbot_config = json.loads(bytes(windbot_snapshot))
+                episode_opp_config = dict(episode_opp_config, windbot={
+                    **windbot_config, **episode_opp_config['windbot']})
             telemetry.begin_episode(opp_type, perf_ledger)
             if task_client is not None:
                 activate_opponent(episode_opp_config)
+            if time.monotonic() >= rollout_deadline(collection_deadline):
+                telemetry.end_episode(aborted=True)
+                break
             if isinstance(ort_session_p1, HistoricalOnnxSession):
                 ort_session_p1.cache = None
 
@@ -924,10 +955,12 @@ def worker_process(
                 else:
                     res = deck_utils.get_random_deck_pair(ydk_dir=deck_dir)
                 if res is None:
-                    time.sleep(1)
-                    continue
+                    raise RuntimeError('常规训练池没有可用卡组')
                 env_name, d1_name, d1, d2_name, d2 = res
                 raw_data = env.reset(d1, d2)
+                if not raw_data:
+                    raise RuntimeError('内核未返回开局消息')
+                msg_queue = MessageParser.parse(raw_data)
                 if windbot_entry is not None:
                     started = time.perf_counter()
                     if windbot_runtime is None:
@@ -943,25 +976,20 @@ def worker_process(
                 reset_failures = 0
             except Exception as e: 
                 print(f"⚠️ [Worker {worker_id}] 环境Reset异常 (已记录并跳过): {e}")
+                reset_failures += 1
+                telemetry.end_episode(aborted=True)
                 if opp_type == 'windbot':
-                    reset_failures += 1
                     windbot_records.append({'executor': (windbot_entry or {}).get('executor', 'startup'),
                         'opening_arm': opening.arm,
                         'deck_mode': windbot_deck_mode or '',
                         'level': (windbot_entry or {}).get('level', ''), 'worker_id': worker_id,
                         'completed': False, 'aborted': True, 'win': False, 'model_steps': 0,
                         'responses': 0, 'response_seconds': 0.0})
-                    if reset_failures >= 3:
-                        print(f'❌ [Worker {worker_id}] WindBot连续3次启动失败，停止本Worker且不替换对手')
-                        break
+                if reset_failures >= 3:
+                    print(f'❌ [Worker {worker_id}] 连续3次开局失败，停止本 Worker 并保留已提交样本')
+                    break
                 continue
-                
-            if not raw_data:
-                if windbot_opponent is not None:
-                    windbot_opponent.close()
-                    windbot_opponent = None
-                continue
-            
+
             # [上帝视角] 直接读取 Deck 对象的属性
             p0_m, p0_e = d1.main, d1.extra
             p1_m, p1_e = d2.main, d2.extra
@@ -978,27 +1006,6 @@ def worker_process(
                 opening_profiles[train_p_id],
                 agent.encoder.card_vocabulary,
             )
-            try:
-                msg_queue = MessageParser.parse(raw_data)
-                        
-                # 只要底层吐出的新缓冲区里【完全没有】 RETRY(1)，才证明操作成功
-                has_retry = any(m[0] == 1 for m in msg_queue)
-                if msg_queue and not has_retry:
-                    consecutive_retries = 0
-                    current_step_ignore_list = []
-                    current_step_ignore_idx_list = []
-                    current_macro_pool = None
-                            
-            except Exception as e: 
-                print(f"⚠️ [Worker {worker_id}] 消息解析引发严重错误: {e}")
-                import traceback; traceback.print_exc()
-                if windbot_opponent is not None:
-                    windbot_opponent.close()
-                    windbot_opponent = None
-                try: env._close_duel() # 🌟 强行摧毁坏掉的引擎
-                except Exception: 
-                    pass
-                continue
 
             # 本局写入先保持为未提交状态；只有完成结算后才会进入训练批次。
             rollout_cursor.begin_episode()
@@ -1042,11 +1049,12 @@ def worker_process(
                 now = time.monotonic()
                 telemetry.publish(now=now)
                 if truncation_reason is None:
-                    truncation_reason = requested_rollout_stop(ep_steps, now - worker_start_time, max_worker_uptime)
+                    cutoff = rollout_deadline(collection_deadline)
+                    truncation_reason = requested_rollout_stop(ep_steps, now - worker_start_time, cutoff - worker_start_time)
                     if truncation_reason is not None:
-                        truncation_started = now
+                        truncation_started = min(now, cutoff)
                 # 只推进到训练方下一决策或真实终局，最多使用预留保存时间中的 15 秒
-                if truncation_started is not None and now - truncation_started > 15.0:
+                if truncation_started is not None and now - truncation_started >= ROLLOUT_BOUNDARY_SECONDS:
                     episode_aborted = True
                     episode_abort_reason = 'truncation boundary timeout'
                     break
@@ -1161,9 +1169,11 @@ def worker_process(
                             t_windbot = time.monotonic()
                             previous_timeout = windbot_opponent.peer.timeout
                             try:
+                                cutoff = rollout_deadline(collection_deadline)
                                 if truncation_started is not None:
-                                    windbot_opponent.peer.timeout = min(previous_timeout,
-                                        max(.001, truncation_started + 15.0 - time.monotonic()))
+                                    cutoff = min(cutoff, truncation_started)
+                                windbot_opponent.peer.timeout = min(previous_timeout,
+                                    max(.001, cutoff + ROLLOUT_BOUNDARY_SECONDS - time.monotonic()))
                                 resp = windbot_opponent.respond(msg, env)
                             finally:
                                 windbot_opponent.peer.timeout = previous_timeout
@@ -1430,7 +1440,6 @@ def worker_process(
                                 action_idx = torch.tensor(int(res_array[0]), dtype=torch.long)
                                 log_prob = torch.tensor(res_array[1], dtype=torch.float32)
                                 value = torch.tensor(res_array[2], dtype=torch.float32)
-                                infer_dict = {k: v.detach().cpu() for k, v in tensor_dict.items()}
                                 
                                 # 精细化分账统计
                                 # 自对局两侧均走中央服务，不能计入本地CPU前向
@@ -1462,7 +1471,6 @@ def worker_process(
                                 action_idx = action_idx.detach().cpu()
                                 log_prob = log_prob.detach().cpu()
                                 value = value.detach().cpu()
-                                infer_dict = {k: v.detach().cpu() for k, v in tensor_dict.items()}
                                 
                                 perf_ledger['t_local_opponent'] += (time.monotonic() - t_p1_anchor) # 历史对手可位于任意物理席位
 
@@ -1542,11 +1550,12 @@ def worker_process(
                                     columns['old_logits'][write_index].copy_(shared_logits[worker_id])
 
                                 # 卡组静态字段每个 token 仅登记一次，逐步轨迹只保留动态 token 与画像索引
-                                deck_profile_registry.register_observation(infer_dict)
+                                # 学习席编码已在 CPU 上，直接写入独立的轨迹槽
+                                deck_profile_registry.register_observation(tensor_dict)
                                 columns['deck_profile_index'][write_index] = (
                                     episode_deck_profile_index
                                 )
-                                for k, v in infer_dict.items():
+                                for k, v in tensor_dict.items():
                                     if is_deck_static_observation(k):
                                         continue
                                     columns['obs'][k][write_index] = v.squeeze(0)

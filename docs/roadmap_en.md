@@ -1,6 +1,6 @@
 # 🗺️ Development Roadmap
 
-> Applies to v3.21.9. Checked items have landed; unchecked items are TODOs. Full V4 deployment does not mean deck-building/BO3 or long-run acceptance is complete.
+> Applies to v3.21.12. Checked items have landed; unchecked items are TODOs. Full V4 deployment does not mean deck-building/BO3 or long-run acceptance is complete.
 
 ## Collection scheduling and runtime visibility
 
@@ -46,6 +46,9 @@ See the [V4 Protocol Implementation Specification](protocol_v4_implementation_en
 - [x] 3.21.7 Batch history clipping by seat and reuse the bit expansion of visible card types and Link Arrows
 - [x] 3.21.8 Default to GAE λ 0.99 for new and resumed training and retain explicit overrides
 - [x] 3.21.9 Stabilize deck encoding under mixed precision and add optional full-candidate KL checks on the first PPO pass
+- [x] 3.21.10 Reduce worker startup overhead and PPO action head memory usage, and lower the minimum rollout size to 60%
+- [x] 3.21.11 Unify worker deadlines, reduce startup and tail waits, bound cleanup and draw independent engine seeds in training
+- [x] 3.21.12 Size collection threads for CPU quotas, defer unused scripts and avoid serializing historical ONNX graphs twice
 - [ ] Compare resources and outcomes across continuations from the same decision to evaluate how the policy uses ongoing effects
 - [ ] Expand the roster with documented training-family holdouts and more independent deals to measure small strength changes and cross-family generalization
 - [ ] Measure generalization to unfamiliar builds during resumed training and compare policy strength with opponent FiLM on and off using equal collection budgets and paired deals with swapped seats

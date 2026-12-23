@@ -5,12 +5,23 @@ import math
 from pathlib import Path
 
 
+# 全部进程发起后共用收尾时间，前半用于到达可截断边界，后半留给写盘
+ROLLOUT_DRAIN_SECONDS = 30.0
+ROLLOUT_BOUNDARY_SECONDS = 15.0
+
+
+def rollout_deadline(deadline):
+    """父进程发布一次绝对截止时间，独立调用仍支持传入单调时钟数值"""
+    return getattr(deadline, 'value', deadline)
+
+
 COLLECTION_SOURCES = ('rule', 'windbot', 'hist', 'self')
 COLLECTION_FIELDS = ('committed_steps', 'completed_games', 'truncated_games', 'aborted_games',
                      'worker_seconds', 't_cpp_env', 't_encoder', 't_central',
                      't_local_opponent', 't_pass1_cpu', 't_windbot', 't_rule_bot')
 COLLECTION_BACKENDS = ('starting', 'central', 'ONNX', 'PyTorch', 'rule', 'windbot')
-COLLECTION_SLOT_SIZE = 5 + len(COLLECTION_SOURCES) * len(COLLECTION_FIELDS)
+_PROGRESS_SIZE = 5 + len(COLLECTION_SOURCES) * len(COLLECTION_FIELDS)
+COLLECTION_SLOT_SIZE = _PROGRESS_SIZE + 3  # 进程入口、环境就绪、首次中央请求
 
 
 class CollectionTelemetry:
@@ -26,7 +37,19 @@ class CollectionTelemetry:
         self.segments = []
         self.last_tick = time.monotonic() if started_at is None else started_at
         self.last_publish = 0.0
+        self.first_request_pending = True
+        if shared is not None:
+            shared[-3] = time.monotonic()
         self.publish(force=True)
+
+    def environment_ready(self):
+        if self.shared is not None:
+            self.shared[-2] = time.monotonic()
+
+    def first_request(self):
+        self.first_request_pending = False
+        if self.shared is not None:
+            self.shared[-1] = time.monotonic()
 
     def _account_time(self, now):
         self.sources[self.source]['worker_seconds'] += max(0.0, now - self.last_tick)
@@ -70,7 +93,7 @@ class CollectionTelemetry:
         values = [float(self.finished), COLLECTION_BACKENDS.index(self.backend),
                   COLLECTION_SOURCES.index(self.source), now]
         values.extend(self.sources[source][key] for source in COLLECTION_SOURCES for key in COLLECTION_FIELDS)
-        self.shared[1:] = values
+        self.shared[1:_PROGRESS_SIZE] = values
         self.shared[0] = sequence + 2
 
     def export(self):
@@ -93,7 +116,7 @@ def read_collection_slot(shared, previous=None):
         sequence = shared[0]
         if int(sequence) % 2:
             continue
-        values = list(shared[1:])
+        values = list(shared[1:_PROGRESS_SIZE])
         if sequence == shared[0]:
             return values if sequence else previous
     return previous
@@ -232,7 +255,11 @@ class SampleQuotaScheduler:
         if task:
             source = task['source']
             steps = int(counts.get(source, 0)) - int(previous.get('counts', {}).get(source, 0))
-            elapsed = max(1e-6, (time.monotonic() if now is None else now) - task['started'])
+            # 优先使用子进程实际持有任务的时间，排除启动、排队和父进程读取延迟
+            elapsed = report.get('task_seconds')
+            if elapsed is None:
+                elapsed = (time.monotonic() if now is None else now) - task['started']
+            elapsed = max(1e-6, elapsed)
             if steps > 0:
                 estimate = self.estimates[source]
                 estimate['rate'] = 0.75 * estimate['rate'] + 0.25 * (steps / elapsed)
@@ -272,20 +299,31 @@ class CollectionTaskClient:
         self.deadline = deadline
         self.saved_counts = dict.fromkeys(COLLECTION_SOURCES, 0)
         self.segment_start = 0
+        self.task_started = None
 
     def snapshot(self, kind):
-        return {'kind': kind, 'counts': {name: int(row['committed_steps'])
+        elapsed = None if self.task_started is None else time.monotonic() - self.task_started
+        return {'kind': kind, 'task_seconds': elapsed, 'counts': {name: int(row['committed_steps'])
                 for name, row in self.telemetry.sources.items()}, 'saved_counts': dict(self.saved_counts)}
 
     def next_task(self):
         if self.initial is not None:
-            initial, self.initial = self.initial, None
-            return initial
-        self.connection.send(self.snapshot('ready'))
-        while time.monotonic() < self.deadline:
-            if self.connection.poll(min(0.25, max(0.0, self.deadline - time.monotonic()))):
-                return self.connection.recv()
-        return None
+            task, self.initial = self.initial, None
+        else:
+            self.connection.send(self.snapshot('ready'))
+            self.task_started = None
+            while True:
+                remaining = rollout_deadline(self.deadline) - time.monotonic()
+                if remaining <= 0:
+                    return None
+                if self.connection.poll(min(0.25, remaining)):
+                    task = self.connection.recv()
+                    break
+        now = time.monotonic()
+        if task is None or now >= rollout_deadline(self.deadline):
+            return None
+        self.task_started = now
+        return task
 
     def mark_saved(self):
         self.saved_counts = self.snapshot('saved')['counts']

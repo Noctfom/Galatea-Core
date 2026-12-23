@@ -141,12 +141,15 @@ def request_shared_inference_result(
         original_receive = socket.getsockopt(zmq.RCVTIMEO)
         try:
             # 同一个绝对截止时间覆盖发送与接收，截断宽限不被旧的 60 秒等待放大
-            for option, operation in ((zmq.SNDTIMEO, lambda: socket.send(payload)),
-                                      (zmq.RCVTIMEO, socket.recv)):
+            for option, original, operation in ((zmq.SNDTIMEO, original_send, lambda: socket.send(payload)),
+                                                (zmq.RCVTIMEO, original_receive, socket.recv)):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise InferenceProtocolError('inference request deadline expired')
-                socket.setsockopt(option, max(1, int(remaining * 1000)))
+                # 临近收尾时缩短等待，保留原有的单次收发上限
+                limit = max(1, int(remaining * 1000))
+                if original < 0 or limit < original:
+                    socket.setsockopt(option, limit)
                 reply = operation()
         finally:
             socket.setsockopt(zmq.SNDTIMEO, original_send)

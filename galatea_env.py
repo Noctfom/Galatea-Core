@@ -113,11 +113,12 @@ class GalateaEnv:
     # 动态判断默认核心文件名
     default_core = './ocgcore.so' if sys.platform.startswith('linux') else './ocgcore.dll'
     
-    def __init__(self, dll_path=default_core, cdb_path='./cards.cdb', script_path='./script'):
+    def __init__(self, dll_path=default_core, cdb_path='./cards.cdb', script_path='./script', *, defer_scripts=False):
         # 路径标准化
         self.dll_path = os.path.abspath(dll_path)
         self.cdb_path = os.path.abspath(cdb_path)
         self.script_path = os.path.abspath(script_path)
+        self.auto_seed_rng = None
 
         # Windows DLL 加载优化
         if os.name == 'nt':
@@ -133,8 +134,10 @@ class GalateaEnv:
         # [核心修复] 内存保活容器
         # 这一步至关重要：C++ 的 load_script 假设 buffer 一直有效
         # 如果这里不存，Python GC 会回收内存，导致 C++ 读到垃圾 -> RETRY 死循环
-        self.script_buffers = {} 
-        self._preload_all_scripts()
+        self.script_buffers = {}
+        self._scripts_deferred = defer_scripts
+        if not defer_scripts:
+            self._preload_all_scripts()
         
         self.cb_script_reader = SCRIPT_READER_FUNC(self._on_read_script)
         reader = RULE_CARD_READER_FUNC if _card_data_layout(self.lib) is RuleCardData else CARD_READER_FUNC
@@ -361,14 +364,18 @@ class GalateaEnv:
             self.lib.end_duel(self.pduel)
             self.pduel = None
         
-        # 修复1：动态处理 Seed
+        # 主训练单独抽内核种子，保留自动洗牌及显式回放的原始牌序
         if seed is None:
-            duel_seed = int(time.time()) & 0xFFFFFFFF
+            duel_seed = (self.auto_seed_rng.getrandbits(32) if self.auto_seed_rng is not None
+                         else int(time.time()) & 0xFFFFFFFF)
             is_replay = False # AI 左右互搏模式
         else:
             duel_seed = seed
             is_replay = True  # 录像放映模式
             
+        if getattr(self, '_scripts_deferred', False):
+            self._preload_all_scripts()
+            self._scripts_deferred = False
         self.pduel = self.lib.create_duel(duel_seed)
         
         self.lib.set_player_info(self.pduel, 0, 8000, 5, 1)

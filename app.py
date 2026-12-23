@@ -326,7 +326,7 @@ def render_arena_deck_source(prefix, catalog, allow_follow=False):
 # ==========================================
 # 🚀 全局版本控制与智能探测器
 # ==========================================
-LOCAL_VERSION = "3.21.9"  # 当前本地版本号
+LOCAL_VERSION = "3.21.12"  # 当前本地版本号
 REMOTE_VERSION_URL = "https://raw.githubusercontent.com/Noctfom/Galatea-Core/main/version.txt"
 
 @st.cache_data(ttl=10800, show_spinner=False) # 缓存 3 小时，绝不拖慢用户启动速度
@@ -743,11 +743,16 @@ def render_training_runtime():
     if config:
         with st.expander(_("实际运行配置", "Effective runtime configuration"), expanded=not bool(collection)):
             network = config.get('network', {})
+            cpu = config.get('cpu_budget') or {}
             values = {
                 _('模型', 'Model'): config.get('model_prefix'), _('模型UUID', 'Model UUID'): config.get('model_id'),
                 _('接续来源', 'Resume source'): (config.get('resume_source') or {}).get('checkpoint_path', '—'),
                 _('网络宽度 / 头数 / 层数', 'Width / heads / layers'): ' / '.join(str(network.get(k, '—')) for k in ('d_model', 'n_heads', 'n_layers')),
                 _('设备', 'Device'): config.get('device'), 'Workers': config.get('workers'),
+                _('可用 CPU 预算', 'Available CPU budget'): cpu.get('available', '—'),
+                _('采集线程数（每个 Worker / 中央推理）', 'Threads per worker / central inference'):
+                    f"{cpu.get('worker', '—')} / {cpu.get('collection', '—')}",
+                _('合并与 PPO 的 CPU 线程数', 'CPU threads for merge and PPO'): cpu.get('policy', '—'),
                 _('采集目标步数', 'Target rollout steps'): config.get('rollout_steps'),
                 _('采集调度', 'Collection allocation'): _("有效样本配额" if quota_mode else "Worker概率", "Sample quotas" if quota_mode else "Worker probability"),
                 _('PPO小批次', 'PPO minibatch'): config.get('mini_batch_size'), _('Worker时间预算（秒）', 'Worker time budget (seconds)'): config.get('worker_timeout'),
@@ -1525,7 +1530,7 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
             t_workers = st.number_input(_("进程数 (CPU Workers)", "CPU Workers"), 
                                         value=st.session_state.ui_cache['t_workers'], min_value=1, 
                                         key="widget_t_workers", on_change=cache_val, args=('t_workers',),
-                                        help=_("同时开启几个后台 YGOPro 环境。不要超过 CPU 物理核心数！", "Number of parallel environment processes."))
+                                        help=_("同时运行的采集进程数。云机请参考实际运行配置里的可用 CPU，给中央推理留出余量。增加进程后若每秒实收样本反而减少，请调低此数值", "Parallel rollout processes. Check the available CPU budget in the runtime panel and leave room for central inference. Lower this number if more workers reduce collected samples per second."))
         with col_r2:
             t_batch = st.number_input(_("总经验池 (Batch Size)", "Batch Size"), 
                                     value=st.session_state.ui_cache['t_batch'], step=512, 
@@ -1534,7 +1539,7 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
             t_timeout = st.number_input(_("超时强杀 (Timeout/s)", "Collection Timeout"), 
                                         value=st.session_state.ui_cache['t_timeout'], step=10, 
                                         key="widget_t_timeout", on_change=cache_val, args=('t_timeout',),
-                                        help=_("采集等待上限（秒）。超时后按已保存的轨迹合并。总步数低于目标的 90% 或不足一个小批次时，训练会停止。频繁超时可增大此值或减小总经验池。", "Collection time limit in seconds. On timeout, saved chunks are merged. Training stops below 90% of the target or one full minibatch. Increase this limit or reduce Batch Size for frequent timeouts."))
+                                        help=_("最后一个 Worker 进程发起后统一计时（秒），包含环境初始化的剩余时间和 30 秒收尾。先就绪的 Worker 可提前采集。实收低于目标的 60% 或不足一个完整小批次时停止训练。经常欠额可调高此值或减小总经验池。", "The budget starts once the last worker process is launched. It includes any remaining initialization and 30 seconds to finish and save. Earlier workers can collect immediately. Training stops below 60% of the target or one full minibatch. For frequent shortfalls, increase this limit or reduce the rollout target."))
         with col_r3:
             t_mini = st.number_input(_("切片大小 (Mini Batch)", "Mini Batch"),
                                     value=st.session_state.ui_cache['t_mini'], step=64,

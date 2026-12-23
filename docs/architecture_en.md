@@ -864,10 +864,17 @@ Use the existing stage-timing switch and JSON reports:
 Reports are generated after collection and before PPO, so cumulative releases cover previous updates.
 The current release is printed before PPO and included in the next report.
 
-Collection timers and Worker deadlines use a monotonic clock so wall-clock corrections cannot distort
-them. `worker_timeout` bounds waiting after all Workers start; startup, reaping and merging are separate,
-so it is not a hard limit on the whole iteration. Investigate long stalls using phase timings and Trainer/
-Worker logs; TensorBoard total duration alone cannot identify a blocking operation.
+The Trainer checks CPU affinity and the tightest readable Linux CPU bandwidth limit at startup. It walks visible parent groups for [cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html) and [v1](https://docs.kernel.org/scheduler/sched-bwc.html). The integer budget uses the lowest visible limit, rounded down with a minimum of one. A missing quota means no limit was detected. Hidden parent limits and other tenants can still reduce actual throughput.
+
+During collection, divide this budget by the worker count plus one, with at least one thread and at most the initial PyTorch thread count. CPU training also caps the budget at physical cores. CUDA workers retain the previous logical-to-physical thread ratio as an additional ceiling. The parent and inference thread each set their own parallelism. Merge and PPO use the larger update budget. These limits apply to compute pools. Worker count stays as configured, and external opponents can use additional CPU.
+
+The diagnostic JSON includes `cpu_budget` and, when available, `cpu_quota_periods`. Compare `throttled` with `periods` for the limiting group during collection. These counts cover all tasks in that group. They do not measure time lost. Compare accepted steps per second and truncations with fewer workers if throttling is frequent.
+
+`worker_startup_seconds` lists each worker’s milestones in seconds from the parent launch call. `start_call` measures the return of that call, `entry` the start of the worker function, `environment_ready` the initial controller and Core setup, and `first_request` the first central inference request. Missing milestones are null. Worker startup overlaps, so these durations cannot be summed.
+
+Both schedulers use a monotonic clock. The server confirms binding and model readiness before worker launch. Workers can collect immediately and the parent handles new game requests between launches. The shared `worker_timeout` starts after the final process launch returns. Workers stop taking games with 30 seconds left and can use up to 15 of those seconds to reach a reliable truncation point before saving. Launch, reaping and merging take additional time. Quota estimates use task durations excluding initial environment load. Worker-seconds on the dashboard include that load.
+
+Each automatic training game draws a 32-bit engine seed from an independent source. Shuffling, seat selection and action sampling retain their existing random streams. Explicit replay seeds preserve the recorded deck order.
 
 Keep hardware, network, Workers and opponents consistent when comparing, and include accepted rollout
 steps per second. Graphs accelerate forward only; environment, CPU historical opponents, WindBot and

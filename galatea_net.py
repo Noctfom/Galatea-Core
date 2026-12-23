@@ -1615,8 +1615,7 @@ class GalateaNet(DeckCardFeatures, nn.Module):
             action_effect_vecs = self.final_slot_norm(action_effect_vecs)
             action_effect_vecs = action_effect_vecs * known_effects.unsqueeze(-1)
 
-        place_vecs_raw = self.place_embed(batch_dict['act_place']) # [B, 120, 5, 512]
-        place_vecs = place_vecs_raw.sum(dim=2)                     # [B, 120, 512]
+        place_vecs = self.place_embed(batch_dict['act_place']).sum(dim=2)
 
         # 动作协议 V2：显式融合响应语义、约束、隐藏目标代码与素材数值
         operation_vecs = self.action_operation_embed(
@@ -1648,9 +1647,11 @@ class GalateaNet(DeckCardFeatures, nn.Module):
             batch_dict['act_target_value'].to(torch.float32) / 255.0
         )
         # 代码与数量必须保持槽位关联，避免不同指示物分配在求和后再次折叠
-        target_semantic_vecs = (
-            (target_code_vecs + target_value_vecs) * self.place_weights
-        ).sum(dim=2)
+        # 五槽输入相加后即可释放局部引用，避免与加权结果同时占用显存
+        target_sum = target_code_vecs + target_value_vecs
+        del target_code_vecs, target_value_vecs
+        target_semantic_vecs = (target_sum * self.place_weights).sum(dim=2)
+        del target_sum
 
         # 终极双塔匹配机制 (Dual-Tower Matching)
         # 1. 意图塔 (Intent)：全局底蕴决定了ai想干什么

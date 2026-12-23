@@ -5,17 +5,18 @@ import sys
 
 import torch
 
-# 引入功能模块
-import run_self_play
-from trainer import PPOTrainer, resolve_training_device
-from model_versus import ModelArena
-from system_logger import setup_global_logger
-from checkpoint_utils import load_training_checkpoint
-from semantic_assets import DEFAULT_SEMANTIC_REPOSITORY_URL
-from training_lock import TrainerAlreadyRunningError, TrainerProcessLock
-from training_validation import resolve_training_target, resolve_league_weights
-from ppo_control import DEFAULT_GAE_LAMBDA, DEFAULT_PPO_EPOCHS, DEFAULT_TARGET_KL
-from update_tools import CARD_VOCAB_URL, MOCKA_CDB_URL
+# spawn 子进程只反序列化自己的任务，避免重复载入竞技场、训练器和 TensorBoard
+if __name__ != '__mp_main__':
+    import run_self_play
+    from trainer import PPOTrainer, resolve_training_device
+    from model_versus import ModelArena
+    from system_logger import setup_global_logger
+    from checkpoint_utils import load_training_checkpoint
+    from semantic_assets import DEFAULT_SEMANTIC_REPOSITORY_URL
+    from training_lock import TrainerAlreadyRunningError, TrainerProcessLock
+    from training_validation import resolve_training_target, resolve_league_weights
+    from ppo_control import DEFAULT_GAE_LAMBDA, DEFAULT_PPO_EPOCHS, DEFAULT_TARGET_KL
+    from update_tools import CARD_VOCAB_URL, MOCKA_CDB_URL
 
 # [必须] Windows多进程入口保护
 import torch.multiprocessing as mp
@@ -316,7 +317,7 @@ def main():
         choices=['auto', 'cpu', 'cuda'],
         help="训练主设备；Worker 始终使用 CPU (默认 auto)",
     )
-    train_parser.add_argument('--timeout', type=int, default=300, help='Worker 数据采集的最高容忍时间(秒)')
+    train_parser.add_argument('--timeout', type=int, default=300, help='全部 Worker 进程发起后统一计时，含 30 秒收尾，启动与合并另计')
     # 添加禁用编译的开关 (防止win/老旧环境报错)
     train_parser.add_argument('--no_compile', action='store_true', help='禁用 torch.compile (兼容性模式)')
 

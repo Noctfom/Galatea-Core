@@ -235,12 +235,12 @@ Galatea-Core's training parameters are divided into three tiers:
 | **Batch Size** | Steps per collection | 4096 | ⬆️ RAM (primary) |
 | **Mini Batch** | PPO update batch | 256-512 | VRAM in CUDA mode; RAM in CPU mode |
 | **Workers** | Parallel worker processes | 4 (by CPU cores) | ⬆️ RAM (primary) |
-| **Timeout** | Worker single-collection timeout | 300s | - |
+| **Timeout** | Shared budget after launching the last worker, including 30 seconds to finish and save | 300s | Above 30s |
 | **Training Device** | auto / cpu / cuda | auto | Controls central inference and PPO device |
 | **Export ONNX** | Synchronous historical-opponent export at checkpoints | As needed | Extra storage |
 | **Disable Compile** | Recommended on Windows | On | - |
 
-> 💡 **RAM/VRAM Tuning Rule**: `batch_size` and `workers` mainly consume RAM. In CUDA mode, `mini_batch` mainly consumes VRAM. Reduce workers for RAM pressure, reduce mini_batch or use `device=cpu` for VRAM pressure. Central batched inference is always enabled, and worker count should not exceed physical CPU cores.
+> 💡 **RAM/VRAM Tuning Rule**: `batch_size` and `workers` mainly consume RAM. In CUDA mode, `mini_batch` mainly consumes VRAM. Reduce workers for RAM pressure, reduce mini_batch or use `device=cpu` for VRAM pressure. Keep some CPU time available for central inference. Check the CPU budget in the effective runtime configuration, then compare accepted samples per second and truncations across worker counts.
 
 ### Recommended Configurations
 
@@ -322,7 +322,9 @@ self-play. At zero RuleBot share, one valid RuleBot game is still added with all
 
 **Collection and recovery**
 
-Both allocation modes require at least 90% of the rollout target and one full minibatch after merging. A 65,536-step target with a 512-step minibatch requires 58,983 accepted steps. Individual sources may fall short, and complete games can exceed their targets.
+Both allocation modes aim for the full rollout target. After merging, the accepted count must reach at least 60% of the target rounded up and cover one full minibatch. A 65,536-step target with a 512-step minibatch requires 39,322 steps. If 56,340 steps arrive, PPO receives 56,340 and the global step count advances by that amount. Individual sources may fall short and complete games can exceed quotas. Check the actual source mix and truncation rate if shortfalls persist.
+
+Both schedulers let workers start collecting as soon as they are ready. With `timeout=400`, workers have 370 seconds after the last launch for remaining initialization and collection. They then stop starting games, allow up to 15 seconds to reach a reliable truncation point and save committed samples. Workers that finish early can exit immediately. Process launch, reaping and merging take additional time.
 
 Before workers start, the trainer estimates disk space for the target number of rollout rows. Allow extra space in the working directory for complete games, file metadata and logs, plus room for checkpoints in the model directory. If space is insufficient, a chunk fails to save or merge, or too few rows arrive, training stops before updating or saving that iteration. Check free space and worker logs. For frequent timeouts, increase `timeout` or reduce `batch_size`, then resume from the last successful checkpoint.
 

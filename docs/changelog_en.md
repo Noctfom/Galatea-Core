@@ -4,6 +4,25 @@
 
 ---
 
+## [v3.21.12] - 2026-12-23
+
+- Size CPU pools using process affinity and visible cgroup limits. Show the budget under effective runtime configuration and record throttling counters when available
+- Configure central inference in its own thread, limit worker math libraries during startup and turn off idle spinning in historical ONNX sessions
+- Defer Trainer Lua preload until its first duel, reuse serialized ONNX bytes for validation and remove redundant per-decision CPU tensor conversions
+
+## [v3.21.11] - 2026-12-23
+
+- Ready workers can collect and request more games during launch. Idle workers defer environment loading until they get a task
+- Both schedulers use the same cutoff and reserve 30 seconds to finish and save. Quotas use task duration and each collection has its own rollout files
+- Report central server startup errors, notify pending workers of failed batches and reduce batch waits as workers finish
+- Draw an independent 32-bit engine seed per training game while preserving automatic shuffling and explicit replay order
+
+## [v3.21.10] - 2026-12-23
+
+- Workers receive only their own inference slots. WindBot workers read the shared configuration on first use each iteration
+- The action head releases large intermediate tensors earlier during PPO without changing parameter shapes or observation fields
+- Both allocation modes keep the full collection target. The minimum for updating drops from 90% to 60%, with at least one full minibatch required. Rollout write or merge failures still stop training
+
 ## [v3.21.9] - 2026-12-23
 
 - Run deck semantic projection and opening, remaining and per-card deck encoding in FP32 under mixed precision. This reduces batch-size sensitivity without changing model parameters, observation fields or checkpoint format
