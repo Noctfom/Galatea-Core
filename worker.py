@@ -10,7 +10,6 @@ import numpy as np
 import time
 import random
 import os
-import gc
 import json
 import math
 import struct
@@ -29,6 +28,7 @@ from action_candidates import (
     build_action_state_key,
     build_macro_action_pool,
     can_skip_place_prepass,
+    can_skip_historical_prepass,
 )
 from auxiliary_targets import (
     allocate_auxiliary_target_columns,
@@ -154,6 +154,26 @@ def get_worker_process_memory_status():
         getattr(memory_info, "pagefile", memory_info.rss),
     )
     return int(memory_info.rss), int(private_bytes)
+
+
+class WorkerObservationBuffer:
+    """一块轨迹对应一组视图，共享槽始终由当前 Worker 独占写入"""
+
+    def __init__(self, shared, columns):
+        # 编码器自带单行批次维，提前匹配目标形状，省去每步逐字段 squeeze
+        self._fields = tuple((name, slot.unsqueeze(0)) for name, slot in shared.items())
+        self._actions = tuple(pair for pair in self._fields if pair[0].startswith('act_'))
+        # 两端均为 CPU 张量，视图只建立一次，写入时仍将数据复制到独立轨迹
+        self._rows = tuple((column.numpy(), shared[name].numpy()) for name, column in columns.items())
+
+    def publish(self, observation, *, actions_only=False):
+        for name, slot in self._actions if actions_only else self._fields:
+            slot.copy_(observation[name])
+
+    def record(self, index):
+        # 中央推理只读输入，收到本次响应后、下次写槽前保存最终观测
+        for column, slot in self._rows:
+            column[index] = slot
 
 
 def build_ort_inputs(session, tensor_dict):
@@ -386,6 +406,30 @@ def ensure_historical_pytorch_fallback(opponent_agent, opp_config):
         raise RuntimeError(f"无法加载历史对手检查点: {opp_config.get('path')}")
     return opponent_agent
 
+
+@torch.no_grad()
+def sample_historical_action(tensor_dict, agent, session, run_onnx, ledger):
+    """只采样历史席的最终动作，保留与原分布相同形状的 CPU 抽样"""
+    mask = tensor_dict['act_mask'].reshape(-1)
+    if torch.count_nonzero(mask).item() == 1:
+        # 重试屏蔽后也可能只剩一个槽，未消费的局面缓存不能带入下一次询问
+        if isinstance(session, HistoricalOnnxSession):
+            session.cache = None
+        ledger['hist_single_actions'] = ledger.get('hist_single_actions', 0) + 1
+        return torch.multinomial(mask.float().view(1, -1), 1, replacement=True).reshape(())
+
+    ledger['hist_policy_forwards'] = ledger.get('hist_policy_forwards', 0) + 1
+    outputs = run_onnx(tensor_dict, 'pass2')
+    if outputs is not None:
+        logits = torch.tensor(outputs[0]).squeeze(0)
+        logits[~mask] = -65000.0
+    else:
+        # ONNX 运行失败时回调已载入原模型，历史席无需计算训练用的对数概率和熵
+        inputs = {k: v.detach().to(agent.device) for k, v in tensor_dict.items()}
+        logits = agent.net(inputs)[0]
+    return torch.distributions.Categorical(logits=logits).sample().reshape(()).cpu()
+
+
 def log_fatal_crash(worker_id, source, msg_type, resp, exc, valid_actions=None):
     """独立的跨进程安全黑匣子：只写入专用文件，绝不干涉主进程日志"""
     import datetime
@@ -445,7 +489,7 @@ class EpisodeOpeningCondition:
         if (result.dtype != torch.float32 or result.shape != self.slot.shape
                 or result[0].item() != 1 or not torch.isfinite(result).all()):
             raise InferenceProtocolError('invalid opponent opening style result')
-        # 请求函数已按响应号复制独立快照，后续清空共享槽不影响这一局
+        # 请求函数已按响应号复制独立快照，后续开局回复不影响这一局
         self.override = result.unsqueeze(0)
 
     def apply(self, observation, learner):
@@ -798,7 +842,13 @@ def worker_process(
         deck_records = []
         windbot_records = []
         windbot_config = None
-        opening_slot = shared_buffers[worker_id].get('opponent_opening_override')
+        # 开局回复和决策结果分区，观测输入始终由本 Worker 写入
+        decision_slot = shared_outputs[worker_id][:4] if shared_outputs is not None else None
+        opening_slot = None
+        if 'opponent_opening_override' in shared_buffers[worker_id]:
+            opening_slot = shared_outputs[worker_id][4:]
+            if opening_slot.shape != shared_buffers[worker_id]['opponent_opening_override'].shape:
+                raise RuntimeError('开局回复区大小不匹配，请同时更新 Trainer 和 Worker 后重启训练进程')
         opening_stats = {} if opening_slot is not None else None
         reset_failures = 0
         deck_profile_registry = DeckProfileRegistry()
@@ -831,7 +881,7 @@ def worker_process(
 
             return columns
 
-        columns = None
+        columns = observation_buffer = None
         chunk_index = 0
         if collection_tasks is not None:
             task_client = CollectionTaskClient(collection_tasks, None if opp_config.get('_quota_idle') else opp_config, telemetry,
@@ -839,7 +889,7 @@ def worker_process(
 
         def flush_chunk():
             """只保存完整提交区，已写出的块不受后续任务失败影响"""
-            nonlocal columns, rollout_cursor, deck_profile_registry, opponent_decks, chunk_index, exit_code
+            nonlocal columns, observation_buffer, rollout_cursor, deck_profile_registry, opponent_decks, chunk_index, exit_code
             nonlocal stats, episode_rewards, episode_lens, deck_records, windbot_records, opening_stats
             steps = rollout_cursor.committed_pos
             if telemetry.ledger is not None:
@@ -868,7 +918,7 @@ def worker_process(
                 raise
             if profile is not None:
                 profile['writes'] += 1
-            columns = None
+            columns = observation_buffer = None
             if task_client is not None:
                 task_client.mark_saved()
             chunk_index += 1
@@ -918,6 +968,7 @@ def worker_process(
             # 确认有下一局才分配轨迹池，空闲或刚写完最后一块的 Worker 无需再申请
             if columns is None:
                 columns = allocate_columns()
+                observation_buffer = WorkerObservationBuffer(shared_buffers[worker_id], columns['obs'])
 
             perf_ledger = {
                 'steps': 0,
@@ -1158,11 +1209,9 @@ def worker_process(
                                 perf_ledger['t_encoder'] += time.monotonic() - t_start
                                 t_start = time.monotonic()
                                 profile_fill_start = time.perf_counter_ns() if inference_profile else 0
-                                for name, value in observation.items():
-                                    if name in shared_buffers[worker_id]:
-                                        shared_buffers[worker_id][name].copy_(value.squeeze(0))
+                                observation_buffer.publish(observation)
                                 bootstrap_value = float(request_central_result(
-                                    shared_outputs[worker_id], 'Bootstrap',
+                                    decision_slot, 'Bootstrap',
                                     time.perf_counter_ns() - profile_fill_start if inference_profile else 0,
                                     value_only=True,
                                 )[2].item())
@@ -1291,12 +1340,16 @@ def worker_process(
                                 # [前置意图感知] 先问问网络喜欢哪张卡
                                 base_actions = list(brain.current_valid_actions)
                                 probs = np.ones(len(base_actions), dtype=np.float64)
-                                if can_skip_place_prepass(msg):
-                                    # 单格询问直接编码最终候选，历史席清掉未被前一询问消费的临时局面
-                                    local_history = not is_training_agent and opp_type == 'hist'
+                                local_history = not is_training_agent and opp_type == 'hist'
+                                single_place = can_skip_place_prepass(msg)
+                                if single_place or (local_history and can_skip_historical_prepass(msg)):
+                                    # 历史席直接编码最终候选时不能复用前一次询问的局面
                                     if local_history and isinstance(ort_session_p1, HistoricalOnnxSession):
                                         ort_session_p1.cache = None
-                                    counter = 'place_skips_local' if local_history else 'place_skips_central'
+                                    if single_place:
+                                        counter = 'place_skips_local' if local_history else 'place_skips_central'
+                                    else:
+                                        counter = 'hist_prepass_skips'
                                     perf_ledger[counter] = perf_ledger.get(counter, 0) + 1
                                 else:
                                     try:
@@ -1314,17 +1367,15 @@ def worker_process(
                                             and episode_opp_config["type"] == "self"
                                         ):
                                             profile_fill_start = time.perf_counter_ns() if inference_profile else 0
-                                            for k, v in dict_pass1.items():
-                                                if k in shared_buffers[worker_id]:
-                                                    shared_buffers[worker_id][k].copy_(v.squeeze(0))
+                                            observation_buffer.publish(dict_pass1)
 
                                             # 只取响应号和共享完成号一致的本次预打分
                                             raw_logits = request_central_result(
                                                 shared_logits[worker_id],
                                                 "Pass1",
                                                 time.perf_counter_ns() - profile_fill_start if inference_profile else 0,
-                                            ).numpy()
-                                            probs = torch.softmax(torch.tensor(raw_logits), dim=-1).numpy()
+                                            )
+                                            probs = torch.softmax(raw_logits, dim=-1).numpy()
                                             perf_ledger['t_central'] += (time.monotonic() - t_infer_p1)
 
                                         # 历史对手在本地推理，优先采用已挂载的 ONNX
@@ -1359,11 +1410,10 @@ def worker_process(
 
                                 perf_ledger['t_rule_bot'] += (time.monotonic() - t_rule_anchor) # 计时器4
 
-                                # 宏动作中的 locs 是引擎原始位置，必须重新生成快照映射为实体索引。
+                                # 尚未推进内核，按本次快照重新投影宏动作，重试仍从完整校准开始
                                 brain.current_valid_actions = current_macro_pool
                                 t_macro_snapshot = time.monotonic()
-                                # 同一询问内只改了动作池，沿用刚校准的场面，避免重复查询每个卡位
-                                current_snap = brain.get_snapshot()
+                                brain.refresh_snapshot_actions(current_snap)
                                 perf_ledger['t_cpp_env'] += (time.monotonic() - t_macro_snapshot)
                             else:
                                 brain.current_valid_actions = current_macro_pool
@@ -1451,12 +1501,11 @@ def worker_process(
                             ):
                                 t_zmq_anchor = time.monotonic()
                                 profile_fill_start = time.perf_counter_ns() if inference_profile else 0
-                                for k, v in tensor_dict.items():
-                                    if k in shared_buffers[worker_id]:
-                                        shared_buffers[worker_id][k].copy_(v.squeeze(0))
+                                # 只有本次询问的中央预打分已成功返回时，才复用同一席位的场面
+                                observation_buffer.publish(tensor_dict, actions_only=same_prompt_inputs is not None)
                                 # 只在响应号和共享完成号一致时取得当前动作结果快照。
                                 res_array = request_central_result(
-                                    shared_outputs[worker_id],
+                                    decision_slot,
                                     "Pass2",
                                     time.perf_counter_ns() - profile_fill_start if inference_profile else 0,
                                 ).numpy()
@@ -1471,29 +1520,9 @@ def worker_process(
                             # 历史老模型独立推演流
                             else:
                                 t_p1_anchor = time.monotonic()
-                                with torch.no_grad():
-                                    ort_outs = run_historical_onnx(tensor_dict, 'pass2')
-                                    if ort_outs is not None:
-                                        action_logits = torch.tensor(ort_outs[0]).squeeze(0)
-                                        value = torch.tensor(ort_outs[1]).squeeze(0)
-                                        
-                                        # 严格在局部执行非法动作遮罩隔离
-                                        act_mask_tensor = tensor_dict['act_mask'].squeeze(0)
-                                        action_logits[~act_mask_tensor] = -65000.0
-                                        
-                                        dist = torch.distributions.Categorical(logits=action_logits)
-                                        action_idx = dist.sample()
-                                        log_prob = dist.log_prob(action_idx)
-                                    else:
-                                        infer_dict = {k: v.detach().to(current_agent.device) for k, v in tensor_dict.items()}
-                                        action_idx, log_prob, _, value, _ = current_agent.get_action_and_value_from_tensor(infer_dict, current_snap.valid_actions)
-                                        action_idx = action_idx.squeeze(0)
-                                        log_prob = log_prob.squeeze(0)
-                                        value = value.squeeze(0)
-                                
-                                action_idx = action_idx.detach().cpu()
-                                log_prob = log_prob.detach().cpu()
-                                value = value.detach().cpu()
+                                action_idx = sample_historical_action(
+                                    tensor_dict, current_agent, ort_session_p1, run_historical_onnx, perf_ledger
+                                )
                                 
                                 perf_ledger['t_local_opponent'] += (time.monotonic() - t_p1_anchor) # 历史对手可位于任意物理席位
 
@@ -1578,10 +1607,7 @@ def worker_process(
                                 columns['deck_profile_index'][write_index] = (
                                     episode_deck_profile_index
                                 )
-                                for k, v in tensor_dict.items():
-                                    if is_deck_static_observation(k):
-                                        continue
-                                    columns['obs'][k][write_index] = v.squeeze(0)
+                                observation_buffer.record(write_index)
 
                                 # game_buffer 极速瘦身：只存最轻量的 Python 原生数字！
                                 game_buffer[player].append({
@@ -1939,8 +1965,8 @@ def worker_process(
         # [内存安全清理] 显式释放所有大型张量，防止 Windows 内存泄漏
         # =========================================================================
         try:
-            # 释放轨迹列
-            columns = None
+            # 释放轨迹列及其视图
+            columns = observation_buffer = None
 
             # 释放局内缓存
             if 'game_buffer' in dir() and game_buffer is not None:
@@ -1955,9 +1981,6 @@ def worker_process(
                 agent = None
             if 'opp_agent' in dir() and opp_agent is not None:
                 opp_agent = None
-            
-            # 强制垃圾回收
-            gc.collect()
             
         except Exception as cleanup_err:
             print(f"⚠️ [Worker {worker_id}] 内存清理时发生异常 (已忽略): {cleanup_err}")
@@ -1974,6 +1997,7 @@ def worker_process(
         
         if task_client is not None:
             task_client.close()
+        # 此进程即将退出，显式关闭资源后交由系统回收地址空间
         opponent_cache.clear()
         telemetry.finish()
         if not exit_code:

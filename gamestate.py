@@ -2710,8 +2710,43 @@ class DuelState:
                         target.relation_types.append(inverse_pair[0])
                         target.relation_indices.append(inverse_pair[1])
 
-        # --- [核心步骤] 匹配 Action 指针 ---
-        # 把 Action 里的 "Loc数值" 翻译成 "实体列表第几项"
+        snap = GameSnapshot(
+            global_data=global_feat,
+            entities=entities,
+            loop_public_progress=self.loop_public_progress,
+            turn_activations=self.turn_activations.copy(),
+            public_chain_facts=self.public_chain_facts,
+            valid_actions=self._snapshot_actions(loc_to_idx_map),
+            p0_deck_codes=self.p0_deck.copy(),
+            p0_extra_codes=self.p0_extra.copy(),
+            p1_deck_codes=self.p1_deck.copy(),
+            p1_extra_codes=self.p1_extra.copy(),
+            p0_initial_deck_codes=self.p0_initial_deck.copy(),
+            p0_initial_extra_codes=self.p0_initial_extra.copy(),
+            p1_initial_deck_codes=self.p1_initial_deck.copy(),
+            p1_initial_extra_codes=self.p1_initial_extra.copy(),
+        )
+        # 动态外挂连锁堆栈
+        snap.chain_stack = deepcopy(self.chain_stack)
+        snap.resolving_chain_index = self.resolving_chain_index
+        snap.recent_chain_targets = deepcopy(self.recent_chain_targets)
+        snap.history_stack = self.history_stack.copy()
+        snap.transition_history = self.transition_recorder.snapshot()
+        snap._history_scope = self.transition_recorder.history_scope
+        validate_transition_history(snap.transition_history)
+        snap.opponent_hand_memory = self.public_observation.hand_snapshot()
+        snap.public_hints, snap.known_deck_cards, snap.public_state_flags = self.public_observation.snapshot()
+        snap.prompt_context = self._snapshot_prompt_context()
+        return snap
+
+    def refresh_snapshot_actions(self, snapshot):
+        """同一询问只替换候选时，用本次快照的原始实体位置重新投影动作"""
+        positions = {(entity.owner, entity.location, entity.sequence): index
+                     for index, entity in enumerate(snapshot.entities)}
+        snapshot.valid_actions = self._snapshot_actions(positions)
+
+    def _snapshot_actions(self, loc_to_idx_map):
+        """按当前决策席投影候选身份，将内核位置转换为未重排的实体索引"""
         final_actions = []
         # 同一快照中多个组合或撤选动作会重复引用同一物理素材
         selection_code = (cache(self.selection_candidate_code)
@@ -2731,58 +2766,24 @@ class DuelState:
 
             if selection_code is not None and new_act.action_type == self._transition_prompt_type:
                 self._project_selection_action(new_act, self.decision_player, new_act.action_type, selection_code)
-            
-            # 2. 单目标指针映射 (绝对不能删！防止 GPU 越界 NaN 的核心)
+
+            # 未找到宿主时沿用无实体标志，避免位置值直接进入模型
             if new_act.target_entity_idx >= 0 and new_act.index != -1:
                 c, l, s, _ = LocationInfo.decode(new_act.target_entity_idx)
-                if (c, l, s) in loc_to_idx_map:
-                    new_act.target_entity_idx = loc_to_idx_map[(c, l, s)]
-                else:
-                    new_act.target_entity_idx = -1
+                new_act.target_entity_idx = loc_to_idx_map.get((c, l, s), -1)
             else:
                 new_act.target_entity_idx = -1
 
-            # 3. 宏动作多重靶点映射及字节继承
+            # 宏动作保留原始应答，单独映射每个素材的指针
             if act.macro_targets is not None:
                 new_act.macro_targets = []
                 for m_loc in act.macro_targets:
                     c, l, s, _ = LocationInfo.decode(m_loc)
-                    if (c, l, s) in loc_to_idx_map:
-                        new_act.macro_targets.append(loc_to_idx_map[(c, l, s)])
-                    else:
-                        new_act.macro_targets.append(-1)
+                    new_act.macro_targets.append(loc_to_idx_map.get((c, l, s), -1))
 
             final_actions.append(new_act)
+        return final_actions
 
-        # 用一个临时变量接住
-        snap = GameSnapshot(
-            global_data=global_feat,
-            entities=entities,
-            loop_public_progress=self.loop_public_progress,
-            turn_activations=self.turn_activations.copy(),
-            public_chain_facts=self.public_chain_facts,
-            valid_actions=final_actions,
-            p0_deck_codes=self.p0_deck.copy(),
-            p0_extra_codes=self.p0_extra.copy(),
-            p1_deck_codes=self.p1_deck.copy(),
-            p1_extra_codes=self.p1_extra.copy(),
-            p0_initial_deck_codes=self.p0_initial_deck.copy(),
-            p0_initial_extra_codes=self.p0_initial_extra.copy(),
-            p1_initial_deck_codes=self.p1_initial_deck.copy(),
-            p1_initial_extra_codes=self.p1_initial_extra.copy(),
-        )
-        # 动态外挂连锁堆栈
-        snap.chain_stack = deepcopy(self.chain_stack)
-        snap.resolving_chain_index = self.resolving_chain_index
-        snap.recent_chain_targets = deepcopy(self.recent_chain_targets)
-        snap.history_stack = self.history_stack.copy()
-        snap.transition_history = self.transition_recorder.snapshot()
-        validate_transition_history(snap.transition_history)
-        snap.opponent_hand_memory = self.public_observation.hand_snapshot()
-        snap.public_hints, snap.known_deck_cards, snap.public_state_flags = self.public_observation.snapshot()
-        snap.prompt_context = self._snapshot_prompt_context()
-        return snap
-    
     def sync_active_field(self, env):
         """用公开 Core 查询校准场、手牌、墓地和除外区的动态状态"""
         self._chain_target_queried_zones = set()

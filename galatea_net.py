@@ -992,10 +992,11 @@ class GalateaNet(DeckCardFeatures, nn.Module):
         # 【核心】：构建 Padding Mask，屏蔽全 0 的无效效果槽
         key_padding_mask = ~safe_semantic_slots # PyTorch中True代表忽略
 
-        attn_out, _ = self.slot_attention(
+        attn_out = self.slot_attention(
             query, slot_v_flat, slot_v_flat, 
-            key_padding_mask=key_padding_mask
-        )
+            # 保留原注意力计算路径，省去无人使用的跨头权重平均
+            key_padding_mask=key_padding_mask, average_attn_weights=False,
+        )[0]
         
         card_sem_v = self.final_slot_norm(attn_out.view(B, N, D))
         card_sem_v = card_sem_v.masked_fill(
@@ -1580,7 +1581,6 @@ class GalateaNet(DeckCardFeatures, nn.Module):
         act_code_vecs = self.card_embed(batch_dict['act_code'])
 
         # 通过实体指针和精确 Lua 槽位取出本次动作对应的代码语义；未知绑定保持零向量
-        action_effect_vecs = torch.zeros_like(act_code_vecs)
         if x_sem_slots is not None:
             effect_slot_ids = batch_dict['act_effect_slot'].long()
             source_entity_ids = act_card_idx[..., 0].long()
@@ -1614,6 +1614,8 @@ class GalateaNet(DeckCardFeatures, nn.Module):
             action_effect_vecs = _gather_rows(flat_slots, flat_effect_ids)
             action_effect_vecs = self.final_slot_norm(action_effect_vecs)
             action_effect_vecs = action_effect_vecs * known_effects.unsqueeze(-1)
+        else:
+            action_effect_vecs = torch.zeros_like(act_code_vecs)
 
         place_vecs = self.place_embed(batch_dict['act_place']).sum(dim=2)
 

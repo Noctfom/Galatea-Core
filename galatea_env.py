@@ -10,7 +10,7 @@ import time
 import random
 import sys
 import weakref
-from functools import cached_property
+from functools import cached_property, lru_cache
 
 from card_reader import original_script_code
 from core_query import PUBLIC_CARD_QUERY_FLAGS, parse_legacy_card_query
@@ -45,6 +45,24 @@ def _copy_ctypes_bytes(buffer, length):
             f"ctypes buffer length {normalized_length} is outside 0..{size}"
         )
     return ctypes.string_at(ctypes.addressof(buffer), normalized_length)
+
+
+def _decode_card_state(payload):
+    """将内核单卡报文转换为场面校准使用的字段"""
+    result = parse_legacy_card_query(payload)
+    result['code'] &= 0x7FFFFFFF
+    result['pos'] = result['position']
+    result['owner'] = result['controller']
+    result['current_atk'] = max(0, result['current_atk'])
+    result['current_def'] = max(0, result['current_def'])
+    result['base_atk'] = max(0, result['base_atk'])
+    result['base_def'] = max(0, result['base_def'])
+    # 兼容现有场面字段，查询返回时为素材列表分别复制副本
+    result['overlays'] = result['overlay_codes']
+    result['counters'] = result['counter_count']
+    result['is_equipped'] = False
+    return result
+
 
 def _init_card_cache():
     global _GLOBAL_CACHE_INIT, _GLOBAL_CARD_CACHE
@@ -288,6 +306,11 @@ class GalateaEnv:
             traceback.print_exc()
             return 0
 
+    @cached_property
+    def _decode_query(self):
+        # 只在当前对局内按完整报文内容复用，查询到的新字节一律重新解析
+        return lru_cache(maxsize=128)(_decode_card_state)
+
     def query_card_state(self, player_id, location, sequence):
         """通过公开旧版 query_card 读取一张卡的标准动态状态"""
         length = self.lib.query_card(
@@ -302,20 +325,11 @@ class GalateaEnv:
         if length <= 8:
             return None
         try:
-            result = parse_legacy_card_query(
-                _copy_ctypes_bytes(self.query_buf, length)
-            )
-            result['code'] &= 0x7FFFFFFF
-            result['pos'] = result['position']
-            result['owner'] = result['controller']
-            result['current_atk'] = max(0, result['current_atk'])
-            result['current_def'] = max(0, result['current_def'])
-            result['base_atk'] = max(0, result['base_atk'])
-            result['base_def'] = max(0, result['base_def'])
-            # 保留旧字段名供现有状态机平滑接线。
-            result['overlays'] = list(result['overlay_codes'])
-            result['counters'] = result['counter_count']
-            result['is_equipped'] = False
+            raw = _copy_ctypes_bytes(self.query_buf, length)
+            result = self._decode_query(raw).copy()
+            # 目标、素材与指示物会被状态机修改，连同旧接口的素材副本逐次隔离
+            for name in ('target_locations', 'overlay_codes', 'overlays', 'counter_items'):
+                result[name] = result[name].copy()
             self.query_card_success_count += 1
             return result
         except Exception as e:
@@ -349,6 +363,7 @@ class GalateaEnv:
 
     def _close_duel(self):
         """内部清理函数"""
+        self.__dict__.pop('_decode_query', None)
         if hasattr(self, 'pduel') and self.pduel is not None:
             try:
                 # 显式通知 ocgcore 销毁这个决斗实例

@@ -268,7 +268,7 @@ KL 衡量策略改变的幅度，不衡量改变后的优劣；低 KL 可能表�
 | `PPO_Update/Approx_KL_Max` | 上述序列最大值，包括触发停止的小批 | 超过 0.03 正是可能触发停止的记录；不是保护自动失效 |
 | `PPO_Update/Clip_Fraction_P50` | 各小批 clip fraction 的中位数 | 与 Train 的单点不必相同 |
 | `PPO_Update/Clip_Fraction_P95` | 各小批 clip fraction 的第 95 百分位 | 不代表 95% 样本被截断 |
-| `PPO_Update/Nonfinite_Batches` | 审计发现非有限 KL/clip/loss、或 FP16 scaler 跳步的计数 | 长期非零需查明；零只说明这些检查未命中，不是覆盖所有异常/内存问题 |
+| `PPO_Update/Nonfinite_Batches` | KL、裁剪比例、损失或任一组梯度范数出现非有限值，或 FP16 缩放器跳过更新的小批数 | 理想值为 0。偶发时对照实际更新次数，连续上升时排查数值稳定性。有限 KL 超阈值导致的正常早停单独统计 |
 
 ### 为什么 KL_Max 超过阈值，而训练仍然正常？
 
@@ -317,11 +317,14 @@ KL 衡量策略改变的幅度，不衡量改变后的优劣；低 KL 可能表�
 Worker会分别累计完整终局与可信截断。实时面板在合并前显示**Worker已提交**数量，合并后显示
 最终有效数量；进程丢失文件时两者可能不同。单局审计的`steps`包含双方模型交互，不能替代这里的
 训练行数。细分CPU/中央推理/WindBot计时沿用原账本，在对局收尾时更新，额外启动/保存时间只进入占用秒。
-配额模式根据逐局有效样本/任务耗时的平滑估计分配并发，面板中的每Worker秒样本使用包含启动、空闲等待和收尾的完整占用口径，两者不能直接当成同一个分母。新进程重新估计吞吐，不从检查点恢复旧机器速度。概率模式保持原分配方式。
+配额调度按逐局任务耗时估算各来源的样本速度和平均局长。重启后从本机采集重新估计。状态面板主表扣除领局等待，仍包含启动和写盘。原始占用见耗时明细与 TensorBoard 的 `Worker_Seconds`。跨版本比较请使用相同口径。
 
 在 **文本（Text）** 的 `Performance_Details/Collection` 查看每轮汇总。对照独立推理报告前，先核对运行标识 `run_id`、轮次 `iteration` 和实收步数 `accepted_rollout_steps`。
 
 - 在实收步数相近的轮次比较 `sources`。`t_central` 上升可能包含排队和自对局双侧推理。历史对手另看 `t_local_opponent` 与 `t_pass1_cpu`。各时间按并行进程相加。`place_skips_central` 和 `place_skips_local` 统计中央与历史席省去的单格预打分次数，含中途回滚对局已经完成的工作。
+- 在 `sources.hist` 查看历史席。用 `hist_single_actions` 除以它与 `hist_policy_forwards` 的和，得到只剩一个合法动作而免去最终前向的比例。`hist_prepass_skips` 单列单格以外省掉的预打分。同一次询问可能同时省掉两遍，不能把两个比例相加。计数包含回滚前已发生的工作。
+- `onnx_full` 是完整图调用数，`onnx_reused` 是复用本询问局面只运行动作子图的次数。`onnx_changed` 和 `onnx_disabled` 分别表示输入变化引起重算和复用停用。这四项只统计支持拆分的历史 ONNX 会话。原来若已复用局面，省掉预打分后最终评分可能改跑完整图。比较历史席开销时，先把两项 CPU 推理秒数相加，再除以相同来源的实收样本数。
+- 配额模式下，`quota.reservation_capacity` 表示调度时允许在途和已提交样本合计预留的最大行数，`quota.merge_capacity` 表示本轮 CPU 合并池可容纳的行数。前者可以大于后者。核对实收要看 `accepted_rollout_steps`。如果末次待命下降但实收超额增加，请同时比较每秒实收和 PPO 更新次数。
 - `batch_wait_ms` 是取完队列后整批共用的补等预算。若中央往返缩短，同时检查平均批量和每秒实收样本。批量变小可能抵消等待减少的收益。
 - 配额模式下，`sources` 中的 `task_wait_seconds` 汇总领局等待，`final_wait_seconds` 是其中已确认停止或到期的最后一次等待。等待按上一个来源归类，初始空闲暂记自对局。某来源末次等待长，可能只是它先完成任务。各 Worker 并行等待，秒数相加可以超过整轮耗时。
 - `active_worker_seconds` 从原占用中扣除领局等待一次，保留初始化、对局及写盘。`steps_per_active_worker_second` 用实收样本除以该时间，分母为零时留空。若原吞吐下降、扣除等待后稳定且末次待命增加，先排查最后完成的来源。若两种吞吐一起下降，再对照编码、推理和对手耗时。概率模式没有领局等待。

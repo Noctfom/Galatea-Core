@@ -57,7 +57,8 @@ from galatea_env import GalateaEnv
 from worker import ROLLOUT_WRITE_FAILED, worker_process
 from rollout_cursor import (
     COLLECTION_SOURCES, COLLECTION_SLOT_SIZE, ROLLOUT_DRAIN_SECONDS,
-    summarize_collection_slots, accepted_source_steps, SampleQuotaScheduler, saved_collection_counts, read_worker_profile,
+    summarize_collection_slots, accepted_source_steps, SampleQuotaScheduler, saved_collection_counts,
+    read_worker_profile, rollout_chunk_counts,
 )
 from ai_bot import AiBot
 from data_types import (
@@ -849,6 +850,15 @@ def training_autocast(device, amp_dtype):
     return nullcontext()
 
 
+def _sample_central_actions(logits):
+    """保留分布校验和原抽样顺序，从同一分布取回选中动作的对数概率"""
+    distribution = torch.distributions.Categorical(logits=logits)
+    actions = distribution.sample()
+    # 索引由本分布刚刚生成，无需再次校验并等待 GPU 回传布尔值
+    log_probs = distribution.logits.gather(-1, actions.unsqueeze(-1)).squeeze(-1)
+    return actions, log_probs
+
+
 @torch.no_grad()
 def central_inference_results(network, observation, device, amp_dtype, graph_runner, measurement, return_logits,
                               *, value_only_rows=()):
@@ -878,9 +888,8 @@ def central_inference_results(network, observation, device, amp_dtype, graph_run
                 measurement.mark('forwarded')
             # 截断取值不采样动作，也不消耗采样随机数或创建动作图缓存
             if action_rows:
-                distribution = torch.distributions.Categorical(logits=scores)
-                actions = distribution.sample()
-                results[action_index] = torch.stack((actions.float(), distribution.log_prob(actions).float(),
+                actions, log_probs = _sample_central_actions(scores)
+                results[action_index] = torch.stack((actions.float(), log_probs.float(),
                                                      values.reshape(-1).float()), dim=1)
         if measurement is not None:
             measurement.mark('sampled')
@@ -893,9 +902,7 @@ def central_inference_results(network, observation, device, amp_dtype, graph_run
         if measurement is not None:
             measurement.forward_execution = graph_runner.last_execution if graph_runner is not None else 'eager'
             measurement.mark('forwarded')
-        distribution = torch.distributions.Categorical(logits=logits)
-        actions = distribution.sample()
-        log_probs = distribution.log_prob(actions)
+        actions, log_probs = _sample_central_actions(logits)
     if measurement is not None:
         measurement.mark('sampled')
     results = torch.stack((actions.float(), log_probs.float(), values.reshape(-1).float()), dim=1)
@@ -1663,8 +1670,10 @@ class PPOTrainer:
                     buf[k] = t
                 self.shared_buffers.append(buf)
             
-            # 输出槽 (包含: action, log_prob, value, rnd_reward 占位)
-            out_t = torch.zeros((4,), dtype=torch.float32)
+            # 前四项保留原决策结果，开局回复独占尾部，迟到的回复不能写入下一局观测
+            override = self.shared_buffers[worker_id].get('opponent_opening_override')
+            opening_size = override.numel() if override is not None else 0
+            out_t = torch.zeros(4 + opening_size, dtype=torch.float32)
             out_t.share_memory_()
             self.shared_outputs.append(out_t)
 
@@ -1953,6 +1962,17 @@ class PPOTrainer:
         self.opponent_deck_catalog = OpponentDeckCatalog()
         self.buffer_allocated = False
         gc.collect()
+
+    def _prepare_quota_merge(self, file_list):
+        """按本轮已落盘的轨迹规划合并池，超出常规容量时先释放旧池再按需分配"""
+        rows = {path: sum(rollout_chunk_counts(path)) for path in file_list}
+        required = sum(rows.values())
+        if required > self._collection_scheduler.capacity:
+            raise ValueError(f'配额轨迹总行数 {required} 超过调度预留上限 {self._collection_scheduler.capacity}')
+        if required > self.max_buffer_steps:
+            self._release_merged_memory_pool()
+            self.max_buffer_steps = required
+        return rows
 
     def _validate_rollout_commit_headroom(self, steps_per_worker):
         """在 Windows 启动 Worker 前校验提交内存余量，避免原生库断言崩溃"""
@@ -2254,10 +2274,16 @@ class PPOTrainer:
                 pending.discard(worker_id)
                 connection.close()
                 del connections[worker_id]
+        # 来源和容量都由全局配额决定，席位偏好只影响有任务时的选择
+        waiting_for_progress = False
         for worker_id in sorted(pending):
             accepting = time.monotonic() < deadline
+            if accepting and waiting_for_progress and worker_id not in scheduler.inflight:
+                continue
             source = scheduler.claim(worker_id) if accepting else None
             if accepting and source is None and not scheduler.stopped:
+                # 保留等待者，下一次收完报告后重算，超时仍逐一通知退出
+                waiting_for_progress = True
                 continue
             try:
                 connections[worker_id].send(config_for_source(worker_id, source) if source else None)
@@ -2340,9 +2366,11 @@ class PPOTrainer:
             self._release_merged_memory_pool()
         self.max_buffer_steps = required_capacity
         if quota_mode:
+            # 每个在途对局都按单局上限预留，实际合并池仍按常规容量复用
+            reservation_capacity = self.update_timesteps + max(2, self.num_workers) * MAX_EPISODE_STEPS
             self._collection_scheduler = SampleQuotaScheduler(self.update_timesteps, weights,
                 has_history=bool(historical_models), max_episode_steps=MAX_EPISODE_STEPS,
-                capacity=self.max_buffer_steps, estimates=self.collection_rate_estimates)
+                capacity=reservation_capacity, estimates=self.collection_rate_estimates)
             history_paths = [random.choice(historical_models) if historical_models else None for _ in range(self.num_workers)]
             registries = [os.path.abspath(os.path.join('system_logs', 'windbot', 'processes',
                 f'{self.run_id}_{collection_token}_{i}.json')) for i in range(self.num_workers)] if windbot_config else []
@@ -2564,6 +2592,14 @@ class PPOTrainer:
             print("❌ 所有 Worker 均未能产出数据！")
             return None
         
+        if quota_mode:
+            try:
+                quota_rows = self._prepare_quota_merge(file_list)
+            except ValueError as error:
+                for path in file_list:
+                    _remove_rollout(path)
+                raise RuntimeError(f'第 {self.iteration} 轮轨迹计数异常，本轮未更新或存档，{error}') from error
+
         print(f"⚡ 正在合并 {len(file_list)} 个数据块...")
         # 每轮重新建立小型画像目录，索引只在本轮 PPO 轨迹内有效
         self.deck_profile_catalog = DeckProfileCatalog()
@@ -2597,6 +2633,8 @@ class PPOTrainer:
                 data = torch.load(f, map_location='cpu', weights_only=True)
                 windbot_records.extend(data.get('windbot_records', []))
                 s = data['action'].shape[0]
+                if quota_mode and s != quota_rows[f]:
+                    raise ValueError(f'轨迹实际行数 {s} 与发布行数 {quota_rows[f]} 不一致')
                 if s == 0:
                     continue
                 profile_remap = self.deck_profile_catalog.merge_bundle(
@@ -2870,6 +2908,10 @@ class PPOTrainer:
             graph_runner = getattr(self, 'inference_graph', None)
             if graph_runner is not None:
                 graph_runner.prepare(self.agent.net)
+            # 只绑定本服务的 CPU 共享区，输出前三项之外的开局回复区保持独立
+            result_slots = [slot[:3].numpy() for slot in shared_outputs]
+            logit_slots = [slot.numpy() for slot in shared_logits] if shared_logits is not None else None
+            field_rows = None
             last_completed_request_ids = [-1] * self.num_workers
             diagnostics = getattr(self, 'inference_diagnostics', None)
             observation_layout = getattr(self, 'observation_layout', None)
@@ -2947,7 +2989,7 @@ class PPOTrainer:
                             profile = metadata['opening_profile']
                             try:
                                 with inference_lock:
-                                    slot = shared_buffers[wid]['opponent_opening_override']
+                                    slot = shared_outputs[wid][4:]
                                     encoded = encode_current_opening_styles(self.agent.net, [profile])
                                     style = encoded[profile.profile_id]
                                     if style.shape != slot[1:].shape or not torch.isfinite(style).all():
@@ -2997,9 +3039,14 @@ class PPOTrainer:
                     if observation_layout is not None:
                         observation_layout.gather(self.shared_input_blocks, self.packed_batch_blocks, requests)
                     else:
-                        for k, staging in self.pinned_batch_buffers.items():
-                            for row, wid in enumerate(requests):
-                                staging[row].copy_(shared_buffers[wid][k])
+                        # 逐字段模式按 Worker 预建视图，只按本批请求顺序填入有效行
+                        if field_rows is None:
+                            destinations = {k: v.numpy() for k, v in self.pinned_batch_buffers.items()}
+                            field_rows = [tuple((dst, source[k].numpy()) for k, dst in destinations.items())
+                                          for source in shared_buffers]
+                        for row, wid in enumerate(requests):
+                            for destination, source in field_rows[wid]:
+                                destination[row] = source
                     if measurement is not None:
                         measurement.mark('gathered')
 
@@ -3029,6 +3076,11 @@ class PPOTrainer:
                             cpu_results, cpu_logits = central_inference_results(self.agent.net, batch_obs,
                                 self.device, self.amp_dtype, graph_runner, measurement, shared_logits is not None,
                                 value_only_rows=tuple(i for i, wid in enumerate(requests) if wid in value_only_requests))
+                        except Exception:
+                            # 正常回传会等传输完成，异常时也要等当前流读完锁页输入才能覆盖
+                            if transfer_non_blocking and self.device.type == 'cuda':
+                                torch.cuda.current_stream(self.device).synchronize()
+                            raise
                         finally:
                             batch_obs = None
                     if measurement is not None:
@@ -3038,14 +3090,14 @@ class PPOTrainer:
                         if value_only_requests:
                             execution = 'eager_bootstrap' if len(value_only_requests) == batch_size else 'mixed_bootstrap'
                         diagnostics.record_forward(batch_size, execution, sample_start_ns, sample_dispatch_ns)
+                    # 整批回传已完成，逐行复制结果后才允许对应 Worker 读取
+                    result_rows = cpu_results.numpy()
+                    logit_rows = cpu_logits.numpy() if logit_slots is not None else None
                     for i, wid in enumerate(requests):
                         request_id, addr = pending_requests[wid]
-                        # A. 基础槽（供 Pass 2 或 自对局决策流抽样消费）
-                        shared_outputs[wid][:3].copy_(cpu_results[i])
-                        
-                        # B. [精细新增] 分数槽（供 Pass 1 意图感知大矩阵查表消费）
-                        if shared_logits is not None:
-                            shared_logits[wid].copy_(cpu_logits[i])
+                        result_slots[wid][:] = result_rows[i]
+                        if logit_slots is not None:
+                            logit_slots[wid][:] = logit_rows[i]
 
                         # 最后写入完成号，再发送响应，保证 Worker 不会读取半写入结果
                         if shared_response_ids is not None:
@@ -3083,6 +3135,8 @@ class PPOTrainer:
                 'inference_execution': graph,
                 'batch_wait_ms': _INFERENCE_BATCH_WAIT_MS,
             }
+            if 'quota' in self.collection_summary:
+                summary['quota'] = dict(self.collection_summary['quota'], merge_capacity=self.max_buffer_steps)
             # 分段诊断开启时复用进程回收后的报告，不增加逐步计时
             if self.worker_backend_profile is not None:
                 profile = self.worker_backend_profile
@@ -3523,6 +3577,11 @@ class PPOTrainer:
                 if not math.isfinite(loss_value):
                     update_audit.nonfinite_batches += 1
                     self.optimizer.zero_grad(set_to_none=True)
+                    # 跳过反向时要先释放各分支的计算图，避免和下一批前向同时占用显存
+                    del logits, values, v_input, dist, new_log_probs, entropy, ratio, surr1, surr2
+                    del policy_loss, value_loss, entropy_loss, base_loss, loss, auxiliary_predictions
+                    del auxiliary_loss, auxiliary_components, auxiliary_metrics
+                    del planning_loss, planning_components, planning_metrics
                     continue
 
                 should_log_diagnostics = self.train_step % 20 == 0
@@ -3564,6 +3623,24 @@ class PPOTrainer:
                     if auxiliary_parameters
                     else torch.zeros((), device=loss.device)
                 )
+
+                # 裁剪返回各组原始范数，合并检查避免逐组等待设备
+                # BF16 和 FP32 通常未启用梯度缩放，损失有限也可能产生无效梯度
+                group_norms = torch.stack([
+                    torch.as_tensor(norm, device=loss.device)
+                    for norm in (gradient_norm, planning_gradient_norm, auxiliary_gradient_norm)
+                ])
+                if not all(math.isfinite(norm) for norm in group_norms.tolist()):
+                    update_audit.nonfinite_batches += 1
+                    self.optimizer.zero_grad(set_to_none=True)
+                    if self.scaler.is_enabled():
+                        # 先按 unscale_ 的检查结果退档并清理本批状态
+                        # 若只有范数归约溢出，跳批不能推进缩放器的增长计数
+                        previous_scaler = self.scaler.state_dict()
+                        self.scaler.update()
+                        if self.scaler.get_scale() >= previous_scaler['scale']:
+                            self.scaler.load_state_dict(previous_scaler)
+                    continue
 
                 if should_log_diagnostics:
                     diagnostic_values = torch.stack((

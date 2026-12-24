@@ -12,7 +12,7 @@ independent imitation still requires separate startup.
 
 | Item | Current stable | V4 target | Switch point |
 | --- | ---: | ---: | --- |
-| Framework | 3.21.16 | 3.x, then 4.0.0 after the deck-building/BO3 layer | Per release stage |
+| Framework | 3.21.24 | 3.x, then 4.0.0 after the deck-building/BO3 layer | Per release stage |
 | Observation revision | 27 (119 inputs) | Independent of the model protocol | Input fields, shapes or encoding semantics change |
 | Model Protocol | 4 | 4 | Switched when exact card identity landed |
 | Checkpoint Format | 3 | 3 | Required V4 metadata has landed |

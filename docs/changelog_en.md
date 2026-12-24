@@ -4,6 +4,55 @@
 
 ---
 
+## [v3.21.24] - 2026-12-24
+
+- PPO checks the pre-clipping gradient norms of the backbone, planner and auxiliary heads before each optimizer step. If any norm is nonfinite, the entire minibatch is skipped and counted once in `PPO_Update/Nonfinite_Batches`. Parameters, Adam state and update counters stay unchanged
+- A nonfinite loss releases the skipped minibatch's computation graph before the next forward pass
+- Sampling, GAE, KL thresholds, gradient clipping limits and model inputs stay unchanged. Existing 3.21.23 checkpoints and ONNX exports remain compatible
+
+## [v3.21.23] - 2026-12-24
+
+- When all remaining samples are reserved or the rollout buffer has no room for another game, the scheduler checks again after polling workers. It still checks each deadline and can reassign interrupted games
+- Workers close their resources and exit without a final full Python garbage collection
+- Semantic attention skips the unused average of attention weights across heads. Actions allocate a zero vector only when effect slots are absent
+- The observation format, 120 action slots, sampling and PPO rules are unchanged. PTH and ONNX files from 3.21.22 remain compatible
+
+## [v3.21.22] - 2026-12-24
+
+- Each seat can reuse matching rows in its last 16 visible events. A new duel or a field reload starts a fresh history window
+- Core still reads every slot. Identical card replies can reuse a decoded result within the duel, with independent copies for each caller
+- All 120 action slots, observation fields, sampling and PPO rules stay the same. Existing PTH and ONNX artifacts from 3.21.21 remain compatible
+
+## [v3.21.21] - 2026-12-24
+
+- The encoder reuses opening card metadata while rebuilding the remaining Main and Extra sequences and counts on each observation
+- Workers reuse the calibrated snapshot when the same prompt expands into combinations, and project every new candidate for the acting seat
+- Event encoding uses precomputed message group bits. All 120 action slots, visible history, sampling and PPO rules are unchanged
+
+## [v3.21.20] - 2026-12-24
+
+- Central inference reads the sampled action’s log probability directly from the original distribution and reduces the cost of writing results to shared memory
+- Preserve checks before sampling, the random sequence, all 120 action slots and PPO rules
+
+## [v3.21.19] - 2026-12-24
+
+- Reuse observation and rollout views in training workers. After a successful first pass on the same prompt, only action fields need to be copied again
+- Store oracle opening replies separately from inference inputs. Update the trainer and workers together after stopping the training process, then resume from the existing checkpoint
+- Keep all 120 action slots, training rules and model interfaces unchanged
+
+## [v3.21.18] - 2026-12-24
+
+- During training, historical ONNX and PyTorch opponents skip the final forward pass when only one legal action remains after masking. Sampling keeps the original action dimensions
+- Historical opponents skip preliminary scoring on selected prompts where the scores cannot change the set or order of candidates
+- Keep central inference, rewards and training sample rules unchanged
+
+## [v3.21.17] - 2026-12-24
+
+- In sample quota mode, reserve room for each concurrent game up to its step limit so workers can keep taking games near the end of collection
+- Give sources with longer games a head start based on measured game duration to reduce idle time near the end of collection
+- Keep the initial CPU rollout buffer size unchanged and expand it only when accepted samples exceed its capacity
+- Preserve source quotas, worker probability mode and training rules
+
 ## [v3.21.16] - 2026-12-24
 
 - Reduce the central inference batching window in training from 3 ms to 1 ms after collecting queued requests

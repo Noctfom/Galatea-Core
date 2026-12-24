@@ -17,7 +17,9 @@ def rollout_deadline(deadline):
 
 COLLECTION_SOURCES = ('rule', 'windbot', 'hist', 'self')
 _LEDGER_FIELDS = ('t_cpp_env', 't_encoder', 't_central', 't_local_opponent',
-                  't_pass1_cpu', 't_windbot', 't_rule_bot', 'place_skips_central', 'place_skips_local')
+                  't_pass1_cpu', 't_windbot', 't_rule_bot', 'place_skips_central', 'place_skips_local',
+                  'hist_prepass_skips', 'hist_single_actions', 'hist_policy_forwards',
+                  'onnx_full', 'onnx_reused', 'onnx_changed', 'onnx_disabled')
 _ROLLOUT_FIELDS = ('committed_steps', 'completed_games', 'truncated_games', 'aborted_games',
                    'worker_seconds', *_LEDGER_FIELDS)
 COLLECTION_FIELDS = (*_ROLLOUT_FIELDS, 'task_wait_seconds', 'final_wait_seconds')
@@ -259,14 +261,20 @@ def rollout_chunk_path(iteration, worker_id, token, chunk_index, counts):
     return f'tmp_rollout_iter_{iteration}_worker_{worker_id}_batch_{token}_{chunk_index}_rows_{rows}.pt'
 
 
+def rollout_chunk_counts(path):
+    """从原子发布的文件名读取各来源行数，规划合并容量时无需预读张量"""
+    _, marker, suffix = Path(path).stem.rpartition('_rows_')
+    fields = suffix.split('_')
+    if not marker or len(fields) != len(COLLECTION_SOURCES) or not all(s.isdecimal() for s in fields):
+        raise ValueError('轨迹块文件名中的来源计数无效')
+    return tuple(int(value) for value in fields)
+
+
 def saved_collection_counts(iteration, worker_id, token):
     """只检查本次采集的完成文件名，补回落盘成功但未发送确认的行数"""
     counts = dict.fromkeys(COLLECTION_SOURCES, 0)
     for path in Path('.').glob(f'tmp_rollout_iter_{iteration}_worker_{worker_id}_batch_{token}_*_rows_*.pt'):
-        values = [int(value) for value in path.stem.rsplit('_rows_', 1)[1].split('_')]
-        if len(values) != len(COLLECTION_SOURCES) or any(value < 0 for value in values):
-            raise ValueError('轨迹块文件名中的来源计数无效')
-        for source, value in zip(COLLECTION_SOURCES, values):
+        for source, value in zip(COLLECTION_SOURCES, rollout_chunk_counts(path)):
             counts[source] += value
     return counts
 
@@ -304,6 +312,7 @@ class SampleQuotaScheduler:
         self.estimates = {name: {
             'rate': max(0.01, float(estimates.get(name, {}).get('rate', 1.0))),
             'episode_steps': max(1.0, float(estimates.get(name, {}).get('episode_steps', 128.0))),
+            'measured': estimates.get(name, {}).get('measured', name in estimates),
         } for name in COLLECTION_SOURCES}
 
     def claim(self, worker_id, *, now=None):
@@ -318,7 +327,12 @@ class SampleQuotaScheduler:
             remaining = self.targets[source] - self.counts[source]
             if remaining <= sum(task['reserved'] for task in tasks):
                 continue
-            scores[source] = remaining / self.estimates[source]['rate'] / (len(tasks) + 1)
+            # 整局不能在 Worker 间拆分，给预计耗时长的下一局留出提前量
+            estimate = self.estimates[source]
+            shared_seconds = remaining / estimate['rate'] / (len(tasks) + 1)
+            # 未采到该来源时不把初始占位值当作真实局长
+            game_seconds = estimate['episode_steps'] / estimate['rate'] if estimate['measured'] else 0.0
+            scores[source] = shared_seconds + game_seconds
         if not scores:
             return None
         source = max(scores, key=scores.get)
@@ -353,6 +367,7 @@ class SampleQuotaScheduler:
             elapsed = max(1e-6, elapsed)
             if steps > 0:
                 estimate = self.estimates[source]
+                estimate['measured'] = True
                 estimate['rate'] = 0.75 * estimate['rate'] + 0.25 * (steps / elapsed)
                 estimate['episode_steps'] = 0.75 * estimate['episode_steps'] + 0.25 * steps
         self.reports[worker_id] = report
@@ -377,6 +392,7 @@ class SampleQuotaScheduler:
                 'inflight_workers': {name: sum(t['source'] == name for t in self.inflight.values())
                                      for name in COLLECTION_SOURCES},
                 'assigned_games': dict(self.assignments), 'rule_supplement': self.rule_supplement,
+                'reservation_capacity': self.capacity,
                 'capacity_limited': sum(self.counts.values()) + self.max_episode_steps > self.capacity}
 
 

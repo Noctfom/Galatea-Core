@@ -332,6 +332,8 @@ A card included three times and drawn once in the opening hand contributes count
 
 The current profile tracks identities and sections present at the start. The dynamic `deck_idx/deck_mask` sequence separately represents additions and moves into new sections. The profile alone cannot identify cards in hand, set cards or their destinations. Both representations describe the observing player's own deck. Regular decisions estimate the opposing opening style from visible cards.
 
+For each observation, the encoder visits the remaining Main and Extra cards in order. It reuses the token, race, attribute and set codes only when the model card ID and section match an opening entry. Other cards use the regular card database lookup. Counts are rebuilt separately for each section. Field entities still use current attributes.
+
 Each entry combines its card token, race, attribute, set codes and a masked mean of valid Lua code vectors. Eight learned queries read the unordered entries. The aggregate style is permutation invariant. For per-card features, `encode_deck_profile(batch)` returns the current style, a fixed set of relation vectors and features aligned with the input order. Requests for style alone skip per-card writeback.
 
 The model configuration field `self_style_version` selects the forward path. A missing field or zero selects current-only inference. Versions 1, 2 and 3 compute both representations together on each forward pass. For example, when all three copies of a card have left the deck, the model sees the opening count and the depleted current count. The mean of dynamic remaining-card features stays available separately.
@@ -693,6 +695,10 @@ With WindBot disabled, the default weights in RuleBot/WindBot/history/self-play 
 
 In worker-probability mode each Worker draws one opponent type. Mixed training rotates an extra opening RuleBot game, preferring an ordinary AI Worker when no RuleBot was drawn. Pure WindBot batches omit that extra game. In step-quota mode the weights apply to accepted decision targets and the scheduler assigns Workers. An empty history pool redirects its share to self-play. WindBot responses advance the environment. PPO trains the model seat’s actions. See [WindBot training opponents](../integrations/windbot/README.md#主训练对手).
 
+Quota scheduling assigns a new source between games. It excludes sources whose targets are covered by committed rows and outstanding reservations. For each remaining source, divide remaining steps by the estimated rate and then by concurrency including the new worker. Once valid samples are available, add one estimated game duration, calculated from mean game length and rate. This gives longer games a head start. A worker keeps its previous source when the score reaches 85% of the highest score. The same rule applies to all sources and only affects the next assignment.
+
+The scheduler reserves the full step limit for each game in progress. The upper bound is the target plus `max(2, worker count) × game step limit`. For 36 workers, 65,536 target steps and a 1,500-step limit, this allows up to 119,536 rows. The CPU merge buffer keeps its regular capacity of 101,536 rows. After all workers exit, the trainer counts rows in completed files for this collection. Only an overflow triggers release and resizing of the previous pool. Actual action counts are checked during the merge. A mismatch stops the update. Quotas and truncation rules stay unchanged.
+
 ### Central Batched Inference Service
 
 ```
@@ -808,9 +814,26 @@ an internal `opponent_opening_override` field for oracle games. It stays outside
 The `fields` path gathers and transfers each field separately. The default `packed` path groups fields
 by data type into eight contiguous blocks, preserving field names, shapes and precision.
 
-Workers write observations directly into shared memory through field views. The server uses the same
-ordered list of worker IDs to gather all requested rows in each block. A single request uses a direct
-row copy. CPU inference uses ordinary memory. CUDA uses pinned host memory and fixed device buffers.
+Central inference builds, validates and samples a `Categorical` distribution. It reads the selected
+action's log probability from the same normalized distribution. Bootstrap rows do not draw actions.
+Once the batch reaches the CPU, the server writes each worker's action, log probability, value and
+requested scores before publishing its completion ID and reply. Oracle replies use separate storage.
+
+High `cpu_sample_submit` can include time waiting for the GPU forward pass during distribution
+validation. Compare `cuda_forward`, `cuda_sample`, `cpu_result_copy` and accepted samples per
+second across the round to see whether waiting time has shifted to a different stage.
+
+Workers reuse field views within a rollout chunk. Each new prompt starts with a full observation.
+After central inference scores preliminary candidates for the same seat and prompt, the board and
+opening condition remain unchanged. The worker refreshes all 21 action fields before final scoring,
+preserving all 120 action slots. Retries, skipped or failed preliminary scoring, and bootstrap requests
+always write a complete observation. Oracle replies have a separate output region. The server only
+reads observation slots. Once a learner decision receives its matching reply, the worker copies
+dynamic inputs into a separate rollout row before writing another observation.
+
+The server fills each batch in request order. With `packed`, it gathers the requested rows in
+each block, using a direct row copy for a single request. With `fields`, it reuses CPU views of each
+worker's input fields. CPU inference uses ordinary memory. CUDA uses pinned host memory and fixed device buffers.
 
 For CUDA Graphs, the server can reuse field views for the same batch size while the device buffers
 stay fixed. Each view specifies where to read a field and how to interpret its shape. Every batch
@@ -1058,11 +1081,24 @@ class ONNXWrapper(torch.nn.Module):
 
 #### Historical-opponent state reuse
 
-For Type 18 and 24, a six-byte prompt requesting zero or one zone yields at most 32 choices and one cancel option. All fit the 120 action slots in their original order. Training workers skip Pass1 in this case on both the central and historical paths. They build the final actions, encode the same visible state, mask previously rejected choices and run Pass2 as usual. Multi-zone prompts still use Pass1. Removing a discarded central draw changes the random sequence for later samples. Arena and replay processing are unchanged.
+For Type 18 and 24, a six-byte prompt requesting zero or one zone yields at most 32 choices and one cancel option. All fit the 120 action slots in their original order. Central and historical seats both skip the preliminary pass for these prompts. Workers still build legal actions, encode the visible state and mask choices rejected on earlier attempts. The learner and its self-play opponent still request final scoring from the central model.
 
-Material and multi-selection prompts use Pass1 for individual-card priorities and Pass2 to score macro-action candidates. Loading a historical opponent analyzes the existing graph, exposes the state tensors needed by the action head in memory, and derives an action subgraph. Pass1 computes the state; Pass2 reuses computation independent of `act_*` and recomputes all action-dependent nodes. Policy, value, planning, deck FiLM and semantic formulas and weights are unchanged.
+When a prompt expands into combinations, the Worker maps each candidate to the entities in the already calibrated snapshot and reapplies seat visibility. A retry or a new prompt starts with a fresh snapshot.
 
-Reuse requires exact dtype, shape and content equality for every non-action input, including the current prompt, chain, events, deck and visible state. Any change requires a full forward. Independent input copies protect against encoder array reuse. Only the current Pass1/Pass2 pair is cached; consumption or a new episode clears it. The cache is capped at 64 MiB. Ordinary single-pass decisions still run the full graph without an extra state pass.
+Each encoder retains one window per seat. It filters the most recent 16 visible events and masks private fields before comparing the overlap. Reuse requires the same duel context and equal projected events. New rows are rotated to the observer's perspective and clipped before the encoder copies the matched rows. A field reload, a new duel or a snapshot without a context marker requires a fresh encoding.
+
+Field calibration still queries each slot. The environment caches up to 128 decoded card replies per duel, keyed by the complete response bytes. Each call returns an independent dictionary and lists. Empty slots and parse errors bypass reuse. Closing the duel drops the cache.
+
+Historical opponents can skip the preliminary pass in two more cases.
+
+- Types 15, 20 and 23 have at most one optional material. Mandatory Type 23 materials are counted separately. With two or more optional materials, scores can still affect response order or which copy represents a group even when all combinations fit.
+- Sorting, counter distribution, multi-zone selection and race or attribute declarations generate candidates independently of scores. Workers skip the pass only when an upper bound on the candidate count fits the action slots.
+
+After retry masking, a historical opponent with one legal slot samples once on the CPU from a point distribution of the original length and clears any unused ONNX state cache. Response handling, events and step counting continue. Multiple legal slots require scoring with the current mask. An empty mask still triggers the existing failure path. Historical actions do not contribute PPO rows, so the worker omits log probability and entropy calculations after sampling. Arena and replay behavior is unchanged.
+
+When both passes are required, material and multi-selection prompts use Pass1 for individual-card priorities and Pass2 to score macro-action candidates. Loading a historical opponent analyzes the existing graph, exposes the state tensors needed by the action head in memory, and derives an action subgraph. Pass1 computes the state; Pass2 reuses computation independent of `act_*` and recomputes all action-dependent nodes. Policy, value, planning, deck FiLM and semantic formulas and weights are unchanged.
+
+Reuse requires exact dtype, shape and content equality for every non-action input, including the current prompt, chain, events, deck and visible state. Any change requires a full forward. Independent input copies protect against encoder array reuse. Only the current Pass1/Pass2 pair is cached; consumption or a new episode clears it. The cache is capped at 64 MiB. Final scoring without a cached preliminary pass runs the full graph.
 
 Each historical runtime holds one full ONNX session and one smaller action session. This adds CPU memory and graph-analysis time at loading, with no CUDA allocation. Thread counts retain the Trainer's per-worker budget and graph execution is sequential; no automatic thread increase is introduced. Unsupported graphs, unknown boundaries, random operators or reuse failures retain full ONNX inference. Only a full ONNX failure invokes the existing PTH fallback.
 

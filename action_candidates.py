@@ -1,5 +1,6 @@
 # 构建训练与竞技场共用的复杂宏动作候选池
 
+import math
 import struct
 from typing import NamedTuple
 
@@ -228,6 +229,41 @@ def can_skip_place_prepass(message, *, max_actions=MAX_ACTIONS):
             and message[2] in (0, 1) and max_actions >= 33)
 
 
+def can_skip_historical_prepass(message, *, max_actions=MAX_ACTIONS):
+    """仅在预打分既不影响生成顺序，也不影响动作槽取舍时省略历史席预打分"""
+    if len(message) < 3 or max_actions < 1:
+        return False
+    kind = message[0]
+    if kind == 23:
+        # 必选素材不参与排序，只统计其后的可选素材
+        if len(message) < 11 or message[1] not in (0, 1) or message[2] not in (0, 1):
+            return False
+        count_offset = 10 + 11 * message[9]
+        return (count_offset < len(message) and message[count_offset] <= 1
+                and len(message) == count_offset + 1 + 11 * message[count_offset] and max_actions >= 2)
+    if message[1] not in (0, 1):
+        return False
+    if kind in (15, 20):
+        # 两张起即使只有一个合法组合，也可能按偏好调整同名代表或回复顺序
+        return (len(message) >= 6 and message[5] <= 1 and len(message) == 6 + 8 * message[5]
+                and max_actions >= 2 + int(bool(message[2])))
+    if kind in (21, 25):
+        return len(message) == 3 + 7 * message[2] and math.factorial(message[2]) <= max_actions
+    if kind == 22 and len(message) >= 7:
+        # 忽略单卡上限后的指示物分配数是实际方案数的上界
+        count = message[6]
+        quantity = int.from_bytes(message[4:6], 'little')
+        return (count > 0 and len(message) == 7 + 9 * count
+                and math.comb(quantity + count - 1, count - 1) <= max_actions)
+    if kind in (18, 24, 140, 141) and len(message) == 7:
+        bits = int.from_bytes(message[3:], 'little').bit_count()
+        count = message[2]
+        if kind in (18, 24):
+            return math.comb(32 - bits, max(1, count)) + int(count == 0) <= max_actions
+        return math.comb(bits, count) <= max_actions
+    return False
+
+
 def build_macro_action_pool(
     msg_type,
     msg_payload,
@@ -241,7 +277,7 @@ def build_macro_action_pool(
 ):
     """按策略权重随机缩减复杂选择池，并生成可直接提交给引擎的宏动作
 
-    返回动作保留原始位置标识，调用方需重新生成快照，将其映射为实体索引
+    返回动作保留原始位置标识，调用方需用本次询问的快照将其映射为实体索引
     """
     if msg_type not in MACRO_ACTION_MSGS:
         raise ValueError(f"message type {msg_type} is not a macro action prompt")

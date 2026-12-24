@@ -2,6 +2,7 @@
 
 from collections import deque
 from dataclasses import dataclass, replace
+from itertools import count
 from typing import Iterable, Optional
 
 from data_types import (
@@ -98,6 +99,13 @@ _TRANSITION_MESSAGE_GROUPS = (
 )
 
 
+# 每个消息可以属于多个类别，按原类别顺序预先合并位标志
+_MESSAGE_GROUP_BITS = {}
+for _bit, _group in enumerate(_TRANSITION_MESSAGE_GROUPS):
+    for _message in _group:
+        _MESSAGE_GROUP_BITS[_message] = _MESSAGE_GROUP_BITS.get(_message, 0) | (1 << _bit)
+
+
 @dataclass(frozen=True)
 class TransitionStateDigest:
     """保存事件边界所需的轻量状态摘要"""
@@ -163,9 +171,13 @@ class _PendingTransition:
 class TransitionEventRecorder:
     """按席保留各自最近 16 条可见的已完成转移"""
 
+    # 进程内各记录器共用编号，深拷贝保留原值，新局或重载分配新值
+    _scopes = count()
+
     def __init__(self, retain_completed_events=False):
         # 两席共享不可变事件，按完成顺序保存两个窗口的并集
         self._history = {}
+        self.history_scope = next(self._scopes)
         self._visible_ids = (deque(), deque())
         # 完整列表仅在单局结束时构建后验辅助标签
         self._completed_events = [] if retain_completed_events else None
@@ -182,6 +194,7 @@ class TransitionEventRecorder:
 
     def _clear_history(self):
         self._history.clear()
+        self.history_scope = next(self._scopes)
         for window in self._visible_ids:
             window.clear()
 
@@ -585,11 +598,9 @@ def validate_transition_history(events: Iterable[StateTransitionEvent]):
 
 def encode_transition_message_groups(message_types):
     """把公开 Core 消息集合压缩为稳定的语义类别位图"""
-    message_types = {int(value) for value in message_types}
     result = 0
-    for index, group in enumerate(_TRANSITION_MESSAGE_GROUPS):
-        if message_types.intersection(group):
-            result |= 1 << index
+    for value in message_types:
+        result |= _MESSAGE_GROUP_BITS.get(int(value), 0)
     return result
 
 

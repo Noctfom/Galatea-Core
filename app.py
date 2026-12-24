@@ -326,7 +326,7 @@ def render_arena_deck_source(prefix, catalog, allow_follow=False):
 # ==========================================
 # 🚀 全局版本控制与智能探测器
 # ==========================================
-LOCAL_VERSION = "3.21.16"  # 当前本地版本号
+LOCAL_VERSION = "3.21.24"  # 当前本地版本号
 REMOTE_VERSION_URL = "https://raw.githubusercontent.com/Noctfom/Galatea-Core/main/version.txt"
 
 @st.cache_data(ttl=10800, show_spinner=False) # 缓存 3 小时，绝不拖慢用户启动速度
@@ -1793,8 +1793,8 @@ elif menu == _("⚔️ 启动与监控中枢", "⚔️ Control & Logs"):
         from training_validation import resolve_league_weights
         c_sample_quota = st.checkbox(_("按有效样本配额调度", "Allocate by valid sample quotas"),
             value=True, key='training_sample_quota',
-            help=_("适合不同对手采集速度差异较大时使用。勾选后，联盟比例改为目标样本比例；Worker在整局结束后接手未完成来源，按观测吞吐分配并发。保留整局，实际比例可能有超额或欠额；不勾选沿用固定Worker概率抽选。运行中可在动态采集配置切换",
-                   "Useful when opponents have different collection speeds. Proportions become target sample shares; workers take unfinished sources between games based on measured throughput. Complete games are retained, so shares can over/undershoot. Unchecked keeps fixed worker draws. Switch during a run in Live Collection Config"))
+            help=_("适合不同对手采集速度差异较大时使用。勾选后，联盟比例作为有效样本目标。Worker 在局间领取任务，按剩余样本和实测速度安排，耗时较长的来源会适当提前。整局保留，实际比例可能有偏差。不勾选时按概率为每个 Worker 抽取对手。运行中可在动态采集配置切换",
+                   "Useful when opponents have different collection speeds. Proportions become target sample shares. Workers take new assignments between games based on remaining samples and measured speed. Sources with longer games get a head start. Complete games are retained, so shares can over/undershoot. Unchecked keeps fixed worker draws. Switch during a run in Live Collection Config"))
         with st.expander(_("⚖️ 联盟对手配比（可选高级设置）", "⚖️ League Opponent Mix (optional)")):
             league_custom = st.checkbox(_("自定义联盟配比", "Customize League Mix"),
                 value=False, key=f'league_custom_{t_resume}',
