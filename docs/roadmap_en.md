@@ -1,6 +1,6 @@
 # 🗺️ Development Roadmap
 
-> Applies to v3.21.13. Checked items have landed; unchecked items are TODOs. Full V4 deployment does not mean deck-building/BO3 or long-run acceptance is complete.
+> Applies to v3.21.16. Checked items have landed; unchecked items are TODOs. Full V4 deployment does not mean deck-building/BO3 or long-run acceptance is complete.
 
 ## Collection scheduling and runtime visibility
 
@@ -50,6 +50,9 @@ See the [V4 Protocol Implementation Specification](protocol_v4_implementation_en
 - [x] 3.21.11 Unify worker deadlines, reduce startup and tail waits, bound cleanup and draw independent engine seeds in training
 - [x] 3.21.12 Size collection threads for CPU quotas, defer unused scripts and avoid serializing historical ONNX graphs twice
 - [x] 3.21.13 Prioritize common CUDA Graph sizes and measure full-iteration inference and worker backend costs
+- [x] 3.21.14 Skip redundant single-zone scoring, adapt graph slots within each iteration and log collection details in TensorBoard
+- [x] 3.21.15 Gather packed input rows by data type and reuse field views over fixed CUDA Graph buffers
+- [x] 3.21.16 Shorten the central inference batching window and distinguish the final worker wait from earlier waits for tasks
 - [ ] Compare resources and outcomes across continuations from the same decision to evaluate how the policy uses ongoing effects
 - [ ] Expand the roster with documented training-family holdouts and more independent deals to measure small strength changes and cross-family generalization
 - [ ] Measure generalization to unfamiliar builds during resumed training and compare policy strength with opponent FiLM on and off using equal collection budgets and paired deals with swapped seats

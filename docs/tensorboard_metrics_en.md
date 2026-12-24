@@ -48,6 +48,7 @@ Jump to: [logging rules](#1-storage-axes-and-reading-rules) · [win rates](#2-le
 | `Configuration/PPO` | train_step at launch | Once per launch | JSON text of PPO settings and actual optimizer learning rates |
 | `Configuration/Runtime` | iteration | At launch | Actual network dimensions, resume source and collection settings |
 | `Configuration/Runtime_Update` | iteration | When a change is applied | Changed settings and effective iteration |
+| `Performance_Details/Collection` | iteration | After collection | Text summary of collection phases, source costs and graph usage |
 
 train_step advances only after a successful optimizer update. Logging conditions are checked before the update: the first point can be Step 0, and FP16 overflow skipping an update can produce repeated steps. Gradient norms are measured after backward and AMP unscaling, **before clipping**. Predictions and losses come from the pre-update forward pass.
 
@@ -300,7 +301,7 @@ is the collection iteration. Unassigned/empty sources also write zeros. Sources:
 |---|---|---|
 | `Collection/{source}/Accepted_Steps` | Successfully merged training-model action rows; excludes opponent actions, rollbacks and unreceived files | Available PPO rows, not optimizer reuse count; minibatch-tail handling is unchanged |
 | `Collection/{source}/Sample_Fraction` | Source Accepted_Steps / all merged rows; zero for an empty iteration | Actual sample distribution, not configured worker probabilities; extra RuleBot games contribute here |
-| `Collection/{source}/Worker_Seconds` | Summed worker occupancy for the source, including process launch, loading, reset, games, labels, save and cleanup | Can exceed elapsed collection time in parallel; observed failed-worker time remains included. Precision is limited by 5-second counter updates and process-exit observation |
+| `Collection/{source}/Worker_Seconds` | Summed worker occupancy for the source, including process launch, loading, reset, games, labels, assignment waits, save and cleanup | Can exceed elapsed collection time in parallel; observed failed-worker time remains included. Precision is limited by 5-second counter updates and process-exit observation |
 | `Collection/{source}/Steps_Per_Worker_Second` | Accepted_Steps / Worker_Seconds, using a tiny positive denominator at zero | Per-worker yield, not GPU throughput or aggregate wall-clock throughput; executor, deck, game length and concurrency affect it |
 | `Collection/{source}/Aborted_Games` | Recorded reset/parser/label and other failed games, attributed to actual opponents | Investigate increases using logs; unpublished counters from forcibly terminated workers cannot be recovered, so this is not a complete failure rate |
 | `Collection/{source}/Assigned_Workers` | Initial workers assigned to the source in this iteration | Not a sample quota; excludes extra RuleBot games handled by workers assigned elsewhere. An empty history pool assigns its workers to self-play |
@@ -317,6 +318,15 @@ Workers count terminal games and valid truncations separately. The live panel sh
 merging and final valid counts afterward; lost files can make them differ. The existing game-audit `steps` includes
 both modeled players and cannot substitute for training-row counts. CPU/central/WindBot timings reuse the existing
 ledger and accumulate at game end; startup/save overhead only enters worker-seconds. Quota mode uses smoothed valid rows per game-task second for allocation. The panel yield includes startup, idle waiting and cleanup in worker-seconds, so it uses a different denominator. New processes re-estimate speed rather than restoring another machine’s rates from checkpoints. Probability mode retains the original allocation.
+
+Open **Text** → `Performance_Details/Collection` for the collection summary at each step. Match `run_id`, `iteration` and `accepted_rollout_steps` before comparing with a separate inference report.
+
+- Compare `sources` at similar accepted counts. Rising `t_central` can include queueing and both seats in self-play. Check `t_local_opponent` and `t_pass1_cpu` for historical opponents. Times add across parallel workers. `place_skips_central` and `place_skips_local` count single-zone prompts that saved a preliminary pass, including work in aborted games.
+- `batch_wait_ms` is the shared wait budget after the server drains queued requests. Compare round-trip latency with average batch size and accepted samples per second. Smaller batches can offset latency gains.
+- Under quotas, `sources` includes `task_wait_seconds` for time waiting for assignments. Its subset `final_wait_seconds` counts the last wait on confirmed stop or timeout. Waits follow the preceding source. Initially idle workers use self-play until their first assignment. High final waits may mean a source finished early. Concurrent waits can sum to more than wall time.
+- `active_worker_seconds` subtracts assignment waits once from total occupancy, retaining startup, games and writes. `steps_per_active_worker_second` divides accepted samples by that time and is null at zero duration. If raw yield drops while active yield holds and final waits grow, check the last source to finish. If both yields drop, check encoding, inference and opponent times. Worker probability mode has no assignment waits.
+- With CUDA Graphs, divide `round_eager_batches` by the sum of that count, `round_captures` and `round_replays`. This covers regular action batches only. A lower fraction is useful when throughput improves too. In `round_replacements`, compare `replays` after admission with `capture_ms`. Few replays with long captures suggest little benefit. `round_growth_block` records a memory check that prevented larger replacements.
+- With profiling enabled, check `complete_profiles` against `observed_workers` before interpreting `worker_backends` time totals. The final wait is part of total task wait. Compare `collection_cuda_memory` peaks between runs. Individual worker rows and sampled batch times remain in the diagnostic JSON.
 
 Historical ONNX game logs count full forwards, reuse hits and recomputation after state changes. `Collection/hist/Steps_Per_Worker_Second` depends on opponent decisions, session loading and concurrency. Central round-trip time includes both self-play seats, queuing, micro-batch waits, transfers and forward passes. Historical CPU inference and WindBot replies are timed separately.
 

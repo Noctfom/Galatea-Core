@@ -174,6 +174,8 @@ class PackedObservationLayout:
         import math
         self.fields = []
         self.widths = {}
+        self._device_binding = None
+        self._device_views = {}
         for name, (shape, dtype) in specifications.items():
             shape = tuple(shape)
             size = math.prod(shape)
@@ -206,9 +208,38 @@ class PackedObservationLayout:
 
     def gather(self, source, staging, workers):
         """只聚合本批有效Worker，顺序与原请求列表严格一致"""
+        count = len(workers)
+        if not count:
+            return
+        if count == 1:
+            for dtype, destination in staging.items():
+                destination[0].copy_(source[dtype][workers[0]])
+            return
+
+        import torch
+        indices = torch.tensor(workers, dtype=torch.long, device='cpu')
         for dtype, destination in staging.items():
-            for row, worker in enumerate(workers):
-                destination[row].copy_(source[dtype][worker])
+            # 只写有效前缀，避免 out 形状不符时重分配锁页缓冲
+            if count > destination.size(0) or destination.shape[1:] != source[dtype].shape[1:]:
+                raise ValueError('打包聚合超出缓冲容量或字段宽度不符')
+            torch.index_select(source[dtype], 0, indices, out=destination[:count])
+
+    def clear_device_views(self):
+        """解除当前采集轮的设备视图引用"""
+        self._device_views.clear()
+        self._device_binding = None
+
+    def _fixed_device_views(self, blocks, rows):
+        """按批量复用字段切片，设备块替换或布局改变时重新绑定"""
+        binding = tuple((key, id(block), block.data_ptr(), block.shape, block.stride(), block.dtype, block.device)
+                        for key, block in blocks.items())
+        if binding != self._device_binding:
+            self.clear_device_views()
+            self._device_binding = binding
+        if rows not in self._device_views:
+            self._device_views[rows] = self.batch_views(blocks, rows)
+        # 各次调用独立持有字段映射，张量始终指向刚刚重填的设备缓冲
+        return self._device_views[rows].copy()
 
     def transfer(self, staging, rows, device, *, non_blocking, device_blocks=None, contiguous_floats=True):
         """每种dtype进行一次设备搬运，再还原原字段形状"""
@@ -219,6 +250,9 @@ class PackedObservationLayout:
             for dtype, block in staging.items():
                 device_blocks[dtype][:rows].copy_(block[:rows], non_blocking=non_blocking)
             blocks = device_blocks
+            # 仅复用固定 CUDA 缓冲的视图，连续化产生的浮点副本必须每批重建
+            if not contiguous_floats and blocks and next(iter(blocks.values())).is_cuda:
+                return self._fixed_device_views(blocks, rows)
         return self.batch_views(blocks, rows, contiguous_floats=contiguous_floats)
 
 

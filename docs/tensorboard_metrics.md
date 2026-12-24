@@ -48,6 +48,7 @@
 | `Configuration/PPO` | 启动时 train_step | 每次启动一次 | JSON 文本：本次 PPO 配置与实际优化器学习率 |
 | `Configuration/Runtime` | iteration | 启动时 | 实际网络规模、接续来源与采集配置 |
 | `Configuration/Runtime_Update` | iteration | 实际应用修改时 | 动态调整的内容与生效轮次 |
+| `Performance_Details/Collection` | iteration | 每轮采集完成后 | 采集各阶段、来源耗时与计算图使用情况的文本汇总 |
 
 `train_step` 仅在实际优化器更新成功后递增。诊断条件在更新前判断：第一个点可以是 Step 0；若 FP16 溢出导致更新跳过，同一步可能重复写点。梯度范数在反向、AMP unscale 后测量，**记录的是裁剪前范数**；损失/预测对应本次更新前的前向。
 
@@ -300,7 +301,7 @@ KL 衡量策略改变的幅度，不衡量改变后的优劣；低 KL 可能表�
 |---|---|---|
 | `Collection/{source}/Accepted_Steps` | 成功合并的训练模型动作行数；对手动作、异常回滚、未接收文件均不计入 | 表示可供本轮PPO使用的量，不是优化器实际复用次数；小批尾部处理规则不变 |
 | `Collection/{source}/Sample_Fraction` | 该来源Accepted_Steps÷整轮成功合并行数；无样本记0 | 是实际采集分布；不等于配置中的Worker抽选概率，补Rule局也会贡献样本 |
-| `Collection/{source}/Worker_Seconds` | 该来源所有Worker的占用秒之和，包含进程启动、资源载入、重置、对局、标签计算与保存收尾 | 并行时可以大于整轮耗时；失败Worker已观测到的耗时也保留，时间精度受5秒计数刷新和进程回收观察影响 |
+| `Collection/{source}/Worker_Seconds` | 该来源所有Worker的占用秒之和，包含进程启动、资源载入、重置、对局、标签计算、领局等待与保存收尾 | 并行时可以大于整轮耗时；失败Worker已观测到的耗时也保留，时间精度受5秒计数刷新和进程回收观察影响 |
 | `Collection/{source}/Steps_Per_Worker_Second` | Accepted_Steps÷Worker_Seconds；分母为0时以极小正数保护 | 可比较各来源的单位Worker产出，不是GPU吞吐或总墙钟吞吐；执行器、构筑、局长与并发数变化都会影响 |
 | `Collection/{source}/Aborted_Games` | 已记录的重置/解析/标签等失败局数，按实际对手归类 | 上涨需结合异常日志；进程被强杀后尚未发布的计数不可恢复，不能视为完整故障率 |
 | `Collection/{source}/Assigned_Workers` | 本轮初始分配给该来源的Worker数 | 不是样本配额，未包含由其他来源Worker承担的额外RuleBot单局；历史池为空时实际回退到self |
@@ -317,6 +318,15 @@ Worker会分别累计完整终局与可信截断。实时面板在合并前显�
 最终有效数量；进程丢失文件时两者可能不同。单局审计的`steps`包含双方模型交互，不能替代这里的
 训练行数。细分CPU/中央推理/WindBot计时沿用原账本，在对局收尾时更新，额外启动/保存时间只进入占用秒。
 配额模式根据逐局有效样本/任务耗时的平滑估计分配并发，面板中的每Worker秒样本使用包含启动、空闲等待和收尾的完整占用口径，两者不能直接当成同一个分母。新进程重新估计吞吐，不从检查点恢复旧机器速度。概率模式保持原分配方式。
+
+在 **文本（Text）** 的 `Performance_Details/Collection` 查看每轮汇总。对照独立推理报告前，先核对运行标识 `run_id`、轮次 `iteration` 和实收步数 `accepted_rollout_steps`。
+
+- 在实收步数相近的轮次比较 `sources`。`t_central` 上升可能包含排队和自对局双侧推理。历史对手另看 `t_local_opponent` 与 `t_pass1_cpu`。各时间按并行进程相加。`place_skips_central` 和 `place_skips_local` 统计中央与历史席省去的单格预打分次数，含中途回滚对局已经完成的工作。
+- `batch_wait_ms` 是取完队列后整批共用的补等预算。若中央往返缩短，同时检查平均批量和每秒实收样本。批量变小可能抵消等待减少的收益。
+- 配额模式下，`sources` 中的 `task_wait_seconds` 汇总领局等待，`final_wait_seconds` 是其中已确认停止或到期的最后一次等待。等待按上一个来源归类，初始空闲暂记自对局。某来源末次等待长，可能只是它先完成任务。各 Worker 并行等待，秒数相加可以超过整轮耗时。
+- `active_worker_seconds` 从原占用中扣除领局等待一次，保留初始化、对局及写盘。`steps_per_active_worker_second` 用实收样本除以该时间，分母为零时留空。若原吞吐下降、扣除等待后稳定且末次待命增加，先排查最后完成的来源。若两种吞吐一起下降，再对照编码、推理和对手耗时。概率模式没有领局等待。
+- 启用 CUDA 图时，用 `round_eager_batches` 除以它和 `round_captures`、`round_replays` 三项之和，得到常规动作批的普通前向占比。占比下降时还要确认实收吞吐是否上升。`round_replacements` 中若换入后重放次数 `replays` 少、捕获耗时 `capture_ms` 长，收益可能有限。`round_growth_block` 记录阻止换入较大批量的显存检查结果。
+- 开启分段诊断后，先对比 `complete_profiles` 和 `observed_workers` 再看 `worker_backends` 的汇总耗时，末次等待已包含在领局总等待中。用 `collection_cuda_memory` 对照采集显存峰值。逐进程明细和微批抽样时间仍保存在独立诊断 JSON。
 
 历史 ONNX 单局日志统计完整前向、状态复用和变化后重算的次数。`Collection/hist/Steps_Per_Worker_Second` 同时受对手决策次数、会话加载和并发影响。中央推理往返包含自对局双方、排队、等候微批、搬运及前向。历史对手 CPU 和 WindBot 响应另外计时。
 

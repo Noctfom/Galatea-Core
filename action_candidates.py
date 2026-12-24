@@ -221,6 +221,13 @@ def _reduce_macro_options(scored, slots, rng, cover_sizes):
     return [scored[i][0] for i in chosen]
 
 
+def can_skip_place_prepass(message, *, max_actions=MAX_ACTIONS):
+    """只有完整的单格询问能保证所有选项按原序进入最终评分"""
+    # 32 个位置加至多一个取消，格子生成不依赖预评分，槽位足够时也不会按分数抽选
+    return (len(message) == 7 and message[0] in (18, 24) and message[1] in (0, 1)
+            and message[2] in (0, 1) and max_actions >= 33)
+
+
 def build_macro_action_pool(
     msg_type,
     msg_payload,

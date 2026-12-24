@@ -326,7 +326,7 @@ def render_arena_deck_source(prefix, catalog, allow_follow=False):
 # ==========================================
 # 🚀 全局版本控制与智能探测器
 # ==========================================
-LOCAL_VERSION = "3.21.13"  # 当前本地版本号
+LOCAL_VERSION = "3.21.16"  # 当前本地版本号
 REMOTE_VERSION_URL = "https://raw.githubusercontent.com/Noctfom/Galatea-Core/main/version.txt"
 
 @st.cache_data(ttl=10800, show_spinner=False) # 缓存 3 小时，绝不拖慢用户启动速度
@@ -696,15 +696,20 @@ def render_training_runtime():
         st.caption(_("按训练模型自己的动作计数，排除对手动作与已回滚样本；合并前的提交数仍可能因进程异常或文件丢弃而减少", "Counts the training model's actions only, excluding opponent actions and rolled-back rows. Before merging, counts can still decrease if a worker or file is lost"))
         names = {'rule': 'RuleBot', 'windbot': 'WindBot', 'hist': _("历史模型", "Historical models"), 'self': _("自对局", "Self-play")}
         rows = []
+        # 旧进程的状态没有领局计时，继续展示原有占用口径
+        show_active = quota_mode and all('active_worker_seconds' in row for row in collection['sources'].values())
         for source, row in collection['sources'].items():
             steps = row.get('accepted_steps', row['committed_steps'])
-            seconds = row['worker_seconds']
+            seconds = row['active_worker_seconds' if show_active else 'worker_seconds']
             rows.append({_('来源', 'Source'): names[source],
                 _('目标样本比例' if quota_mode else '抽选比例', 'Target sample share' if quota_mode else 'Worker probability'): f"{config.get('league_weights', {}).get(source, 0):.1%}",
                 _('初始分配Worker' if quota_mode else '本轮分配Worker', 'Initially assigned workers' if quota_mode else 'Assigned workers'): collection.get('assigned_workers', {}).get(source, 0),
                 _('样本数', 'Samples'): int(steps), _('实际样本占比', 'Actual sample share'): f"{steps / max(1, total):.1%}",
-                _('Worker占用秒', 'Worker-seconds'): round(seconds, 1),
-                _('每Worker秒样本', 'Samples per worker-second'): round(steps / max(seconds, 1e-6), 2),
+                _('扣除等待后用时（Worker秒）' if show_active else 'Worker占用秒',
+                  'Active worker-seconds' if show_active else 'Worker-seconds'): round(seconds, 1),
+                _('样本/Worker秒（已扣等待）' if show_active else '每Worker秒样本',
+                  'Samples per active worker-second' if show_active else 'Samples per worker-second'):
+                    round(steps / seconds, 2) if seconds > 0 else None,
                 _('完整终局', 'Terminal games'): int(row['completed_games']),
                 _('可信截断', 'Valid truncations'): int(row['truncated_games']),
                 _('异常丢弃局', 'Aborted games'): int(row['aborted_games'])})
@@ -717,6 +722,11 @@ def render_training_runtime():
                     _("当前承接Worker", "Workers assigned now"): quota['inflight_workers'][source]})
         st.dataframe(pd.DataFrame(rows), hide_index=True, **REPLAY_DATAFRAME_WIDTH)
         st.caption(_("占用时间合计所有Worker的启动、对局和收尾，并行时可大于整轮耗时。样本配额模式允许整局收尾超额；概率模式不保证样本占比。一个Worker可先后参与多个来源", "Worker-seconds sum startup, games and cleanup and may exceed elapsed time. Quotas allow full-game overshoot; worker probabilities do not guarantee sample shares. A worker can serve several sources"))
+        if show_active:
+            waiting = sum(row['task_wait_seconds'] for row in collection['sources'].values())
+            final = sum(row['final_wait_seconds'] for row in collection['sources'].values())
+            st.caption(_(f"领取任务累计等待 {waiting:.1f} Worker秒，其中已确认的末次待命 {final:.1f} Worker秒。表中已扣除领局等待，仍包含初始化和写盘。原始占用见下方耗时组成",
+                         f"Workers spent {waiting:.1f} worker-seconds waiting for assignments, including {final:.1f} in confirmed final waits. The table excludes these waits and includes startup and writes. See the timing breakdown for total occupancy."))
         if collection.get('quota', {}).get('rule_supplement'):
             st.caption(_("RuleBot目标1表示独立补一局有效对局，完整样本仍全部保留，不是只保留一条动作", "RuleBot target 1 requests one additional game with valid model actions; all of that game's samples are retained"))
         if collection.get('quota', {}).get('capacity_limited'):
@@ -732,6 +742,11 @@ def render_training_runtime():
                 't_central': _("中央往返秒", "Central round-trip seconds"), 't_local_opponent': _("历史CPU前向秒", "Historical CPU forward seconds"),
                 't_pass1_cpu': _("历史Pass1秒", "Historical Pass1 seconds"), 't_windbot': _("WindBot秒", "WindBot seconds"),
                 't_rule_bot': _("规则/宏池秒", "Rule / macro-pool seconds")}
+            if show_active:
+                timing_names = {'worker_seconds': _("原始Worker秒", "Total worker-seconds"),
+                                'task_wait_seconds': _("领局等待秒", "Assignment wait seconds"),
+                                'final_wait_seconds': _("其中末次待命秒", "Of which final wait seconds"), **timing_names}
+                st.caption(_("等待沿用上一个来源归类，首次领局前暂记自对局。末次待命包含在领局等待中", "Waits follow the preceding source. Initially idle workers use self-play until their first assignment. Final waits count toward assignment waits."))
             st.dataframe(pd.DataFrame([{_('来源', 'Source'): names[source], **{label: round(row[key], 2)
                 for key, label in timing_names.items()}} for source, row in collection['sources'].items()]),
                 hide_index=True, **REPLAY_DATAFRAME_WIDTH)

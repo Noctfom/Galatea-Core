@@ -28,6 +28,7 @@ from action_candidates import (
     MODEL_ACTION_MSGS,
     build_action_state_key,
     build_macro_action_pool,
+    can_skip_place_prepass,
 )
 from auxiliary_targets import (
     allocate_auxiliary_target_columns,
@@ -1290,52 +1291,57 @@ def worker_process(
                                 # [前置意图感知] 先问问网络喜欢哪张卡
                                 base_actions = list(brain.current_valid_actions)
                                 probs = np.ones(len(base_actions), dtype=np.float64)
-                                try:
-                                    # 📍 桩点 B1：精准分离 Pass 1 的表征生成耗时
-                                    t_enc_p1 = time.monotonic()
-                                    dict_pass1 = current_agent.encoder.encode(current_snap, player_id=player)
-                                    if is_training_agent or opp_type == 'self':
-                                        opening.apply(dict_pass1, learner=is_training_agent)
-                                    perf_ledger['t_encoder'] += (time.monotonic() - t_enc_p1)
-                                    
-                                    # 📍 桩点 C1：精准分离 Pass 1 的本地推理耗时
-                                    t_infer_p1 = time.monotonic()
-                                    # 【大一统分流点 A】判断此轮推演是否具备全实时训练资格
-                                    # 如果当前是主特工在操作（P0），或者是自对局模式下的对手（P1 Self），一律走 ZMQ 绑定 GPU 中枢
-                                    if is_training_agent or (
-                                        episode_opp_config["mode"] == "ai"
-                                        and episode_opp_config["type"] == "self"
-                                    ):
-                                        # 零拷贝填入超导通道
-                                        profile_fill_start = time.perf_counter_ns() if inference_profile else 0
-                                        for k, v in dict_pass1.items():
-                                            if k in shared_buffers[worker_id]:
-                                                shared_buffers[worker_id][k].copy_(v.squeeze(0))
-                                        
-                                        # 只在响应号和共享完成号一致时取得当前 Pass1 分数快照。
-                                        raw_logits = request_central_result(
-                                            shared_logits[worker_id],
-                                            "Pass1",
-                                            time.perf_counter_ns() - profile_fill_start if inference_profile else 0,
-                                        ).numpy()
-                                        probs = torch.softmax(torch.tensor(raw_logits), dim=-1).numpy()
-                                        perf_ledger['t_central'] += (time.monotonic() - t_infer_p1)
-                                        
-                                    # 如果是历史存档老模型（P1 Hist），执行宿主本地独立剥离推演（ONNX 优先，CPU 兜底）
-                                    else:
-                                        ort_outs = run_historical_onnx(dict_pass1, 'pass1')
-                                        if ort_outs is not None:
-                                            probs = torch.softmax(torch.tensor(ort_outs[0]), dim=-1).squeeze(0).numpy()
+                                if can_skip_place_prepass(msg):
+                                    # 单格询问直接编码最终候选，历史席清掉未被前一询问消费的临时局面
+                                    local_history = not is_training_agent and opp_type == 'hist'
+                                    if local_history and isinstance(ort_session_p1, HistoricalOnnxSession):
+                                        ort_session_p1.cache = None
+                                    counter = 'place_skips_local' if local_history else 'place_skips_central'
+                                    perf_ledger[counter] = perf_ledger.get(counter, 0) + 1
+                                else:
+                                    try:
+                                        # 先编码基础候选，最终评分时只更新本次询问的动作字段
+                                        t_enc_p1 = time.monotonic()
+                                        dict_pass1 = current_agent.encoder.encode(current_snap, player_id=player)
+                                        if is_training_agent or opp_type == 'self':
+                                            opening.apply(dict_pass1, learner=is_training_agent)
+                                        perf_ledger['t_encoder'] += (time.monotonic() - t_enc_p1)
+
+                                        t_infer_p1 = time.monotonic()
+                                        # 学习席和自对局另一席都用中央推理
+                                        if is_training_agent or (
+                                            episode_opp_config["mode"] == "ai"
+                                            and episode_opp_config["type"] == "self"
+                                        ):
+                                            profile_fill_start = time.perf_counter_ns() if inference_profile else 0
+                                            for k, v in dict_pass1.items():
+                                                if k in shared_buffers[worker_id]:
+                                                    shared_buffers[worker_id][k].copy_(v.squeeze(0))
+
+                                            # 只取响应号和共享完成号一致的本次预打分
+                                            raw_logits = request_central_result(
+                                                shared_logits[worker_id],
+                                                "Pass1",
+                                                time.perf_counter_ns() - profile_fill_start if inference_profile else 0,
+                                            ).numpy()
+                                            probs = torch.softmax(torch.tensor(raw_logits), dim=-1).numpy()
+                                            perf_ledger['t_central'] += (time.monotonic() - t_infer_p1)
+
+                                        # 历史对手在本地推理，优先采用已挂载的 ONNX
                                         else:
-                                            with torch.no_grad():
-                                                v_input = {k: v.to(current_agent.device) for k, v in dict_pass1.items() if isinstance(v, torch.Tensor)}
-                                                action_logits, _, _ = current_agent.net(v_input)
-                                                probs = torch.softmax(action_logits, dim=-1).squeeze(0).cpu().numpy()
-                                        perf_ledger['t_pass1_cpu'] += (time.monotonic() - t_infer_p1)
-                                        
-                                    same_prompt_inputs = dict_pass1
-                                except Exception as e:
-                                    print(f"⚠️ [Worker {worker_id}] 意图感知阶段发生错误，跳过打分: {e}")
+                                            ort_outs = run_historical_onnx(dict_pass1, 'pass1')
+                                            if ort_outs is not None:
+                                                probs = torch.softmax(torch.tensor(ort_outs[0]), dim=-1).squeeze(0).numpy()
+                                            else:
+                                                with torch.no_grad():
+                                                    v_input = {k: v.to(current_agent.device) for k, v in dict_pass1.items() if isinstance(v, torch.Tensor)}
+                                                    action_logits, _, _ = current_agent.net(v_input)
+                                                    probs = torch.softmax(action_logits, dim=-1).squeeze(0).cpu().numpy()
+                                            perf_ledger['t_pass1_cpu'] += (time.monotonic() - t_infer_p1)
+
+                                        same_prompt_inputs = dict_pass1
+                                    except Exception as e:
+                                        print(f"⚠️ [Worker {worker_id}] 意图感知阶段发生错误，跳过打分: {e}")
 
                                 t_rule_anchor = time.monotonic()# 计时器4
                                 current_macro_pool = build_macro_action_pool(

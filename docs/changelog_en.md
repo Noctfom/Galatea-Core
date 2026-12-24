@@ -4,6 +4,24 @@
 
 ---
 
+## [v3.21.16] - 2026-12-24
+
+- Reduce the central inference batching window in training from 3 ms to 1 ms after collecting queued requests
+- In sample quota mode, report total time spent waiting for tasks and the final wait ending with a stop signal or deadline
+- Keep task allocation, model interfaces and learning rules unchanged
+
+## [v3.21.15] - 2026-12-24
+
+- Gather training requests in order with one operation per data type in `packed` mode. A single request still uses a direct copy
+- Reuse field views over fixed CUDA Graph input buffers for matching batch sizes. Each batch supplies fresh data
+- Keep the `fields` path, batching window, training settings and model interface unchanged
+
+## [v3.21.14] - 2026-12-24
+
+- Skip the unused preliminary scoring pass for single-zone prompts in training, including historical opponents. The model still scores every final choice. Identical seeds can now lead to different samples
+- Allow up to four CUDA Graph replacements per collection when a new batch size becomes frequent. Check device headroom before moving to a larger graph
+- Record a per-iteration collection summary under TensorBoard Text, including graph usage and saved preliminary passes
+
 ## [v3.21.13] - 2026-12-23
 
 - Prioritize frequent batch sizes within the existing 16 CUDA Graph slots. Rebuild graphs each iteration and isolate temporary bootstrap inputs

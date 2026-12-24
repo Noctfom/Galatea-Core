@@ -778,7 +778,7 @@ do not train the model.
 | `requests.Pass1` / `Pass2` / `unlabelled` | Request counts and millisecond distributions for lookup, action and unlabelled requests |
 | `input_fill` | Worker writes encoded inputs into shared slots; excludes Encoder computation |
 | `submit_to_receive` | Before Worker send to server receive, including queueing while previous batches run, transport and scheduling |
-| `server_wait` | Receive to gathering dispatch, including the 3ms microbatch window and assembly |
+| `server_wait` | Receive to gathering dispatch, including the batching wait, assembly and scheduling delays |
 | `submit_to_reply` | Before send to all replies in the batch being sent; excludes input filling, client resumption and result clone, not an exact per-request reply timestamp |
 | `collection_seconds` / `accepted_rollout_steps` | Whole-iteration collection seconds and accepted training steps for context, not the diagnostic-window denominator |
 
@@ -803,16 +803,19 @@ Select Central Inference Data Transfer in the training WebUI or use the CLI:
 | Batched Transfer (recommended) | `--inference-transport packed`, default | Normal CPU/CUDA training; reduces overhead from many small copies |
 | Per-field Transfer (original) | `--inference-transport fields` | Compare performance with the original method or investigate problems with batched transfer |
 
-Each observation contains 119 fields, including scene cards, action candidates, event history and current prompt context.
-The original method allocates shared storage per field, then gathers and transfers each field
-separately. Batched transfer puts fields of the same data type into continuous storage, currently
-eight blocks, while retaining each field's name, shape and numeric type.
+The model protocol defines 119 input fields. When opponent opening FiLM is enabled, main training adds
+an internal `opponent_opening_override` field for oracle games. It stays outside the ONNX interface.
+The `fields` path gathers and transfers each field separately. The default `packed` path groups fields
+by data type into eight contiguous blocks, preserving field names, shapes and precision.
 
-Workers write directly through field views. The server gathers blocks in request order, transfers
-them, and reconstructs field views by offset on the compute device. CUDA uses pinned CPU staging
-and reusable device buffers; CPU mode uses ordinary memory. Most fields remain views over the
-blocks. Floating-point fields regain contiguous layouts before network computation, with device-side
-copies where needed. Observation information and numeric precision are retained.
+Workers write observations directly into shared memory through field views. The server uses the same
+ordered list of worker IDs to gather all requested rows in each block. A single request uses a direct
+row copy. CPU inference uses ordinary memory. CUDA uses pinned host memory and fixed device buffers.
+
+For CUDA Graphs, the server can reuse field views for the same batch size while the device buffers
+stay fixed. Each view specifies where to read a field and how to interpret its shape. Every batch
+overwrites the active rows with the current observations, even when a different set of workers
+submits the same number of requests. The network computes fresh predictions for every batch.
 
 Both methods provide the same observation information; model size does not determine the choice.
 Batching reduces shared-storage objects and copy scheduling, while observation and rollout data
@@ -834,9 +837,13 @@ The server automatically captures forward passes for exact batch sizes without a
 Shared slots, request order and completion IDs retain their behavior. Sampling, log-prob calculation
 and result delivery stay outside graphs. Packed transfers reuse device storage and make float fields
 contiguous inside the graph; per-field transfers use fixed device buffers. At most 16 batch sizes are
-cached, with normal inference for additional sizes.
+cached at once. Uncached sizes can still run immediately through regular inference.
 
-When the previous iteration used more than 16 distinct action batch sizes, the trainer reserves up to 12 slots for the most frequent sizes seen at least twice. Smaller sizes win ties. Other slots go to new sizes in arrival order. A batch that would take a reserved slot runs immediately without a graph. When the same size appears again, it can take the lowest-priority unused reservation. Captured graphs stay in place. The first iteration, changed sampling settings and replaced model storage start without reservations.
+When the previous iteration used more than 16 distinct action batch sizes, the trainer reserves up to 12 slots for the most frequent sizes seen at least twice. Smaller sizes win ties. Other slots go to new sizes in arrival order. A batch that would take a reserved slot runs immediately without a graph. When the same size appears again, it can take the lowest-priority unused reservation. The first iteration, changed sampling settings and replaced model storage start without reservations.
+
+Once all 16 slots are occupied, the trainer compares counts for this iteration. If an uncached size has occurred at least 64 more times than the least frequent cached size, it can take that slot. Larger cached sizes lose ties. The trainer releases the old graph first and makes at most four replacement attempts per iteration. A late switch can cost more time than it saves.
+
+Before admitting a larger size, the trainer estimates headroom for warm-up and capture using twice the new size times current PyTorch reserved bytes divided by the sum of cached sizes. If device free memory falls below that estimate or the query fails, further size increases through replacement are blocked for that iteration. This estimate cannot guarantee a fixed memory peak. The initial 16 slots and normal capture failure handling are unchanged.
 
 Only batch sizes carry over for this optimization. Workers and graphs are rebuilt each iteration. Mixed action and bootstrap batches use a regular forward pass because their temporary input addresses change. Reservation works with diagnostics off.
 
@@ -850,8 +857,10 @@ GPU cache. The next collection captures the updated weights again, paying setup 
 AMP weight caching is disabled inside capture. Replacing parameter/buffer objects or storage invalidates
 graphs; capture failure logs one reason and uses normal forward thereafter. Actions, log-probs, values
 and optional logits share one CPU transfer; the server does not retain the previous GPU outputs.
-The existing 3ms batching budget uses blocking waits on Linux and nonblocking checks with scheduler
-yields on Windows, avoiding short waits expanding to roughly15ms. These caches require
+After draining queued requests, the server allows 1 ms for the whole batch to fill. New arrivals share
+the same deadline. Dispatch starts as soon as all active workers are represented. Linux polls in
+milliseconds. Windows uses nonblocking checks and yields. Scheduling and request handling can extend
+the observed time. Different batch sizes can change the sampling sequence with the same seed. These caches require
 no distributed or manually maintained assets. Observations, precision, network parameters, sampling,
 learning objectives and checkpoint format retain their meaning.
 
@@ -1048,6 +1057,8 @@ class ONNXWrapper(torch.nn.Module):
 <a id="historical-opponent-state-reuse-3172"></a>
 
 #### Historical-opponent state reuse
+
+For Type 18 and 24, a six-byte prompt requesting zero or one zone yields at most 32 choices and one cancel option. All fit the 120 action slots in their original order. Training workers skip Pass1 in this case on both the central and historical paths. They build the final actions, encode the same visible state, mask previously rejected choices and run Pass2 as usual. Multi-zone prompts still use Pass1. Removing a discarded central draw changes the random sequence for later samples. Arena and replay processing are unchanged.
 
 Material and multi-selection prompts use Pass1 for individual-card priorities and Pass2 to score macro-action candidates. Loading a historical opponent analyzes the existing graph, exposes the state tensors needed by the action head in memory, and derives an action subgraph. Pass1 computes the state; Pass2 reuses computation independent of `act_*` and recomputes all action-dependent nodes. Policy, value, planning, deck FiLM and semantic formulas and weights are unchanged.
 
