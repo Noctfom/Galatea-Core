@@ -122,6 +122,82 @@ except RuntimeError:
 # ==============================================================================
 
 
+def run_semantic_command(args, output_path):
+    """按原操作顺序构建语义，接续时所有输出均落在同一临时目录"""
+    from semantic_assets import (
+        clear_local_semantic_assets,
+        invalidate_static_semantic_assets,
+        synchronize_remote_semantic_bundle,
+        audit_code_semantic_quality,
+    )
+    from semantic_lookup import ensure_static_semantic_assets
+
+    output_directory = os.path.dirname(output_path)
+    local_update = bool(args.local_update or args.embed)
+    semantic_ready = False
+    if args.clear:
+        removed = clear_local_semantic_assets(
+            output_directory,
+            knowledge_base_filename=os.path.basename(output_path),
+        )
+        print(f"🧨 已物理清除 {len(removed)} 个本地语义资产。")
+
+    if args.sync:
+        print(f"🌐 正在仅同步远程语义资产: {args.remote_url}")
+        sync_result = synchronize_remote_semantic_bundle(
+            args.remote_url,
+            output_directory,
+            knowledge_base_filename=os.path.basename(output_path),
+            github_mirror=args.github_mirror,
+        )
+        if sync_result["installed_code_semantics"]:
+            print("✅ 远程结构语义、Hash 映射及代码向量已同步完成。")
+            semantic_ready = True
+        else:
+            print("⚠️ 远程代码向量不完整，已仅安装结构语义；可启用 --local-update 重建向量。")
+
+    if local_update:
+        print('♻️ 语义内容更新后，编号和向量编码器兼容的旧模型可继承权重；精确重放仍需原语义资产。')
+        print("🔍 启动本地 Lua 语义接续更新...")
+        from lua_parser import YGOProLuaParser
+        if not os.path.isdir(args.script_dir):
+            raise FileNotFoundError(f'找不到本地 Lua 目录: {args.script_dir}')
+        semantic_parser = YGOProLuaParser(script_dir=args.script_dir)
+        semantic_parser.run_batch(
+            output_file=output_path,
+            clear_existing=False,
+            remote_url=None,
+        )
+        print("🧬 启动代码语义向量接续检查...")
+        from code_embedder import CodeSemanticEmbedder
+        embedder = CodeSemanticEmbedder()
+        embedding_path = os.path.join(
+            output_directory,
+            'code_embeddings.npy',
+        )
+        embedder.generate_embeddings(
+            kb_file=output_path,
+            output_file=embedding_path,
+            incremental=True,
+            preserve_encoder=True,
+        )
+        invalidate_static_semantic_assets(output_directory)
+        semantic_ready = True
+    elif not args.sync and not args.clear:
+        print("⚠️ 未选择任何操作；请使用 --sync 和/或 --local-update。")
+    if semantic_ready:
+        lookup = ensure_static_semantic_assets(output_directory, knowledge_base_filename=os.path.basename(output_path))
+        print(
+            "📦 静态语义运行资产已生成: "
+            f"{lookup.card_vocabulary.card_count} 张卡 / "
+            f"{len(lookup.runtime_effect_bindings)} 个运行时效果绑定"
+        )
+        quality = audit_code_semantic_quality(output_directory, knowledge_base_filename=os.path.basename(output_path))
+        print(f"🧪 代码语义质量：{quality['distinct_vectors']} 个不同向量 / {quality['effect_slots']} 槽")
+        for warning in quality['warnings']:
+            print(f'⚠️ {warning}')
+
+
 def run_training_command(args, parser):
     """在单 Trainer 互斥锁内完成训练配置解析、初始化和训练循环。"""
     try:
@@ -707,77 +783,14 @@ def main():
 
     elif args.command == 'parse':
         print("🧠 启动语义资产管理模块...")
-        from semantic_assets import (
-            clear_local_semantic_assets,
-            invalidate_static_semantic_assets,
-            synchronize_remote_semantic_bundle,
-            audit_code_semantic_quality,
-        )
-        from semantic_lookup import ensure_static_semantic_assets
+        if args.local_update or args.embed:
+            from semantic_assets import staged_semantic_update
+            with staged_semantic_update(args.output) as output_path:
+                run_semantic_command(args, output_path)
+            print("✅ 已校验并安装本地语义资产。")
+        else:
+            run_semantic_command(args, os.path.abspath(args.output))
 
-        output_path = os.path.abspath(args.output)
-        output_directory = os.path.dirname(output_path)
-        local_update = bool(args.local_update or args.embed)
-        semantic_ready = False
-        if args.clear:
-            removed = clear_local_semantic_assets(
-                output_directory,
-                knowledge_base_filename=os.path.basename(output_path),
-            )
-            print(f"🧨 已物理清除 {len(removed)} 个本地语义资产。")
-
-        if args.sync:
-            print(f"🌐 正在仅同步远程语义资产: {args.remote_url}")
-            sync_result = synchronize_remote_semantic_bundle(
-                args.remote_url,
-                output_directory,
-                knowledge_base_filename=os.path.basename(output_path),
-                github_mirror=args.github_mirror,
-            )
-            if sync_result["installed_code_semantics"]:
-                print("✅ 远程结构语义、Hash 映射及代码向量已同步完成。")
-                semantic_ready = True
-            else:
-                print("⚠️ 远程代码向量不完整，已仅安装结构语义；可启用 --local-update 重建向量。")
-
-        if local_update:
-            print('♻️ 语义内容更新后，编号和向量编码器兼容的旧模型可继承权重；精确重放仍需原语义资产。')
-            print("🔍 启动本地 Lua 语义接续更新...")
-            from lua_parser import YGOProLuaParser
-            semantic_parser = YGOProLuaParser(script_dir=args.script_dir)
-            semantic_parser.run_batch(
-                output_file=args.output,
-                clear_existing=False,
-                remote_url=None,
-            )
-            print("🧬 启动代码语义向量接续检查...")
-            from code_embedder import CodeSemanticEmbedder
-            embedder = CodeSemanticEmbedder()
-            embedding_path = os.path.join(
-                os.path.dirname(os.path.abspath(args.output)),
-                'code_embeddings.npy',
-            )
-            embedder.generate_embeddings(
-                kb_file=args.output,
-                output_file=embedding_path,
-                incremental=True,
-            )
-            invalidate_static_semantic_assets(output_directory)
-            semantic_ready = True
-        elif not args.sync and not args.clear:
-            print("⚠️ 未选择任何操作；请使用 --sync 和/或 --local-update。")
-        if semantic_ready:
-            lookup = ensure_static_semantic_assets(output_directory, knowledge_base_filename=os.path.basename(output_path))
-            print(
-                "📦 静态语义运行资产已生成: "
-                f"{lookup.card_vocabulary.card_count} 张卡 / "
-                f"{len(lookup.runtime_effect_bindings)} 个运行时效果绑定"
-            )
-            quality = audit_code_semantic_quality(output_directory, knowledge_base_filename=os.path.basename(output_path))
-            print(f"🧪 代码语义质量：{quality['distinct_vectors']} 个不同向量 / {quality['effect_slots']} 槽")
-            for warning in quality['warnings']:
-                print(f'⚠️ {warning}')
-        
     elif args.command == 'update':
         print("🌐 启动自动同步更新模块...")
         import update_tools

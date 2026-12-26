@@ -3,17 +3,22 @@
 import json
 import hashlib
 import os
+import shutil
 import tempfile
 import zipfile
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from contextlib import contextmanager
 
 import numpy as np
 
 from effect_slot_binding import build_runtime_effect_binding_catalog
 from public_hint_semantics import build_public_hint_catalog
-from code_semantic_provenance import CODE_EMBEDDINGS_META_FILENAME, read_code_metadata, source_identity
+from code_semantic_provenance import (
+    CODE_EMBEDDINGS_META_FILENAME, compatible_encoder_identity, file_sha256,
+    read_code_metadata, source_identity,
+)
 
 
 KNOWLEDGE_BASE_FILENAME = "knowledge_base.json"
@@ -42,6 +47,72 @@ DEFAULT_SEMANTIC_REPOSITORY_URL = "https://github.com/Noctfom/Galatea-Core.git"
 MAX_CODE_EMBEDDINGS_BYTES = 2 * 1024 * 1024 * 1024
 MAX_CODE_EMBEDDING_INDEX_BYTES = 256 * 1024 * 1024
 MAX_KNOWLEDGE_BASE_BYTES = 512 * 1024 * 1024
+
+
+@contextmanager
+def staged_semantic_update(output_file):
+    """在同盘副本完成提取、编码及编译，校验成功后才逐文件替换"""
+    from semantic_lookup import load_static_semantic_assets
+
+    output = Path(output_file).absolute()
+    root = output.parent.resolve()
+    names = (output.name, *SEMANTIC_ASSET_FILENAMES[1:], *STATIC_SEMANTIC_ASSET_FILENAMES)
+    if len(set(name.casefold() for name in names)) != len(names):
+        raise ValueError("knowledge base filename conflicts with another semantic asset")
+    root.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(dir=root, prefix=".semantic-build-"))
+    backup = stage / "previous"
+    keep_backup = False
+    try:
+        original = {}
+        for name in names:
+            path = root / name
+            if path.is_symlink() or (path.exists() and not path.is_file()):
+                raise ValueError(f"invalid semantic asset path: {path}")
+            if path.is_file():
+                shutil.copyfile(path, stage / name)
+                original[name] = file_sha256(stage / name)
+
+        yield stage / output.name
+
+        # 包括同步后接续提取的组合命令，远程基座也不能替换原有的编码器
+        compiled = load_static_semantic_assets(stage, verify_source_files=True, verify_logical_hash=True)
+        if CODE_EMBEDDINGS_META_FILENAME in original:
+            previous = validate_code_semantic_assets(root, required=True)['metadata']
+            if (compatible_encoder_identity(previous['encoder']) != compiled.code_encoder
+                    or previous['policy'] != compiled.code_policy):
+                raise ValueError('编码器或分块规则与原语义库不兼容，请在空目录独立构建')
+
+        changes = []
+        backup.mkdir()
+        for name in names:
+            path = root / name
+            if path.is_symlink() or (file_sha256(path) if path.exists() else None) != original.get(name):
+                raise RuntimeError(f'更新期间资产已被其他进程修改，取消覆盖: {path}')
+            if file_sha256(stage / name) != original.get(name):
+                if name in original:
+                    shutil.copyfile(path, backup / name)
+                changes.append(name)
+        installed = []
+        try:
+            for name in changes:
+                os.replace(stage / name, root / name)
+                installed.append(name)
+        except BaseException:
+            for name in reversed(installed):
+                try:
+                    if name in original:
+                        os.replace(backup / name, root / name)
+                    else:
+                        (root / name).unlink()
+                except OSError:
+                    keep_backup = True
+            if keep_backup:
+                raise RuntimeError(f'语义资产恢复未完成，保留备份供恢复: {backup}')
+            raise
+    finally:
+        if not keep_backup:
+            shutil.rmtree(stage, ignore_errors=True)
 
 
 def invalidate_static_semantic_assets(target_directory):

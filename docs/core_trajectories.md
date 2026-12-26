@@ -1,6 +1,6 @@
 # 规范 Core 轨迹、AI 预测回放与外部数据入口
 
-本文档适用于 **v3.21.24**，模型协议 **4**、检查点格式 **3**、观测修订 **27**。选撤事件的目标含义见[每席可见历史](public_observations.md#visible-history)。
+本文档适用于 **v3.22.1**，模型协议 **4**、检查点格式 **3**、观测修订 **28**。选撤事件的目标含义见[每席可见历史](public_observations.md#visible-history)。
 规范轨迹与预测回放于 3.13.1 引入，固定 Core 解码修正于 3.13.2 完成，
 公开观测于 3.13.3 补齐，外部数据入口与隔离门禁于 3.13.5 接入。
 `TRAJECTORY_SCHEMA_VERSION=2` 独立维护于 `core_trajectory.py`，新增固定报文身份及空连锁
@@ -247,7 +247,7 @@ capture.finish(winner=winner, reason=reason, core_terminal=real_msg_win_seen)
 （在采集环境调用 `runtime_asset_identity(env)` 的原始结果）。转换会逐字节核对内核输出，
 逐条核对行动方、响应及真实终局。单方捕获只能用于诊断。
 
-3.17.7 支持从已知观测修订 14、15、16 的完整原始捕获重新编码。内核、卡库、已载入的
+支持从已知观测修订 14 至 27 的完整原始捕获重新编码。内核、卡库、已载入的
 Lua 与卡片数据、精确词表及语义资源必须与录制时匹配。新轨迹在 `ingress.observation_rebuild`
 记录源和目标观测身份，并与原始捕获共用开局和对局标识。已编码的规范轨迹及 BC 缓存
 仍按各自的观测身份核验。评测来源在重编码后仍用于评测。

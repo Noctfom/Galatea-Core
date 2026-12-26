@@ -4,6 +4,24 @@
 
 ---
 
+## [v3.22.1] - 2026-12-26
+
+- Four additional Lua effects now occupy their own slots. Two event listeners contribute code to the draw effect. Existing slots and category IDs keep their meanings.
+- The single-card viewer lists event or effect codes, ranges and categories. It flags shared, borrowed or missing descriptions when checking the local CDB.
+- The Windows package omits the root Linux library and local semantic build backups. The bundled Linux kernel is unchanged.
+- Model protocol 4, observation revision 28 and checkpoint format 3 remain in use. Install the semantic assets together. Compatible PTH checkpoints can resume training. Re-export ONNX models with a changed semantic prefix.
+
+## [v3.22.0] - 2026-12-24
+
+- Observation revision 28 reserves legal phase changes and optional chain passes when a menu exceeds 120 actions. Compatible PTH files can resume. Re-export ONNX and align Link candidate order before deployment
+- Training measures LP and zone counts at the first chain end and immediately before the first turn change within each transition. Full events, rewards and GAE retain their previous boundaries
+- Replays show Type14 options using the recorded description number and text. Older recordings can use local card text. Unknown options retain their original numbers
+- Lua extraction respects local callback scope and includes verified activity counter registrations and filters. Extra card references no longer spill into numeric features
+- Local semantic updates validate staged assets before installation. Compatible checkpoints retain their weights. Re-export ONNX files when their semantic prefix changes
+- The condition vocabulary now supports 256 IDs while preserving the original 128 and the 16 positions per effect slot. Older checkpoints gain zero-filled projection columns and Adam moments on load. Newly saved PTH files and tables with extended IDs need updated readers
+- Lua conditions use whole constants and argument positions from slot registrations and card callbacks. Both ordinary and custom effects separate values from referenced card IDs. Update existing ONNX files for the new semantics
+- Lua categories and descriptions now follow the actual effect object, clone overrides and registered operation. Confirmed effect codes receive separate templates. The generator preserves learned IDs and stores template identities for rebuilds
+
 ## [v3.21.24] - 2026-12-24
 
 - PPO checks the pre-clipping gradient norms of the backbone, planner and auxiliary heads before each optimizer step. If any norm is nonfinite, the entire minibatch is skipped and counted once in `PPO_Update/Nonfinite_Batches`. Parameters, Adam state and update counters stay unchanged

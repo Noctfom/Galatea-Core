@@ -99,7 +99,7 @@ def _is_chain_event(event):
     )
 
 
-def _build_boundary_indices(events):
+def _build_boundary_indices(events, turn_resources, chain_resources):
     """以一次反向扫描生成各步最近的连锁末、回合末和终局索引"""
     count = len(events)
     chain_ends = [None] * count
@@ -114,9 +114,10 @@ def _build_boundary_indices(events):
             next_terminal = index
         terminals[index] = next_terminal
 
-        chain_event = _is_chain_event(event)
+        chain_event = index in chain_resources or _is_chain_event(event)
         if chain_event and (
             _is_terminal_event(event)
+            or index in chain_resources
             or 74 in event.message_types
             or (
                 int(event.max_chain_depth) > 0
@@ -128,7 +129,7 @@ def _build_boundary_indices(events):
         if not chain_event:
             next_chain_end = None
 
-        if _is_terminal_event(event) or 40 in event.message_types:
+        if _is_terminal_event(event) or 40 in event.message_types or index in turn_resources:
             turn_ends[index] = index
         elif index + 1 < count:
             if int(events[index + 1].turn_count) != int(event.turn_count):
@@ -155,6 +156,19 @@ def _build_delta_prefixes(events):
     return lp_prefix, zone_prefix
 
 
+def _resource_endpoints(deltas, event_indices, lp_prefix, zone_prefix):
+    """用事件起点前缀加上事件内的资源变化，得到实际边界的累计值"""
+    endpoints = {}
+    for sequence_id, (lp0, lp1, zones) in (deltas or {}).items():
+        index = event_indices.get(sequence_id)
+        if index is not None:
+            endpoints[index] = (
+                (lp_prefix[index][0] + lp0, lp_prefix[index][1] + lp1),
+                tuple(start + delta for start, delta in zip(zone_prefix[index], zones)),
+            )
+    return endpoints
+
+
 def _write_horizon(
     targets,
     row,
@@ -163,6 +177,7 @@ def _write_horizon(
     end_index,
     lp_prefix,
     zone_prefix,
+    end_resources=None,
 ):
     """把一段真实事件累计为指定时间尺度的公开资源摘要"""
     if end_index is None:
@@ -171,17 +186,14 @@ def _write_horizon(
     targets["event_count"][row, int(horizon)] = _saturate_int16(
         end_index - start_index + 1
     )
-    targets["lp_delta"][row, int(horizon), 0] = (
-        lp_prefix[end_index + 1][0] - lp_prefix[start_index][0]
-    )
-    targets["lp_delta"][row, int(horizon), 1] = (
-        lp_prefix[end_index + 1][1] - lp_prefix[start_index][1]
-    )
+    if end_resources is None:
+        end_lp, end_zones = lp_prefix[end_index + 1], zone_prefix[end_index + 1]
+    else:
+        end_lp, end_zones = end_resources
+    targets["lp_delta"][row, int(horizon), 0] = end_lp[0] - lp_prefix[start_index][0]
+    targets["lp_delta"][row, int(horizon), 1] = end_lp[1] - lp_prefix[start_index][1]
     for zone_index in range(AUXILIARY_ZONE_DIM):
-        value = (
-            zone_prefix[end_index + 1][zone_index]
-            - zone_prefix[start_index][zone_index]
-        )
+        value = end_zones[zone_index] - zone_prefix[start_index][zone_index]
         targets["zone_delta"][row, int(horizon), zone_index] = (
             _saturate_int16(value)
         )
@@ -227,6 +239,8 @@ def build_auxiliary_targets(
     player_id,
     winner=-1,
     win_reason=0,
+    turn_end_deltas=None,
+    chain_end_deltas=None,
 ):
     """按训练步对齐完整事件流，生成下一决策、连锁末、回合末和终局标签"""
     if int(player_id) not in (0, 1):
@@ -255,7 +269,10 @@ def build_auxiliary_targets(
         events,
     )
     lp_prefix, zone_prefix = _build_delta_prefixes(events)
-    chain_ends, turn_ends, terminals = _build_boundary_indices(events)
+    # 只修正两个中间尺度的终点，后续动作的起点仍取完整事件前缀
+    turn_resources = _resource_endpoints(turn_end_deltas, event_indices, lp_prefix, zone_prefix)
+    chain_resources = _resource_endpoints(chain_end_deltas, event_indices, lp_prefix, zone_prefix)
+    chain_ends, turn_ends, terminals = _build_boundary_indices(events, turn_resources, chain_resources)
     max_completed_sequence = previous_sequence
     for row, sequence_id in enumerate(sequence_ids):
         event_index = event_indices.get(sequence_id)
@@ -294,6 +311,7 @@ def build_auxiliary_targets(
             chain_end,
             lp_prefix,
             zone_prefix,
+            end_resources=chain_resources.get(chain_end),
         )
         turn_end = turn_ends[event_index]
         _write_horizon(
@@ -304,6 +322,7 @@ def build_auxiliary_targets(
             turn_end,
             lp_prefix,
             zone_prefix,
+            end_resources=turn_resources.get(turn_end),
         )
         terminal = terminals[event_index]
         _write_horizon(

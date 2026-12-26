@@ -14,6 +14,7 @@ from data_types import (
     ACTION_TURN_FEATURE_DIM, CARD_TURN_FEATURE_DIM, PUBLIC_CHAIN_HIDDEN, PUBLIC_CHAIN_META_DIM,
 )
 from deck_protocol import OPPONENT_EVIDENCE_MODE
+from semantic_lookup import LEGACY_SEMANTIC_REQUIREMENT_CAPACITY, SEMANTIC_REQUIREMENT_CAPACITY
 from protocol_schema import (
     CANDIDATE_CONTEXT_VERSION,
     OPPONENT_FILM_VERSION,
@@ -43,6 +44,9 @@ _CHAIN_PROJECTIONS = ('chain_fact_in', 'chain_fact_out')
 _TURN_PROJECTIONS = {'card_turn_proj': CARD_TURN_FEATURE_DIM, 'action_turn_proj': ACTION_TURN_FEATURE_DIM}
 # 旧表行数和可单独表示的位数，末行另留给 Lua 的全种族或全属性条件
 _CARD_EMBEDDING_ROWS = {'race_embed.weight': (30, 26), 'attr_embed.weight': (10, 7)}
+_REQUIREMENT_WEIGHT = 'sem_req_proj.0.weight'
+_LEGACY_REQUIREMENT_SHAPE = (256, LEGACY_SEMANTIC_REQUIREMENT_CAPACITY)
+_REQUIREMENT_SHAPE = (256, SEMANTIC_REQUIREMENT_CAPACITY)
 
 REQUIRED_TRAINING_CHECKPOINT_KEYS = {
     "checkpoint_format_version",
@@ -340,9 +344,19 @@ def _validate_opening_style_weights(config, weights):
         raise ValueError('检查点的自身开局风格权重不完整或维度不符')
 
 
+def _requirement_shape(weights):
+    """语义刷新可能只更新元数据。条件投影布局由原权重的实际宽度决定。"""
+    value = weights.get(_REQUIREMENT_WEIGHT)
+    if not torch.is_tensor(value) or tuple(value.shape) not in (_LEGACY_REQUIREMENT_SHAPE, _REQUIREMENT_SHAPE):
+        raise ValueError(f'检查点的 {_REQUIREMENT_WEIGHT} 形状不符')
+    return tuple(value.shape)
+
+
 def _validate_policy_weights(checkpoint):
     config = checkpoint['net_config']
     weights = checkpoint['model_state_dict']
+    if any(name.startswith('sem_req_proj.') for name in weights):
+        _requirement_shape(weights)
     _validate_opening_style_weights(config, weights)
     legacy_turn = uses_legacy_turn_facts(config)
     present_turn = {k for k in weights if k.startswith(('card_turn_proj.', 'action_turn_proj.'))}
@@ -616,9 +630,18 @@ def _expand_card_embedding(name, table, target):
     return result
 
 
+def _expand_requirement_columns(tensor):
+    """原编号逐列保留，新增条件对旧策略的初始贡献及 Adam 动量均为零。"""
+    result = tensor.new_zeros(_REQUIREMENT_SHAPE)
+    result[:, :_LEGACY_REQUIREMENT_SHAPE[1]] = tensor
+    return result
+
+
 def restore_model_state_strict(model, checkpoint):
     """在 torch.compile 包装前严格恢复模型参数"""
     weights = checkpoint["model_state_dict"]
+    if _REQUIREMENT_WEIGHT in weights and _requirement_shape(weights) == _LEGACY_REQUIREMENT_SHAPE:
+        weights = {**weights, _REQUIREMENT_WEIGHT: _expand_requirement_columns(weights[_REQUIREMENT_WEIGHT])}
     subseries = getattr(model, 'subseries', None)
     if subseries is not None and uses_legacy_card_embeddings(checkpoint['net_config']):
         if any(key.startswith('subseries.') for key in weights):
@@ -709,6 +732,30 @@ def training_network_config(config):
     return normalized
 
 
+def _restore_requirement_moments(state, optimizer, model, weights):
+    """在参数编号迁移完成后按参数对象定位投影，兼容 BC 过滤冻结参数及稀疏的 Adam 状态。"""
+    shape = _requirement_shape(weights)
+    target = model.get_parameter(_REQUIREMENT_WEIGHT)
+    for saved, current in zip(state['param_groups'], optimizer.param_groups):
+        for key, parameter in zip(saved['params'], current['params']):
+            if parameter is not target:
+                continue
+            entry = state['state'].get(key)
+            if not entry:
+                return state
+            entry = dict(entry)
+            for name in ('exp_avg', 'exp_avg_sq', 'max_exp_avg_sq'):
+                if name == 'max_exp_avg_sq' and not saved.get('amsgrad') and name not in entry:
+                    continue
+                value = entry.get(name)
+                if not torch.is_tensor(value) or tuple(value.shape) != shape:
+                    raise ValueError(f'检查点的 {_REQUIREMENT_WEIGHT} 与 Adam {name} 形状不符')
+                if shape == _LEGACY_REQUIREMENT_SHAPE:
+                    entry[name] = _expand_requirement_columns(value)
+            return {**state, 'state': {**state['state'], key: entry}}
+    return state
+
+
 def restore_training_optimizer(optimizer, model, checkpoint):
     """按原参数编号迁移 Adam 动量，移除旧场面调制分支并为新尾部参数补空槽"""
     state = checkpoint["optimizer_state_dict"]
@@ -779,6 +826,8 @@ def restore_training_optimizer(optimizer, model, checkpoint):
                     if key in entry:
                         entry[key] = _expand_card_embedding(name, entry[key], parameter)
                 slots[index] = entry
+    if _REQUIREMENT_WEIGHT in checkpoint.get('model_state_dict', {}):
+        state = _restore_requirement_moments(state, optimizer, model, checkpoint['model_state_dict'])
     optimizer.load_state_dict(state)
 
 

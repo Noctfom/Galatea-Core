@@ -83,7 +83,7 @@ class ObservationProtocolMismatchError(ValueError):
 
 
 MODEL_PROTOCOL_VERSION = 4
-PROTOCOL_SCHEMA_REVISION = 27
+PROTOCOL_SCHEMA_REVISION = 28
 CANDIDATE_CONTEXT_VERSION = 1
 OPPONENT_FILM_VERSION = 2
 SELF_STYLE_VERSION = 3
@@ -375,6 +375,11 @@ def _schema_descriptor(card_vocabulary):
             "direct_deck_intent_path": True,
         },
         "action_semantics": {
+            "overflow_exits": {
+                "phase": "10_m2_ep_11_bp_ep_reserve_legal_before_limit",
+                "chain": "16_reserve_cancel_only_when_optional",
+                "order": "move_excess_after_exits_keep_wire_indices",
+            },
             "selection_state": {
                 "material_sets": "15_20_23_multi_sort_aligned_targets_before_limit_omit_wire",
                 "mandatory": "23_mandatory_and_optional_sorted_separately",
@@ -557,9 +562,17 @@ def _protocol_descriptor_hash(descriptor):
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _revision_27_descriptor(card_vocabulary):
+    """重建超长动作菜单直接按前缀截取的旧观测描述"""
+    descriptor = _schema_descriptor(card_vocabulary)
+    descriptor['schema_revision'] = 27
+    descriptor['action_semantics'].pop('overflow_exits')
+    return descriptor
+
+
 def _revision_26_descriptor(card_vocabulary):
     """重建撤选到空集时仍把焦点卡记作目标的旧观测描述"""
-    descriptor = _schema_descriptor(card_vocabulary)
+    descriptor = _revision_27_descriptor(card_vocabulary)
     descriptor['schema_revision'] = 26
     descriptor['transition_history']['event_protocol'].pop('type_26_unselect')
     return descriptor
@@ -672,7 +685,7 @@ def observation_protocol_update(container, *, card_vocabulary=None):
     vocabulary = card_vocabulary or get_default_card_vocabulary()
     source = container.get('protocol_schema_revision')
     if (container.get('model_protocol_version') != MODEL_PROTOCOL_VERSION
-            or type(source) is not int or source not in (14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26)):
+            or type(source) is not int or source not in (14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27)):
         return None
     if source == 14:
         previous = _revision_14_schema_hash(vocabulary)
@@ -682,7 +695,8 @@ def observation_protocol_update(container, *, card_vocabulary=None):
                     19: _revision_19_descriptor, 20: _revision_20_descriptor,
                     21: _revision_21_descriptor, 22: _revision_22_descriptor,
                     23: _revision_23_descriptor, 24: _revision_24_descriptor,
-                    25: _revision_25_descriptor, 26: _revision_26_descriptor}[source]
+                    25: _revision_25_descriptor, 26: _revision_26_descriptor,
+                    27: _revision_27_descriptor}[source]
         previous = _protocol_descriptor_hash(describe(vocabulary))
     if container.get('protocol_schema_hash') != previous:
         return None
@@ -697,7 +711,8 @@ def observation_protocol_update(container, *, card_vocabulary=None):
                    20: "selection_state_and_sort_order", 21: "extra_hint_removal_order",
                    22: "visible_card_turn_facts", 23: "public_chain_facts",
                    24: "viewer_visible_reason_card_positions", 25: "viewer_visible_transition_history",
-                   26: "type_26_unselect_result_targets"}[source],
+                   26: "type_26_unselect_result_targets",
+                   27: "legal_overflow_exits"}[source],
         "weights_preserved": True,
         "message": ("" if source >= 19 else "模型合并确认的异画，种族和属性按位拆分旧权重，子系列补充向量从零输出开始，")
                    + ("" if source >= 21 else "额外区个体状态、多选组合和排序应答已更新，")
@@ -706,7 +721,8 @@ def observation_protocol_update(container, *, card_vocabulary=None):
                    + ("" if source >= 24 else "新增本回合与上一回合的公开链节事实，新增分支从零输出开始，空实体池化修正可能影响这类局面的出招，")
                    + ("" if source >= 25 else "按本席可见性过滤原因卡位置引用，")
                    + ("" if source >= 26 else f"各席保留最近 {TRANSITION_EVENT_HISTORY_SIZE} 条可见事件，")
-                   + "Type26 撤选历史保留被撤卡作为来源，撤空后目标数为零，旧 ONNX 需从对应 PTH 重导出",
+                   + ("" if source >= 27 else "Type26 撤选历史保留被撤卡作为来源，撤空后目标数为零，")
+                   + "超长菜单保留合法阶段出口和放弃连锁，旧 ONNX 需从对应 PTH 重导出",
     }
 
 

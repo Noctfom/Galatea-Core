@@ -4,6 +4,66 @@ from collections import Counter
 from bisect import bisect_left, bisect_right
 from itertools import groupby
 import json
+import re
+import sqlite3
+
+from data_types import ActionOperation
+
+
+# 仅使用随包脚本中能确认含义的系统编号，卡片描述引用不一定是发动来源
+_OPTION_TEXTS = {
+    60: "正面", 61: "反面",
+    1056: "融合", 1057: "仪式", 1063: "同调", 1073: "超量", 1074: "灵摆",
+    1152: "特殊召唤", 1153: "盖放", 1166: "连接召唤",
+    1190: "加入手牌", 1191: "送去墓地", 1192: "除外",
+    1213: "是（按当前提示）", 1214: "否（按当前提示）",
+}
+
+
+def replay_option_text(desc_id, reader):
+    """按完整描述号读取选项原文，未知或缺失时留空"""
+    if type(desc_id) is not int or not 0 < desc_id <= 0xFFFFFFFF:
+        return ""
+    if desc_id in _OPTION_TEXTS:
+        return _OPTION_TEXTS[desc_id]
+    code, slot = divmod(desc_id, 16)
+    conn = getattr(reader, "conn", None)
+    if desc_id < 2048 or conn is None:
+        return ""
+    try:
+        row = conn.execute(
+            f"SELECT name, str{slot + 1} FROM texts WHERE id=?", (code,)
+        ).fetchone()
+    except sqlite3.Error:
+        return ""
+    if not row or not isinstance(row[1], str) or row[1].strip() in ("", "???"):
+        return ""
+    return f"【{row[0] or code}】{row[1].strip()}"
+
+
+def replay_option_id(option):
+    """从 Type14 录像取描述号。旧格式必须能核对原始菜单索引。"""
+    semantic = option.get("semantic") or {}
+    if "option_desc_id" in semantic:
+        value = semantic["option_desc_id"]
+        return value if type(value) is int and 0 < value <= 0xffffffff else None
+    match = re.fullmatch(r"Option ([0-9]{1,3}): ([0-9]{1,10})", str(option.get("desc", "")))
+    if match and int(match[1]) == option.get("index", int(match[1])) and 0 < int(match[2]) <= 0xffffffff:
+        return int(match[2])
+
+
+def replay_action_description(option, msg_type, reader):
+    """优先展示录制时的原文，旧录像按原始菜单编号回查本地卡库。"""
+    desc = option.get("desc", "")
+    if msg_type != 14 or not isinstance(desc, str):
+        return desc
+    semantic = option.get("semantic") or {}
+    option_id = replay_option_id(option)
+    if "option_desc_id" in semantic:
+        text = semantic.get("option_text") or _OPTION_TEXTS.get(option_id)
+    else:
+        text = replay_option_text(option_id, reader)
+    return f"{text}  ·  {desc}" if text else desc
 
 
 def get_replay_frames(replay_data):
@@ -21,8 +81,6 @@ def greedy_replay_retry_spans(replay):
     if (not isinstance(metadata, dict) or metadata.get("policy_mode") != "greedy"
             or not isinstance(replay.get("states"), list) or not replay["states"]):
         return {}
-    from data_types import ActionOperation
-
     frames = get_replay_frames(replay)
     spans = {}
 
@@ -262,12 +320,32 @@ def format_action_semantics(semantic):
     selection_min = int(semantic.get("selection_min", 0) or 0)
     selection_max = int(semantic.get("selection_max", 0) or 0)
     selection_count = int(semantic.get("selection_count", 0) or 0)
-    if selection_min or selection_max or selection_count:
+    if semantic.get("operation_id") == int(ActionOperation.OPTION) and selection_count:
+        details.append(f"菜单共 {selection_count} 项")
+        option_id = semantic.get('option_desc_id')
+        if type(option_id) is int and 0 < option_id <= 0xffffffff:
+            if option_id >= 2048:
+                card, offset = divmod(option_id, 16)
+                details.append(f"选项引用 {card} · str{offset + 1}")
+            else:
+                details.append(f"系统选项 {option_id}")
+    elif selection_min or selection_max or selection_count:
         details.append(f"选择: {selection_count}（要求 {selection_min}~{selection_max}）")
     if semantic.get("finishable"):
         details.append("允许完成")
     if semantic.get("cancelable"):
         details.append("允许取消")
+    prompt_card = semantic.get('prompt_card')
+    prompt_desc = semantic.get('prompt_desc_id')
+    if type(prompt_card) is int and prompt_card > 0 and type(prompt_desc) is int:
+        slot = semantic.get('prompt_effect_slot', -1)
+        label = f"E{slot + 1}" if type(slot) is int and slot >= 0 else "未定位具体槽"
+        details.append(f"询问卡片 {prompt_card} · {label}")
+        if 0 < prompt_desc < 2048:
+            details.append(f"系统提示 {prompt_desc}")
+        elif prompt_desc >= 2048:
+            ref, offset = divmod(prompt_desc, 16)
+            details.append(f"描述引用 {ref} · str{offset + 1}（{prompt_desc}）")
     target_codes = semantic.get("target_codes") or []
     if target_codes:
         details.append(f"结果集合: {', '.join(str(code) for code in target_codes)}")

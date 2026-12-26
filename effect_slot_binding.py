@@ -1,7 +1,7 @@
 # 本文件负责把 Core 运行时效果标识精确绑定到 Lua 代码语义槽，不解析卡面描述文本
 
-import re
 from collections import defaultdict
+import sqlite3
 
 
 MAX_MODELED_EFFECT_SLOTS = 8
@@ -9,64 +9,179 @@ RUNTIME_DESC_FIELD = "runtime_desc_ids"
 _RUNTIME_EFFECT_SLOTS = {}
 
 
-def _extract_initial_effect_body(lua_source):
-    """截取 Lua 的 initial_effect 主体，避免同名局部变量跨函数串位"""
-    start = lua_source.find(".initial_effect(c)")
-    if start < 0:
-        return ""
-    end = lua_source.find("\nfunction ", start)
-    return lua_source[start:] if end < 0 else lua_source[start:end]
+def inspect_card_description_links(card_code, card_data, reader, *, menu_slots=None):
+    """单卡页只展示本卡唯一绑定的本地文本。跨卡借号、父级线索和无字条目保留原号。"""
+    from public_hint_semantics import PUBLIC_HINT_PARENT_DESCS_FIELD
+
+    card = int(card_code)
+    owners = defaultdict(set)
+    exact = set()
+    for index, effect in enumerate(card_data.get('effects', ()), 1):
+        slot = int(effect.get('slot', index))
+        for field in (RUNTIME_DESC_FIELD, PUBLIC_HINT_PARENT_DESCS_FIELD):
+            for desc in effect.get(field, ()):
+                if type(desc) is int and 0 < desc <= 0xffffffff:
+                    owners[desc].add(slot)
+                    if field == RUNTIME_DESC_FIELD:
+                        exact.add((desc, slot))
+    links = defaultdict(list)
+    for desc, slots in sorted(owners.items()):
+        code, offset = divmod(desc, 16)
+        for slot in sorted(slots):
+            text = ''
+            if menu_slots and any(other != slot for other in menu_slots.get(desc, ())):
+                status = 'menu_overlap'
+            elif len(slots) != 1:
+                status = 'shared'
+            elif (desc, slot) not in exact:
+                status = 'context'
+            elif code != card:
+                status = 'foreign'
+            else:
+                try:
+                    conn = getattr(reader, 'conn', None)
+                    row = conn.execute(f'SELECT str{offset + 1} FROM texts WHERE id=?', (card,)).fetchone() if conn else None
+                except sqlite3.Error:
+                    row = None
+                if row and isinstance(row[0], str) and row[0].strip() not in ('', '???'):
+                    text = row[0].strip()
+                status = 'reference' if text else 'missing'
+            links[slot].append((desc, status, text))
+    return dict(links)
 
 
-def _resolve_stringid_owner(raw_owner, card_code):
-    """只解析可证明的 Stringid 所属卡号，不猜测动态表达式"""
-    owner = str(raw_owner).strip()
-    if owner == "id":
-        return int(card_code)
-    try:
-        value = int(owner, 0)
-    except (TypeError, ValueError):
-        return None
-    return value if 0 < value <= 0x0FFFFFFF else None
+def _option_id(arg, card):
+    """只接受直接系统号或本卡的 Stringid，不把任意描述反解为效果来源。"""
+    if len(arg) == 1 and arg[0].isdecimal() and 0 < int(arg[0]) < 2048:
+        return int(arg[0])
+    if arg[:2] in (('aux', '.'), ('Auxiliary', '.')):
+        arg = arg[2:]
+    if (len(arg) == 6 and arg[:2] == ('Stringid', '(') and arg[2] in ('id', str(card))
+            and arg[3] == ',' and arg[4].isdecimal() and int(arg[4]) < 16 and arg[5] == ')'
+            and 128 <= int(card) <= 0x0fffffff):
+        return int(card) * 16 + int(arg[4])
 
 
-def extract_runtime_effect_bindings(lua_source, card_code):
-    """按 Effect.CreateEffect 对象绑定 SetDescription 的精确数值标识"""
-    initial_body = _extract_initial_effect_body(str(lua_source or ""))
-    creations = list(
-        re.finditer(
-            r"local\s+(e\d*)\s*=\s*Effect\.CreateEffect\(c\)",
-            initial_body,
-        )
-    )
+def _local_options(words, name, card):
+    """只读同一回调内新建的局部表。出现重赋值、别名或未知写入就放弃整组。"""
+    found = []
+    declared = False
+    for i, word in enumerate(words):
+        if word != name:
+            continue
+        tail = words[i+1:]
+        paired_tables = (len(tail) >= 8 and tail[0] == ',' and tail[1].isidentifier()
+                         and tail[2:8] == ('=', '{', '}', ',', '{', '}'))
+        if not declared and i and words[i-1] == 'local' and (tail[:3] == ('=', '{', '}') or paired_tables):
+            declared = True
+            continue
+        if not declared or tail[:1] != ('[',) or tail[2:4] != (']', '='):
+            return ()
+        for size in (1, 6, 8):
+            if len(tail) < 4 + size:
+                continue
+            value = _option_id(tail[4:4+size], card)
+            next_word = tail[4+size:5+size]
+            if value and (not next_word or next_word[0] == ';' or (
+                    next_word[0].isidentifier() and next_word[0] not in ('and', 'or'))):
+                found.append(value)
+                break
+        else:
+            return ()
+    return tuple(found)
+
+
+def _helper_label(arg):
+    # aux.SelectFromOptions(tp, {条件, 显示编号, 返回值}, ...) 只显示第二项。
+    if arg[:1] != ('{',) or arg[-1:] != ('}',):
+        return ()
+    depth, commas = 0, []
+    for i, word in enumerate(arg):
+        if word == ',' and depth == 1:
+            commas.append(i)
+        depth += (word in ('(', '[', '{')) - (word in (')', ']', '}'))
+    if len(commas) in (1, 2):
+        return arg[commas[0]+1:commas[1] if len(commas) == 2 else -1]
+    return ()
+
+
+def _shadows_card_id(words):
+    """拒绝同名参数、局部声明、循环变量及多变量赋值中的 id。"""
+    if 'id' not in words:
+        return False
+    if 'id' in words[:words.index(')')]:
+        return True
+    for i, name in enumerate(words):
+        if name != 'id':
+            continue
+        left = right = i
+        while left >= 2 and words[left - 1] == ',' and words[left - 2].isidentifier():
+            left -= 2
+        while right + 2 < len(words) and words[right + 1] == ',' and words[right + 2].isidentifier():
+            right += 2
+        if (left and words[left - 1] in ('local', 'for')) or words[right + 1:right + 2] in (('=',), ('in',)):
+            return True
+    return False
+
+
+def inspect_option_menus(card_code, card_data):
+    """只读诊断。返回 (槽号、回调、可能引用的描述号)，不写入运行时槽表。"""
+    from lua_numeric import iter_lua_calls
+    from lua_semantic_source import tokenize_lua
+
+    for effect in card_data.get('effects', ()):
+        source = effect.get('raw_code', '')
+        for block in effect.get('code_source', {}).get('blocks', ()):
+            callback = block.get('name', '')
+            if block.get('role') != 'callback' or not callback.startswith(f'c{card_code}.'):
+                continue
+            body = source[block['start']:block['end']]
+            if 'SelectOption' not in body and 'SelectFromOptions' not in body:
+                continue
+            tokens = tokenize_lua(body)
+            words = tuple(t.text for t in tokens)
+            if words.count('function') != 1 or ')' not in words:
+                continue
+            # id 也可能是本回调自己的形参或临时变量，此时不能断言它等于卡密。
+            if _shadows_card_id(words):
+                continue
+            for call in iter_lua_calls(tokens):
+                args = call.args[1:]
+                if call.name in ('aux.SelectFromOptions', 'Auxiliary.SelectFromOptions'):
+                    ids = tuple(_option_id(_helper_label(a), card_code) for a in args)
+                elif call.name == 'Duel.SelectOption':
+                    if (len(args) == 1 and len(args[0]) == 6 and args[0][-1] == ')'
+                            and args[0][:4] == ('table', '.', 'unpack', '(')):
+                        ids = _local_options(words[:call.start], args[0][4], card_code)
+                    else:
+                        ids = tuple(_option_id(a, card_code) for a in args)
+                else:
+                    continue
+                if ids and all(ids):
+                    yield effect['slot'], callback, ids
+
+
+def extract_runtime_effect_bindings(lua_source, card_code, *, groups=None, effect_codes=None):
+    """只采用实际对象的最终描述，含克隆覆盖。多槽同号连同超容量槽一并消歧。"""
+    from lua_effects import description_id, registration_groups, selected_objects
+    if groups is None:
+        groups = registration_groups(str(lua_source or ""), card=int(card_code), effect_codes=effect_codes)
     desc_to_slots = defaultdict(set)
     unresolved_count = 0
-    for slot_index, creation in enumerate(creations[:MAX_MODELED_EFFECT_SLOTS]):
-        effect_name = re.escape(creation.group(1))
-        description_calls = list(
-            re.finditer(
-                rf"\b{effect_name}:SetDescription\(\s*"
-                r"(?:aux\.)?Stringid\(\s*([^,()]+)\s*,\s*(\d+)\s*\)\s*\)",
-                initial_body,
-            )
-        )
-        for match in description_calls:
-            owner_code = _resolve_stringid_owner(match.group(1), card_code)
-            string_index = int(match.group(2))
-            if owner_code is None or not 0 <= string_index <= 15:
+    for slot_index, group in enumerate(groups):
+        for obj in selected_objects(group):
+            runtime_desc = description_id(obj, int(card_code))
+            if runtime_desc is None:
                 unresolved_count += 1
-                continue
-            runtime_desc = ((owner_code << 4) | string_index) & 0xFFFFFFFF
-            if runtime_desc != 0:
+            elif runtime_desc:
                 desc_to_slots[runtime_desc].add(slot_index)
-
     bindings = {}
     ambiguous_desc_ids = []
     for runtime_desc, slots in desc_to_slots.items():
-        if len(slots) == 1:
-            bindings[runtime_desc] = next(iter(slots))
-        else:
+        if len(slots) > 1:
             ambiguous_desc_ids.append(runtime_desc)
+        elif min(slots) < MAX_MODELED_EFFECT_SLOTS:
+            bindings[runtime_desc] = min(slots)
     return {
         "bindings": bindings,
         "ambiguous_desc_ids": tuple(sorted(ambiguous_desc_ids)),
@@ -74,14 +189,14 @@ def extract_runtime_effect_bindings(lua_source, card_code):
     }
 
 
-def apply_runtime_effect_bindings(card_data, lua_source, card_code):
+def apply_runtime_effect_bindings(card_data, lua_source, card_code, *, groups=None, effect_codes=None):
     """把 Lua 对象绑定结果写回对应语义槽，返回内容是否发生变化"""
     if not isinstance(card_data, dict):
         return False
     effects = card_data.get("effects", [])
     if not isinstance(effects, list):
         return False
-    extracted = extract_runtime_effect_bindings(lua_source, card_code)
+    extracted = extract_runtime_effect_bindings(lua_source, card_code, groups=groups, effect_codes=effect_codes)
     desc_ids_by_slot = defaultdict(list)
     for runtime_desc, slot_index in extracted["bindings"].items():
         desc_ids_by_slot[int(slot_index)].append(int(runtime_desc))

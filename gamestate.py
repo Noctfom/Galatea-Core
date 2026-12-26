@@ -32,6 +32,7 @@ from core_message_protocol import (
     parse_reload_field,
 )
 from data_types import (
+    MAX_ACTIONS,
     ActionOperation,
     CardEntity,
     CardRelationType,
@@ -1540,6 +1541,7 @@ class DuelState:
                         chain['effect_disabled'] = True
 
             elif msg_type == 74: # MSG_CHAIN_END (C++ 发送 0 字节，直接清空堆栈)
+                self.transition_recorder.mark_resource_boundary(msg_type, self._transition_state_digest)
                 self._publish_chain_facts()
                 self.chain_stack.clear()
                 self.resolving_chain_index = 0
@@ -1642,6 +1644,7 @@ class DuelState:
                 turn_player = struct.unpack('<B', stream.read(1))[0]
                 if turn_player not in (0, 1):
                     raise ValueError(f"MSG_NEW_TURN player must be 0 or 1, got {turn_player}")
+                self.transition_recorder.mark_resource_boundary(msg_type, self._transition_state_digest)
                 self.turn += 1
                 self.turn_activations.clear()
                 self._resolving_moves.clear()
@@ -1801,8 +1804,9 @@ class DuelState:
                 b = stream.read(1)
                 can_shuffle = struct.unpack('<B', b)[0] if b else 0
 
+                # 在完整候选表中预留合法阶段出口，超额动作后移，内核编号不变
                 if bp:
-                    self.current_valid_actions.append(GameAction(
+                    self.current_valid_actions.insert(MAX_ACTIONS - 1 - bool(ep), GameAction(
                         action_type=6,
                         index=0,
                         desc_str="To BP",
@@ -1810,7 +1814,7 @@ class DuelState:
                         response_value=6,
                     ))
                 if ep:
-                    self.current_valid_actions.append(GameAction(
+                    self.current_valid_actions.insert(MAX_ACTIONS - 1, GameAction(
                         action_type=7,
                         index=0,
                         desc_str="To EP",
@@ -1863,7 +1867,7 @@ class DuelState:
                 if not prompt['forced']:
                     for action in self.current_valid_actions:
                         action.cancelable = True
-                    self.current_valid_actions.append(GameAction(
+                    self.current_valid_actions.insert(MAX_ACTIONS - 1, GameAction(
                         action_type=16,
                         index=-1,
                         desc_str="Cancel",
@@ -2073,15 +2077,16 @@ class DuelState:
                 ep = struct.unpack('<B', stream.read(1))[0]
                 
                 # [修正] M2=2, EP=3 (C++ t=2, t=3)
+                # 在完整候选表中预留合法阶段出口，超额动作后移，内核编号不变
                 if m2:
-                    self.current_valid_actions.append(GameAction(
+                    self.current_valid_actions.insert(MAX_ACTIONS - 1 - bool(ep), GameAction(
                         action_type=2,
                         index=0,
                         desc_str="To M2",
                         operation_id=int(ActionOperation.PHASE),
                     ))
                 if ep:
-                    self.current_valid_actions.append(GameAction(
+                    self.current_valid_actions.insert(MAX_ACTIONS - 1, GameAction(
                         action_type=3,
                         index=0,
                         desc_str="To EP",

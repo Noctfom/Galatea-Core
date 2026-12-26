@@ -14,6 +14,19 @@ CODE_ENCODING_POLICY = {'version': 1, 'max_tokens': 256, 'overlap_tokens': 32,
 MAX_CODE_METADATA_BYTES = 128 * 1024 * 1024
 
 
+def compatible_encoder_identity(encoder):
+    """仅统一已逐行核对的同一 MiniLM 修订，保留既有检查点使用的身份"""
+    # v3.13.4 原始生成目录与 09ba345 的 27,647 行、索引和分块清单逐位相同
+    if encoder == {
+        'name': 'all-MiniLM-L6-v2',
+        'revision': '1110a243fdf4706b3f48f1d95db1a4f5529b4d41',
+        'dimension': 384,
+        'fingerprint': 'fe1e3da49471fc0a0bc4d11d3c631e60a6f1fedeeb571216a82726b65221d382',
+    }:
+        return dict(encoder, fingerprint='5bacd20a5635182c87c58dde6e0f5e516c95bd7e5d61f5dfb16cac2aede25348')
+    return encoder
+
+
 def file_sha256(path):
     """流式校验资产身份，不把完整权重文件复制进内存"""
     digest = hashlib.sha256()

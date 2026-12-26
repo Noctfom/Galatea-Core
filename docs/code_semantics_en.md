@@ -1,18 +1,60 @@
-# 3.13.4: Code-source provenance and content-aware semantic rebuilds
+# Lua code semantics and asset updates
 
-> Usage guidance applies to v3.16.7; dated repair and measurement evidence below remains historical.
+## What the model reads
 
-## Scope
+The extractor follows Lua effect objects and encodes each slot as a 384-dimensional vector. Coarse categories group similar code patterns. Static tables supply numbers, requirements and card references. Decisions read these tables without running the offline encoder. See [GKG 4 and 5](deployment_packages_en.md) for deployment.
 
-This page covers offline semantic maintenance and the 3.13.4 provenance repair. Semantic maintenance does not change Model Protocol **4**, Checkpoint Format **3**, revision **14** or static format **1**; the duel network, input shapes, rewards, PPO/GAE and legal candidates retain their existing definitions. Deployment containers separately support [GKG4/5](deployment_packages_en.md). Generation manifest format **1** lives in `code_semantic_provenance.py`; extraction versions live in `lua_semantic_source.py`.
+## How a slot gets its categories
 
-Coarse hashes and code vectors are independent channels. The existing `_hash_code_block()` normalization still groups variables, booleans and numbers to expose shared patterns. Embeddings use actual code, preserving literals and logic. Only duplicate/stale incremental registry memberships are cleaned; classification rules are not redesigned.
+Every modeled `local e… = Effect.CreateEffect(c)` gets a distinct slot. Reusing a name starts a new object. A clone copies the parent's fields at that point. Its overrides stay with the clone. Multiple registered variants share one slot, and `registration_variants` preserves the individual fields. A card description is bound only when its full ID identifies a unique slot. System prompts stay separate.
 
-## Confirmed cause
+The parser also checks local objects with other names when the script registers them directly on this card. A description owned by the card or a recognized effect code can qualify an object for an extra slot. These slots follow the original ones. A listener that maintains a counter can supply code to the effect that reads it without taking up a separate slot.
 
-The old 27,647×384 matrix had only 530 byte-distinct vectors; 27,007 rows were identical. Of that group, 26,942 records lacked `raw_code` and 65 had empty code. Offline encoding of the empty string matched the dominant vector (cosine 1, maximum absolute difference about 2.22e-7). Missing code was silently embedded as empty text, while key-only incremental reuse perpetuated it. Coarse hashes were not the direct embedding input.
+The single-card viewer reads a local CDB label only for a description owned by the card and bound to a single slot. Shared descriptions, parent context and references to other cards are marked separately. A label helps check a binding. It cannot establish legality or the result of an effect. For example, a Type 12 prompt with system ID 221 does not identify a specific effect. If a later chain announcement supplies the full ID, the binding applies from that announcement onward.
 
-Extraction also omitted registration-only effects and SetValue callbacks and duplicated Operation code. Long inputs risked tail truncation. Matching keys/dimensions did not establish valid semantic provenance.
+A registered category or an operation announcement for this effect can supply a category. Querying the opponent's draw category does not give the checking effect a draw action. When no category is available, the parser follows the actual operation callback. Without an operation, a confirmed continuous effect code such as `EFFECT_UPDATE_ATTACK` may supply a template. An event alone only identifies timing. `CUSTOM_HASH_EMPTY` indicates insufficient evidence for a category.
+
+The template keeps player roles, comparisons, booleans, named regions and calls. It can group operations that have different magnitudes, costs or conditions. The category alone cannot establish legality or the full outcome. A slot has room for eight categories. The category table reserves 4,000 IDs separately from the condition vocabulary.
+
+When templates change, the generator prioritizes the largest verified overlap of old and new slots. Multiple clones in the same slot count once per template. The compatibility registry retains retired IDs and the full template fingerprints. Keep `semantic_compatibility_v1.json` together with the semantic assets. No manual mapping is required.
+
+## Reading the card viewer
+
+Search by code or name in **Semantic KB Engine → Card Semantic Viewer**. The printed text comes from the local cards.cdb. When an alternate artwork resolves to its original card, the viewer lists the original code next to its Lua slots. A custom category button opens the matching member page. Select a member to inspect that exact slot.
+
+| Display | How to read it |
+|---|---|
+| Slot and description | E1 is the first Lua slot. The engine can announce a different description number for a clone or a menu. The viewer flags IDs shared with another slot's menu. |
+| Menu references | The viewer follows direct option arguments, locally built option arrays and recognizable SelectFromOptions entries in the card's own callbacks. It lists possible script references. Only the actual prompt supplies the legal options. |
+| Conditions and parameters | Each field and value appears once with the slots that mention it. Notes come from local constant.lua comments. A reference may describe a target, cost or result. Race, attribute, set code, number and reference fields each keep four entries per slot in the corresponding table. Numeric zeros and overflow entries are marked separately. |
+
+For Triple Tactics Talent (25311006), the control option uses str2 even if it becomes the first available choice. A Type 14 replay uses the recorded response index. Where a single local slot references the observed menu, the replay displays that clue separately. A system-only menu does not identify the card. Type 12 and 16 prompts can show the card, description and slot recorded at the time. A borrowed description can refer to a different card.
+
+## Condition IDs and training continuity
+
+The library shares a vocabulary of up to 256 condition labels. IDs start at 0 and only `-1` denotes padding. Each effect slot retains the first 16 IDs across location, phase, card type, summon type, reason and position. These features describe conditions mentioned in the script. The engine determines whether an effect can activate in play.
+
+IDs are append-only. A 257th label stops compilation. The network reserves 256 columns of weights and computes at least 128 columns, rounding the vocabulary size up to a multiple of 16. For example, 129 labels use 144 columns.
+
+Loading an older PTH preserves the first 128 columns and their Adam moments. New columns start at zero and share the layer's existing step counter. Loading leaves the source file intact. Newly saved training checkpoints need a reader that supports 256 columns.
+
+Static tables keep their filenames. Up to 128 labels use storage version 1 and `int8`. Larger vocabularies use version 2 and `int16`. Check that the receiving application supports version 2 before importing a package with a wider table. Capacity alone leaves existing semantic prefixes and the observation contract unchanged. Check the model identity, observation revision and semantic prefix in the sync hub before reusing ONNX files.
+
+## Source extraction and limits
+
+Source version 2 resolves named callbacks within their lexical scope. A local filter stays inside its enclosing function. An unrelated parameter with the same name cannot pull that filter into another effect.
+
+Triple Tactics Talent checks a chain activity counter. The extractor adds the registration and filter to the slot only when the script establishes a matching key, activity type, initialization call and unique callback. Unresolved queries retain known code and receive the `activity_counter` marker. This describes source coverage. It gives no verdict on whether an effect is available during play.
+
+## Reading conditions, numbers and card references
+
+Structured conditions come from each slot’s registration statements and resolved card callbacks, including callbacks from other cards. Shared helper implementations and file-level context remain in the code vector. The extractor ignores comments and strings and matches whole constant names. For example, `SUMMON_TYPE_FUSION` identifies a Fusion Summon without implying a separate `TYPE_FUSION` condition.
+
+In `c:IsRace(0x60040)`, the mask covers Aqua, Fish and Sea Serpent. In `g:IsExists(Card.IsRace,1,nil,RACE_AQUA)`, 1 is a count and the only race is Aqua. The extractor skips dynamic expressions and literal masks with undefined bits. A mentioned condition can also be an exclusion. The code supplies that context.
+
+Ordinary and custom effects share the same argument rules. Knowledge entries marked `requirement_version=2` store recognized integer values in `requirements.numbers` and referenced card codes in `ref_codes`. Description IDs, counter keys and player indices stay out of the quantity channel. The model takes the first four distinct nonzero values per slot, clamps each to ±10,000 and divides by 4,000. References, set codes, races and attributes each have four separate positions. Additional entries remain in the knowledge base. Unregistered cards map to the unknown token.
+
+A local update reprocesses older entries when their scripts are present and can reuse vectors for unchanged source and encoder identities. Reading a legacy bundle directly retains its original number interpretation. Check and update existing ONNX files in the sync hub after a semantic change. Preserve the original assets for exact replay.
 
 ## Pipeline
 
@@ -28,9 +70,13 @@ Provenance is an integrity record, not a signature or proof of semantic understa
 
 ## Build, inspect and activate
 
+Stop training and duels before replacing active assets. Preserve the matching code, vocabulary and semantic assets for exact replay. A local update stages extraction, encoding and table validation in the target directory. Leave room for temporary copies and backups. If installation fails, the updater attempts to restore replaced files and reports the backup location if recovery is incomplete. Avoid concurrent changes and forced shutdowns.
+
+The manifest records the actual encoder fingerprint. Compatibility checks recognize one verified pair of MiniLM fingerprints from the same revision with byte-identical historical rows. Use a separate build directory for other encoders.
+
 ```powershell
-.\python_env\python.exe main.py parse --output semantic_builds/v3.13.4/knowledge_base.json --local-update
-.\python_env\python.exe main.py semantic-check --directory semantic_builds/v3.13.4
+.\python_env\python.exe main.py parse --output semantic_builds/review/knowledge_base.json --local-update
+.\python_env\python.exe main.py semantic-check --directory semantic_builds/review
 ```
 
 `semantic-check` is read-only: no Lua scan, download, embedding generation or log-file creation. WebUI: **Semantic KB Engine → Code Semantic Quality**. Checks run only on request; execution, hash browsing and card browsing share the selected asset directory. Selecting it does not activate training assets, which remain project-root assets.
@@ -53,7 +99,7 @@ Semantic updates can add cards or revise existing effects and code vectors. Whet
 
 | Use | Validation and behavior |
 |---|---|
-| PTH loading, arena/deployment, PPO resume or BC weight initialization | Card IDs must retain an append-only prefix; category/requirement IDs must not be renumbered. Encoder fingerprint, revision, dimension and chunk/aggregation policy must match. Compatible updates use current semantics and preserve learned weights |
+| PTH loading, arena/deployment, PPO resume or BC weight initialization | Card IDs must retain an append-only prefix; category/requirement IDs must not be renumbered. Encoder identity, revision, dimension and chunking policy must be compatible. Compatible updates use current semantics and preserve learned weights |
 | Deterministic trajectory replay, expert examples and prepared-data caches | Exact semantic content identity is retained. Keep original assets or prepare data again rather than substituting new observations for recorded ones |
 | Exported ONNX | Static semantics are baked into the graph. Validation checks the semantic prefix for its original card range. Pure appends preserving old semantics remain valid; changes to old semantics require PTH fallback or re-export |
 
@@ -118,7 +164,13 @@ This release does not automatically migrate old graphs. Original matching assets
 - GKG automatically includes modern provenance with the resumable source group and imports it as one group. Legacy source bundles remain supported within their original boundary. Compiled-only packages still run without SentenceTransformer or Lua scanning.
 - Compiled catalogs additionally verify manifest file hashes. Logical model-semantic identity still derives from runtime arrays/bindings, not generation logs or state.
 
-## Results and cost
+## Historical notes on 3.13.4 extraction
+
+The old 27,647×384 matrix had only 530 byte-distinct vectors; 27,007 rows were identical. Of that group, 26,942 records lacked `raw_code` and 65 had empty code. Offline encoding of the empty string matched the dominant vector (cosine 1, maximum absolute difference about 2.22e-7). Missing code was silently embedded as empty text, while key-only incremental reuse perpetuated it. Coarse hashes were not the direct embedding input.
+
+Extraction also omitted registration-only effects and SetValue callbacks and duplicated Operation code. Long inputs risked tail truncation. Matching keys/dimensions did not establish valid semantic provenance.
+
+## Measurements and cost in 3.13.4
 
 Local rebuild: 13,400 cards with independent effects, 27,647 slots, no missing/empty code; 26,092 byte-distinct vectors with largest identical group 657 (previously 27,007). 25,748 slots use multiple chunks, totaling 172,018 chunks. Equivalent registration code may legitimately share vectors.
 

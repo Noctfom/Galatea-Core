@@ -1,6 +1,6 @@
 # Canonical Core trajectories, AI predictions and external ingestion
 
-This document applies to **v3.21.24**, model protocol **4**, checkpoint format **3** and observation revision **27**. See [visible history per seat](public_observations_en.md#visible-history) for selection event targets.
+This document applies to **v3.22.1**, model protocol **4**, checkpoint format **3** and observation revision **28**. See [visible history per seat](public_observations_en.md#visible-history) for selection event targets.
 Canonical traces and prediction replay arrived in 3.13.1, fixed Core decoding in 3.13.2,
 public observations in 3.13.3, and external ingestion/quality gates in 3.13.5.
 Independent `TRAJECTORY_SCHEMA_VERSION=2` in `core_trajectory.py` adds
@@ -261,7 +261,7 @@ injection order, LP/hand/draw/rules/initial_position), stable `decks` for both s
 single-duel Encoder. Conversion checks the original Core output byte for byte, each responding seat
 and response, and the terminal outcome. Single-seat captures support diagnostic use only.
 
-In 3.17.7 a complete raw capture from a recognized observation revision 14, 15 or 16 can be
+A complete raw capture from a recognized observation revision from 14 through 27 can be
 encoded again. The Core, card database, loaded Lua and card data, exact vocabulary and semantic
 assets must match the recording. The new trajectory records the source and target observation
 identities in `ingress.observation_rebuild` and shares the original opening and duel identifiers.

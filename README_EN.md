@@ -7,7 +7,7 @@
 **Yu-Gi-Oh! Universal AI Training Framework based on Transformer + PPO**
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
-[![Release: v3.21.24](https://img.shields.io/badge/Release-v3.21.24-brightgreen.svg)](docs/changelog_en.md)
+[![Release: v3.22.1](https://img.shields.io/badge/Release-v3.22.1-brightgreen.svg)](docs/changelog_en.md)
 [![Model Protocol: V4](https://img.shields.io/badge/Model_Protocol-V4-6f42c1.svg)](docs/architecture_en.md#exact-card-identity-model-protocol-v4)
 [![Python: 3.11 recommended](https://img.shields.io/badge/Python-3.11_recommended-blue.svg)](https://www.python.org/downloads/)
 [![PyTorch 2.0+](https://img.shields.io/badge/PyTorch-2.0+-ee4c2c.svg)](https://pytorch.org/)
@@ -227,6 +227,9 @@ This project is licensed under the [GNU General Public License v3.0](LICENSE).
 - [YGOProDeck](https://ygoprodeck.com/) - Online deck data fetching source
 - [YugiohAi](https://github.com/crispy-chiken/YugiohAi) - Tribute to fellow developers on the same path; referenced for post-v1.0 iteration optimizations
 - [ygo-agent](https://github.com/sbl1996/ygo-agent) - Tribute to fellow developers on the same path; referenced for post-v1.0 iteration optimizations
+- **Prayer** - Highlighted how quickly the direct contribution of terminal rewards to early decisions decays in GAE and suggested adjusting λ
+- **rikimtasu** and [EDOPBot](https://github.com/rikimtasu/edopbot) - Inspired our review of option descriptions, turn-end evaluation, effect usage and action limits
+- [MirrorForce](https://github.com/tommy85/MirrorForce) - Helped us assess training scale, compute needs and research directions for Galatea
 - [IceYGO/windbot](https://github.com/IceYGO/windbot) - Upstream optional controlled-duel component; unmodified source and MIT licensing are kept separately. See the [module guide](integrations/windbot/README.md). Ordinary training and Arena do not require installation.
 
 ---

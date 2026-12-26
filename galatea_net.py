@@ -44,7 +44,10 @@ from event_encoder import EventHistoryEncoder
 from public_context_encoder import PublicContextEncoder
 from auxiliary_heads import StructuredAuxiliaryHeads, scale_auxiliary_backbone_gradient
 from goal_planner import GoalPlanner, PLAN_LATENT_DIM, PLAN_MAX_AMPLITUDE
-from semantic_lookup import get_static_semantic_lookup
+from semantic_lookup import (
+    LEGACY_SEMANTIC_REQUIREMENT_CAPACITY, SEMANTIC_REQUIREMENT_CAPACITY,
+    SEMANTIC_REQUIREMENT_SLOTS, get_static_semantic_lookup,
+)
 
 
 FILM_SUBLAYER_COUNT = 2
@@ -53,16 +56,51 @@ FILM_MAX_AMPLITUDE = 0.5
 OPPONENT_POLICY_FILM_MAX_AMPLITUDE = 0.10
 
 
-def expand_semantic_requirements(indices):
+def expand_semantic_requirements(indices, width=None):
     """还原压缩条件编号，填充项不覆盖编号为零的真实条件"""
+    if width is None:
+        width = (LEGACY_SEMANTIC_REQUIREMENT_CAPACITY if indices.dtype == torch.int8
+                 else SEMANTIC_REQUIREMENT_CAPACITY)
     flat_indices = indices.reshape(-1, indices.shape[-1]).long()
     # 所有填充写入独立废弃列，重复真实编号也只写入相同的值
-    destinations = flat_indices.masked_fill(flat_indices < 0, 128)
+    destinations = flat_indices.masked_fill(flat_indices < 0, width)
     expanded = torch.zeros(
-        flat_indices.shape[0], 129, device=indices.device, dtype=torch.float32,
+        flat_indices.shape[0], width + 1, device=indices.device, dtype=torch.float32,
     )
     expanded.scatter_(1, destinations, torch.ones_like(flat_indices, dtype=torch.float32))
-    return expanded[:, :128].reshape(*indices.shape[:-1], 128)
+    return expanded[:, :width].reshape(*indices.shape[:-1], width)
+
+
+class SemanticRequirementProjection(nn.Sequential):
+    """保持旧列初始化和随机序列，新增列从零学习。"""
+
+    def __init__(self, output_size):
+        first = nn.Linear(LEGACY_SEMANTIC_REQUIREMENT_CAPACITY, 256)
+        extra = SEMANTIC_REQUIREMENT_CAPACITY - first.in_features
+        first.weight = nn.Parameter(F.pad(first.weight.detach(), (0, extra)))
+        first.in_features = SEMANTIC_REQUIREMENT_CAPACITY
+        super().__init__(first, nn.GELU(), nn.LayerNorm(256), nn.Linear(256, output_size))
+
+    def active_weight(self, width):
+        weight = self[0].weight[:, :width].contiguous()
+        # 切片不享受 AMP 的叶参数缓存。保留同一前向中各语义分支共享一次转换的累加路径。
+        if weight.dtype == torch.float32 and torch.is_autocast_cache_enabled():
+            device = weight.device.type
+            if hasattr(torch, 'get_autocast_dtype'):
+                if torch.is_autocast_enabled(device):
+                    weight = weight.to(torch.get_autocast_dtype(device))
+            elif device == 'cuda' and torch.is_autocast_enabled():
+                weight = weight.to(torch.get_autocast_gpu_dtype())
+        return weight
+
+    def forward(self, features, weight=None):
+        if weight is None:
+            weight = self.active_weight(features.shape[-1])
+        hidden = F.linear(features, weight, self[0].bias)
+        # 大批次及时释放首层结果，避免它与后两层输出同时驻留。
+        hidden = self[1](hidden)
+        hidden = self[2](hidden)
+        return self[3](hidden)
 
 
 def sum_embedding_vectors(embedding, indices):
@@ -596,6 +634,11 @@ class GalateaNet(DeckCardFeatures, nn.Module):
         self.vocab_size = config['vocab_size']
 
         semantic_lookup = get_static_semantic_lookup()
+        # 静态表已校验编号边界。加载时按 16 列对齐，整轮宽度固定，不逐批读取 GPU 数据。
+        self.requirement_width = max(
+            LEGACY_SEMANTIC_REQUIREMENT_CAPACITY,
+            ((len(semantic_lookup.requirement_to_index) + 15) // 16) * 16,
+        )
         self.register_buffer(
             'code_dict',
             torch.from_numpy(semantic_lookup.code_dictionary),
@@ -686,13 +729,8 @@ class GalateaNet(DeckCardFeatures, nn.Module):
             nn.GELU(),
             nn.LayerNorm(self.d_sem)
         )
-        # B. 发动条件与限制 (128维多热向量直接映射)
-        self.sem_req_proj = nn.Sequential(
-            nn.Linear(128, 256),
-            nn.GELU(),
-            nn.LayerNorm(256),
-            nn.Linear(256, self.d_sem)
-        )
+        # B. 发动条件与限制，预留完整词表权重
+        self.sem_req_proj = SemanticRequirementProjection(self.d_sem)
         # C. 关联字段 (与基础 setcode 隔离，专用于效果对象)
         self.sem_setcode_embed = nn.Embedding(4096, self.d_sem, padding_idx=0)
         # D. 魔法数字参数 (4个脱敏数字的提取)
@@ -934,6 +972,7 @@ class GalateaNet(DeckCardFeatures, nn.Module):
         sem_mask,
         feat_vecs=None,
         return_slots=False,
+        requirement_weight=None,
     ):
         """聚合 Lua 代码语义；按需同时返回保留槽身份的效果向量"""
         cat_v = sum_embedding_vectors(self.sem_cat_embed, sem_cat.long())
@@ -943,13 +982,16 @@ class GalateaNet(DeckCardFeatures, nn.Module):
         code_v = self.code_vec_proj(sem_code_vec)
         cat_v = cat_v + code_v
         
-        # 压缩条件与原有 128 维输入共享同一投影及编号
-        if sem_req.dtype == torch.int8 or sem_req.shape[-1] == 16:
-            req_multi_hot = expand_semantic_requirements(sem_req)
+        if sem_req.dtype in (torch.int8, torch.int16) or sem_req.shape[-1] == SEMANTIC_REQUIREMENT_SLOTS:
+            req_multi_hot = expand_semantic_requirements(sem_req, self.requirement_width)
         else:
+            if sem_req.shape[-1] not in (LEGACY_SEMANTIC_REQUIREMENT_CAPACITY, SEMANTIC_REQUIREMENT_CAPACITY):
+                raise ValueError('invalid dense semantic requirement width')
+            if sem_req.shape[-1] != self.requirement_width:
+                requirement_weight = None
             req_multi_hot = sem_req.to(torch.float32)
             
-        req_v = self.sem_req_proj(req_multi_hot)
+        req_v = self.sem_req_proj(req_multi_hot, requirement_weight)
         sc_v = self._setcode_features(sem_sc, semantic=True)
         num_v = self.sem_num_proj(sem_num.to(torch.float32))
         
@@ -1113,7 +1155,7 @@ class GalateaNet(DeckCardFeatures, nn.Module):
             *self._deck_profile_inputs(batch_dict), return_opening_cards=return_opening_cards,
         )
 
-    def encode_event_history(self, batch_dict):
+    def encode_event_history(self, batch_dict, requirement_weight=None):
         """编码可见事件历史，并复用模型侧静态 Lua 语义资产"""
         source_card_ids = batch_dict['event_card_idx'].long()
         source_semantic = (
@@ -1124,6 +1166,7 @@ class GalateaNet(DeckCardFeatures, nn.Module):
                     batch_dict['event_effect_slot'],
                 ),
                 None,
+                requirement_weight=requirement_weight,
             )
         )
         target_card_ids = batch_dict['event_target_card_idx'].long()
@@ -1291,19 +1334,20 @@ class GalateaNet(DeckCardFeatures, nn.Module):
         )
 
         # 接入语义大脑；生产路径只携带 card_idx，旧展开路径仅保留给数值等价测试
+        requirement_weight = self.sem_req_proj.active_weight(self.requirement_width)
         if 'sem_category' in batch_dict:
             x_sem, x_sem_slots = self.process_semantics(
                 batch_dict['sem_category'], batch_dict['sem_req'],
                 batch_dict['sem_setcode'], batch_dict['sem_number'],
                 batch_dict['sem_ref'], batch_dict['sem_race'], batch_dict['sem_attr'],
                 batch_dict['sem_code_idx'], batch_dict['sem_mask'], x_feat,
-                return_slots=True,
+                return_slots=True, requirement_weight=requirement_weight,
             )
         else:
             x_sem, x_sem_slots = self.process_semantics(
                 *self.lookup_static_semantics(batch_dict['card_idx']),
                 x_feat,
-                return_slots=True,
+                return_slots=True, requirement_weight=requirement_weight,
             )
         # 全息物理与语义的大一统！
         x_zone = self.zone_embed(batch_dict['card_zone'].long())
@@ -1397,12 +1441,14 @@ class GalateaNet(DeckCardFeatures, nn.Module):
                     batch_dict['d_sem_category'], batch_dict['d_sem_req'],
                     batch_dict['d_sem_setcode'], batch_dict['d_sem_number'],
                     batch_dict['d_sem_ref'], batch_dict['d_sem_race'], batch_dict['d_sem_attr'],
-                    batch_dict['d_sem_code_idx'], batch_dict['d_sem_mask'], None
+                    batch_dict['d_sem_code_idx'], batch_dict['d_sem_mask'], None,
+                    requirement_weight=requirement_weight,
                 )
             else:
                 d_sem = self.process_semantics(
                     *self.lookup_static_semantics(batch_dict['deck_idx']),
                     None,
+                    requirement_weight=requirement_weight,
                 )
             x_deck = e_d_code + e_d_race + e_d_attr + e_d_setcode + d_sem # 连卡组都知道自己有什么效果了！
             
@@ -1433,6 +1479,7 @@ class GalateaNet(DeckCardFeatures, nn.Module):
             c_sem = self.process_semantics(
                 *c_semantic_inputs,
                 None,
+                requirement_weight=requirement_weight,
             ) # [B, 12, 512]
             c_sem = (
                 c_sem
@@ -1477,6 +1524,7 @@ class GalateaNet(DeckCardFeatures, nn.Module):
             h_sem = self.process_semantics(
                 *h_semantic_inputs,
                 None,
+                requirement_weight=requirement_weight,
             ) # [B, 8, 512]
 
             history_pooled = self.history_context_pool(
@@ -1487,7 +1535,7 @@ class GalateaNet(DeckCardFeatures, nn.Module):
             history_pooled = 0
 
         if 'event_mask' in batch_dict:
-            event_pooled = self.encode_event_history(batch_dict)
+            event_pooled = self.encode_event_history(batch_dict, requirement_weight)
             event_pooled = (
                 torch.tanh(self.event_history_gate) * event_pooled
             ).unsqueeze(1)

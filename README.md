@@ -7,7 +7,7 @@
 **基于 Transformer + PPO 的游戏王通用 AI 训练框架**
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
-[![Release: v3.21.24](https://img.shields.io/badge/Release-v3.21.24-brightgreen.svg)](docs/changelog.md)
+[![Release: v3.22.1](https://img.shields.io/badge/Release-v3.22.1-brightgreen.svg)](docs/changelog.md)
 [![Model Protocol: V4](https://img.shields.io/badge/Model_Protocol-V4-6f42c1.svg)](docs/architecture.md#精确卡片身份model-protocol-v4)
 [![Python: 3.11 recommended](https://img.shields.io/badge/Python-3.11_recommended-blue.svg)](https://www.python.org/downloads/)
 [![PyTorch 2.0+](https://img.shields.io/badge/PyTorch-2.0+-ee4c2c.svg)](https://pytorch.org/)
@@ -221,8 +221,11 @@ python main.py parse --local-update --script_dir ./script
 - [萌卡 MyCard](https://github.com/mycard/ygopro-database) - cards.cdb 卡片数据库来源
 - [百鸽 YGOCDB](https://ygocdb.com/) - 卡片图片渲染 API 与数据查询
 - [YGOProDeck](https://ygoprodeck.com/) - 在线卡组数据爬取来源
-- [YugiohAi](https://github.com/crispy-chiken/YugiohAi) - 致敬同路线开发者，在正式版后的迭代优化中参考了该项目
-- [ygo-agent](https://github.com/sbl1996/ygo-agent) - 致敬同路线开发者，在正式版后的迭代优化中参考了该项目
+- [YugiohAi](https://github.com/crispy-chiken/YugiohAi) - 在早期路线，初期架构方向选择中参考了该项目
+- [ygo-agent](https://github.com/sbl1996/ygo-agent) - 致敬同路线开发者，在早期版本中的迭代优化中参考了该项目，并启发了FiLM调制路线，门控前馈等机制
+- **Prayer** - 指出 GAE 中终局奖励对早期决策的直接贡献衰减问题，并建议调整 λ
+- **rikimtasu** 与 [EDOPBot](https://github.com/rikimtasu/edopbot) - 为选项语义、回合末评估时点、效果使用状态与动作候选边界的复核提供了思路
+- [MirrorForce](https://github.com/tommy85/MirrorForce) - 为评估 Galatea 的训练规模、算力需求与研究方向提供了参考
 - [IceYGO/windbot](https://github.com/IceYGO/windbot) - 可选受控对局组件的上游；原样源码和 MIT 许可证独立保留，见 [模块说明](integrations/windbot/README.md)。不安装该组件不影响普通训练与竞技场。
 
 ---

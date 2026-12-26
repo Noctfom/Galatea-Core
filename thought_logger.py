@@ -11,6 +11,7 @@ from data_types import ActionOperation, SummonMethod
 from game_constants import LocationInfo, Phases, Zone
 from public_hint_semantics import resolve_public_hint
 from core_message_protocol import parse_card_hint
+from replay_utils import replay_option_text
 
 
 REPLAY_FORMAT_VERSION = 3
@@ -360,6 +361,14 @@ def _serialize_action(snapshot, action, msg_type):
         ],
         "places": [int(value) for value in (getattr(action, "macro_places", None) or [])],
     }
+    if msg_type == 14:
+        semantic["option_desc_id"] = int(action.desc_id)
+        semantic["option_text"] = replay_option_text(semantic["option_desc_id"], card_db)
+    elif msg_type in (12, 16) and getattr(action, "code", 0):
+        # 仅记录询问此刻已有的卡密、描述和零基槽。后续连锁不会回填。
+        semantic["prompt_card"] = int(action.code)
+        semantic["prompt_desc_id"] = int(action.desc_id)
+        semantic["prompt_effect_slot"] = int(getattr(action, "effect_slot", -1))
     if msg_type == 11 and action_type in (0, 1, 2, 3, 4, 5):
         semantic["card_name"] = _card_name(getattr(action, "code", 0))
     if msg_type == 11 and action_type in (0, 1):

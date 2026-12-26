@@ -4,6 +4,7 @@
 import hashlib
 import json
 import os
+import re
 import tempfile
 import threading
 import zipfile
@@ -13,6 +14,7 @@ import numpy as np
 
 from card_reader import ATTRIBUTE_MASK, RACE_MASK, SETCODE_MASK
 from card_vocab import FIRST_CARD_TOKEN_ID, get_default_card_vocabulary
+from code_semantic_provenance import compatible_encoder_identity
 from effect_slot_binding import build_runtime_effect_binding_catalog
 from public_hint_semantics import (
     PUBLIC_HINT_BINDING_FORMAT_VERSION, build_public_hint_catalog,
@@ -23,6 +25,7 @@ from semantic_assets import (
     CODE_EMBEDDINGS_FILENAME,
     CODE_EMBEDDINGS_INDEX_FILENAME,
     KNOWLEDGE_BASE_FILENAME,
+    HASH_MAPPING_FILENAME,
     STATIC_SEMANTIC_ASSET_FILENAMES,
     STATIC_SEMANTIC_CATALOG_FILENAME,
     STATIC_SEMANTIC_TABLE_FILENAME,
@@ -31,13 +34,17 @@ from semantic_assets import (
 )
 
 
+# 逻辑合同用于观测和检查点。磁盘版本仅区分条件编号的存储宽度。
 STATIC_SEMANTIC_LOOKUP_FORMAT_VERSION = 1
+_REQUIREMENT_DISK_DTYPES = {1: np.dtype(np.int8), 2: np.dtype(np.int16)}
 CARD_FEATURE_ENCODING = 2
 SEMANTIC_EFFECT_SLOTS = 8
 SEMANTIC_CATEGORY_SLOTS = 8
 SEMANTIC_REQUIREMENT_SLOTS = 16
+REQUIREMENT_VERSION = 2  # 知识库将普通数值与参考卡号分开记录
 SEMANTIC_RELATION_SLOTS = 4
-SEMANTIC_REQUIREMENT_CAPACITY = 128
+LEGACY_SEMANTIC_REQUIREMENT_CAPACITY = 128
+SEMANTIC_REQUIREMENT_CAPACITY = 256
 SEMANTIC_CATEGORY_CAPACITY = 4000
 MAX_STATIC_SEMANTIC_TABLE_BYTES = 1024 * 1024 * 1024
 MAX_STATIC_SEMANTIC_CATALOG_BYTES = 16 * 1024 * 1024
@@ -49,17 +56,67 @@ def _semantic_json_hash(value):
         separators=(',', ':')).encode('utf-8')).hexdigest()
 
 
-def _validate_semantic_labels(mapping, *, category):
-    """稳定语义编号必须连续、唯一且保持网络容量和保留槽不变"""
+def _validate_semantic_labels(mapping, *, category, allow_gaps=False):
+    """追加登记使用连续编号。读取旧分类表时仍允许原有的空号。"""
     capacity = SEMANTIC_CATEGORY_CAPACITY if category else SEMANTIC_REQUIREMENT_CAPACITY
     if not isinstance(mapping, dict) or len(mapping) > capacity:
         raise ValueError('semantic label registry exceeds network capacity')
     if any(not isinstance(k, str) or not k or type(v) is not int for k, v in mapping.items()):
         raise ValueError('invalid semantic label registry')
-    if sorted(mapping.values()) != list(range(len(mapping))):
+    if allow_gaps:
+        ids = set(mapping.values())
+        if len(ids) != len(mapping) or any(i < 0 or i >= capacity for i in ids):
+            raise ValueError('invalid static semantic label indices')
+    elif sorted(mapping.values()) != list(range(len(mapping))):
         raise ValueError('semantic label registry must be an append-only contiguous mapping')
     if category and (mapping.get('<PAD>') != 0 or mapping.get('<UNK>') != 1):
         raise ValueError('semantic label registry reserved slots changed')
+
+
+def _table_storage_version(requirement_to_index):
+    """原 128 项以内继续写旧版文件，首次追加高编号时切换到有符号 16 位"""
+    _validate_semantic_labels(requirement_to_index, category=False)
+    return 1 if len(requirement_to_index) <= LEGACY_SEMANTIC_REQUIREMENT_CAPACITY else 2
+
+
+def _validate_requirement_values(array, requirement_to_index):
+    """条件编号 0 是真实标签。仅 -1 留空，未登记的编号不得静默截断或回绕"""
+    if array.dtype not in _REQUIREMENT_DISK_DTYPES.values():
+        raise ValueError("static semantic requirement dtype must be int8 or int16")
+    if array.size and (array.min() < -1 or array.max() >= len(requirement_to_index)):
+        raise ValueError("static semantic requirement values are outside registered bounds")
+
+
+def _validate_template_keys(registry):
+    """完整模板指纹和类别一一对应。历史模板停用后也不能借其编号写入新含义。"""
+    keys = registry.get('template_keys', {})
+    if not isinstance(keys, dict) or any(
+            not re.fullmatch(r'CUSTOM_HASH_[A-F0-9]{8}', tag) or tag not in registry['category_to_index']
+            or not isinstance(key, str) or not re.fullmatch(r'[0-9a-f]{64}', key)
+            for tag, key in keys.items()) or len(set(keys.values())) != len(keys):
+        raise ValueError('invalid or conflicting Lua template identities')
+
+
+def _remember_templates(registry, root):
+    """保留小类合并和旧类拆分的承接关系，清理后全量重建仍能复用原编号。"""
+    path = root / HASH_MAPPING_FILENAME
+    if not path.is_file():
+        return
+    if path.is_symlink() or path.stat().st_size > MAX_STATIC_SEMANTIC_CATALOG_BYTES:
+        raise ValueError('invalid Lua template report')
+    report = json.loads(path.read_text(encoding='utf8'))
+    if not isinstance(report, dict):
+        raise ValueError('invalid Lua template report')
+    for tag, record in report.items():
+        if tag not in registry['category_to_index'] or not isinstance(record, dict) or record.get('template_version') != 1:
+            continue
+        sample = record.get('sample_code')
+        if not isinstance(sample, str) or not sample:
+            raise ValueError('missing Lua template sample')
+        digest = hashlib.sha256(sample.encode('utf8')).hexdigest()
+        if registry.setdefault('template_keys', {}).setdefault(tag, digest) != digest:
+            raise ValueError('Lua template identity changed for registered label')
+    _validate_template_keys(registry)
 
 
 def read_semantic_compatibility_registry(directory='.'):
@@ -74,6 +131,7 @@ def read_semantic_compatibility_registry(directory='.'):
         raise ValueError('invalid semantic compatibility registry format')
     _validate_semantic_labels(data.get('category_to_index'), category=True)
     _validate_semantic_labels(data.get('requirement_to_index'), category=False)
+    _validate_template_keys(data)
     for identity, descriptor in data['bases'].items():
         if not isinstance(identity, str) or len(identity) != 64 or any(c not in '0123456789abcdef' for c in identity):
             raise ValueError('invalid historical semantic identity')
@@ -95,10 +153,17 @@ def merge_semantic_compatibility_registries(existing, incoming):
         if any(longer.get(label) != index for label, index in shorter.items()):
             raise ValueError('semantic label registries have conflicting indices; cannot replace learned meanings')
         result[name] = dict(longer)
+    for registry in (existing, incoming):
+        for tag, key in registry.get('template_keys', {}).items():
+            if result.setdefault('template_keys', {}).setdefault(tag, key) != key:
+                raise ValueError('conflicting Lua template identities')
+    _validate_template_keys(result)
     for identity, descriptor in incoming['bases'].items():
         prior = result['bases'].get(identity)
-        if prior is not None and any(prior.get(k) != descriptor.get(k) for k in
-                ('encoder', 'policy', 'card_count', 'card_vocab_hash', 'code_dimension')):
+        if prior is not None and (
+                compatible_encoder_identity(prior.get('encoder')) != compatible_encoder_identity(descriptor.get('encoder'))
+                or any(prior.get(k) != descriptor.get(k) for k in
+                       ('policy', 'card_count', 'card_vocab_hash', 'code_dimension'))):
             raise ValueError('conflicting semantic compatibility evidence')
         result['bases'].setdefault(identity, descriptor)
     return result
@@ -177,7 +242,7 @@ def validate_semantic_update_compatibility(container, lookup, *, directory='.'):
         if _semantic_json_hash(prefix) != descriptor.get(group + '_prefix_hash'):
             raise ValueError(f'semantic {group} labels have been renumbered')
     if (not lookup.code_encoder or not lookup.code_policy
-            or descriptor.get('encoder') != lookup.code_encoder
+            or compatible_encoder_identity(descriptor.get('encoder')) != compatible_encoder_identity(lookup.code_encoder)
             or descriptor.get('policy') != lookup.code_policy
             or descriptor.get('code_dimension') != lookup.code_dictionary.shape[1]):
         raise ValueError('semantic vector encoder or chunk policy changed; weights require an explicit migration')
@@ -348,7 +413,8 @@ def _read_compiled_catalog(directory, card_vocabulary):
         payload = json.load(stream)
     if not isinstance(payload, dict):
         raise ValueError("static semantic catalog must be an object")
-    if payload.get("format_version") != STATIC_SEMANTIC_LOOKUP_FORMAT_VERSION:
+    storage_version = payload.get("format_version")
+    if type(storage_version) is not int or storage_version not in _REQUIREMENT_DISK_DTYPES:
         raise ValueError("static semantic catalog format version mismatch")
     encoding = payload.get("card_feature_encoding")
     if "card_feature_encoding" not in payload:
@@ -372,6 +438,8 @@ def _read_compiled_catalog(directory, card_vocabulary):
         raise ValueError("static semantic catalog card vocabulary capacity mismatch")
     if payload.get("card_vocab_card_count") != card_vocabulary.card_count:
         raise ValueError("static semantic catalog card count mismatch")
+    if storage_version != _table_storage_version(payload.get("requirement_to_index")):
+        raise ValueError("static semantic requirement vocabulary and table format disagree")
     semantic_card_slots = _deserialize_card_slots(
         payload.get("semantic_card_slots")
     )
@@ -384,7 +452,7 @@ def _read_compiled_catalog(directory, card_vocabulary):
     return payload, semantic_card_slots, runtime_effect_bindings, hints
 
 
-def _validate_static_npz_container(table_path, card_vocabulary):
+def _validate_static_npz_container(table_path, card_vocabulary, requirement_dtype):
     """限制 NPZ 内层成员与展开体积，拒绝嵌套压缩炸弹和额外载荷"""
     expected_names = {f"{name}.npy" for name in _COMPILED_ARRAY_NAMES}
     with zipfile.ZipFile(table_path, "r") as archive:
@@ -407,7 +475,7 @@ def _validate_static_npz_container(table_path, card_vocabulary):
             * SEMANTIC_EFFECT_SLOTS
             * (
                 SEMANTIC_CATEGORY_SLOTS * np.dtype(np.int16).itemsize
-                + SEMANTIC_REQUIREMENT_SLOTS * np.dtype(np.int8).itemsize
+                + SEMANTIC_REQUIREMENT_SLOTS * requirement_dtype.itemsize
                 + SEMANTIC_RELATION_SLOTS
                 * (
                     np.dtype(np.int16).itemsize * 2
@@ -490,8 +558,9 @@ class StaticSemanticLookup:
         self.semantic_card_slots = semantic_card_slots
         self.runtime_effect_bindings = runtime_effect_bindings
         self.public_hint_bindings = public_hint_bindings or {}
-        self.code_encoder = dict(code_encoder) if code_encoder else None
+        self.code_encoder = dict(compatible_encoder_identity(code_encoder)) if code_encoder else None
         self.code_policy = dict(code_policy) if code_policy else None
+        self.separate_reference_overflow = True
         self._prefix_hashes = {}
 
     @property
@@ -538,7 +607,7 @@ class StaticSemanticLookup:
         self._prefix_hashes[card_count] = identity
         return identity
 
-    def _calculate_hash(self, card_count, *, legacy_relations=None):
+    def _calculate_hash(self, card_count, *, legacy_relations=None, legacy_numbers=None):
         """旧表只用于核对已登记的向量来源，旧身份不进入运行时前缀缓存"""
         prefix_vocabulary = self.card_vocabulary.prefix(card_count)
         token_limit = FIRST_CARD_TOKEN_ID + card_count
@@ -577,11 +646,16 @@ class StaticSemanticLookup:
                 if record[0] in prefix_vocabulary.cards
             }),
         }
-        arrays = self.table_arrays[:-2]
+        arrays = list(self.table_arrays[:-2])
+        # 仅按当前前缀实际使用的编号确定逻辑字节。新卡用到高位时，旧前缀仍逐位一致。
+        if max(used_requirements, default=-1) < LEGACY_SEMANTIC_REQUIREMENT_CAPACITY:
+            arrays[1] = self.requirement[:token_limit].astype(np.int8, copy=False)
+        if legacy_numbers is not None:
+            arrays[3] = legacy_numbers
         if legacy_relations is not None:
             del header["card_feature_encoding"]
             setcode, race, attribute = legacy_relations
-            arrays = (self.category, self.requirement, setcode, self.number,
+            arrays = (self.category, arrays[1], setcode, arrays[3],
                       self.reference, race, attribute)
         digest = hashlib.sha256(
             json.dumps(
@@ -605,7 +679,7 @@ class StaticSemanticLookup:
         return digest.hexdigest()
 
 
-def _legacy_source_hash(lookup, knowledge_base):
+def _legacy_source_hash(lookup, knowledge_base, known_bases):
     """无向量元数据时复算旧版完整指纹，只允许从已登记的相同来源恢复编码器合同"""
     # 旧规则漏掉了正式拼写和全集，必须从原始常量区分当时是否实际写入
     legacy_races = {k: v % 30 for k, v in RACE_MAP.items()
@@ -614,6 +688,7 @@ def _legacy_source_hash(lookup, knowledge_base):
                     if k not in ("ATTRIBUTE_DIVINE", "ATTRIBUTE_ALL")}
     race = np.zeros_like(lookup.race)
     attr = np.zeros_like(lookup.attribute)
+    numbers = np.zeros_like(lookup.number)
     for card_id, token_id in lookup.card_vocabulary.cards.items():
         for fallback, effect in enumerate(knowledge_base.get(str(card_id), {}).get("effects", []), 1):
             try:
@@ -622,11 +697,28 @@ def _legacy_source_hash(lookup, knowledge_base):
                 continue
             if 0 <= slot < SEMANTIC_EFFECT_SLOTS:
                 requirements = effect.get("requirements", {})
+                # 仅为核验旧来源复算当时溢出的引用，绝不写入模型查表
+                refs = count = 0
+                for raw_number in requirements.get("custom_numbers", []):
+                    try:
+                        value = float(raw_number)
+                    except (TypeError, ValueError):
+                        continue
+                    if value > 10000 and refs < SEMANTIC_RELATION_SLOTS:
+                        refs += 1
+                    elif count < SEMANTIC_RELATION_SLOTS:
+                        numbers[token_id, slot, count] = value / 4000.0
+                        count += 1
                 for name, table, ids in (("races", race, legacy_races), ("attributes", attr, legacy_attrs)):
                     for i, label in enumerate(requirements.get(name, [])[:SEMANTIC_RELATION_SLOTS]):
                         table[token_id, slot, i] = ids.get(label, 0)
+    size = lookup.card_vocabulary.card_count
+    if not np.array_equal(lookup.number, numbers):
+        identity = lookup._calculate_hash(size, legacy_numbers=numbers)
+        if identity in known_bases:
+            return identity
     setcode = (lookup.setcode & 0xFFF).astype(np.int16)
-    return lookup._calculate_hash(lookup.card_vocabulary.card_count, legacy_relations=(setcode, race, attr))
+    return lookup._calculate_hash(size, legacy_relations=(setcode, race, attr), legacy_numbers=numbers)
 
 
 def _build_index_vocabulary(knowledge_base, baseline=None):
@@ -660,7 +752,7 @@ def _allocate_lookup_arrays(capacity):
         "requirement": np.full(
             (capacity, SEMANTIC_EFFECT_SLOTS, SEMANTIC_REQUIREMENT_SLOTS),
             -1,
-            dtype=np.int8,
+            dtype=np.int16,
         ),
         "setcode": np.zeros(
             (capacity, SEMANTIC_EFFECT_SLOTS, SEMANTIC_RELATION_SLOTS),
@@ -704,6 +796,9 @@ def _populate_card_semantics(
 ):
     """把单卡 Lua 效果写入其精确 token 行"""
     semantic_slots = []
+    requirement_version = card_data.get("requirement_version", 1)
+    if type(requirement_version) is not int or requirement_version not in (1, REQUIREMENT_VERSION):
+        raise ValueError(f"unsupported semantic requirement version for card {card_id}")
     for fallback_slot, effect in enumerate(card_data.get("effects", []), start=1):
         try:
             slot = int(effect.get("slot", fallback_slot)) - 1
@@ -756,21 +851,37 @@ def _populate_card_semantics(
         ):
             arrays["attribute"][token_id, slot, index] = _ATTRIBUTE_IDS.get(attribute, 0)
 
-        number_slot = 0
-        reference_slot = 0
-        for raw_number in requirements.get("custom_numbers", []):
-            try:
-                value = float(raw_number)
-            except (TypeError, ValueError):
-                continue
-            if value > 10000 and reference_slot < SEMANTIC_RELATION_SLOTS:
-                arrays["reference"][token_id, slot, reference_slot] = (
-                    card_vocabulary.encode(int(value))
-                )
-                reference_slot += 1
-            elif number_slot < SEMANTIC_RELATION_SLOTS:
-                arrays["number"][token_id, slot, number_slot] = value / 4000.0
-                number_slot += 1
+        if requirement_version == REQUIREMENT_VERSION:
+            numbers = requirements.get("numbers")
+            references = effect.get("ref_codes")
+            if (not isinstance(numbers, list) or not isinstance(references, list)
+                    or any(type(n) is not int or not -(2**31) <= n < 2**31 for n in numbers)
+                    or any(type(n) is not int or not 0 < n <= 0xffffffff for n in references)):
+                raise ValueError(f"invalid typed semantic parameters for card {card_id}, slot {slot + 1}")
+            # 零与填充在此通道等价。保留源库原值，查表保持旧量级。
+            values = [n for n in numbers if n][:SEMANTIC_RELATION_SLOTS]
+            for index, value in enumerate(values):
+                arrays["number"][token_id, slot, index] = max(-10000, min(value, 10000)) / 4000.0
+            for index, code in enumerate(references[:SEMANTIC_RELATION_SLOTS]):
+                arrays["reference"][token_id, slot, index] = card_vocabulary.encode(code)
+        else:
+            # 旧知识库没有实参用途，只能沿用原来的编译规则以便复现。
+            number_slot = 0
+            reference_slot = 0
+            for raw_number in requirements.get("custom_numbers", []):
+                try:
+                    value = float(raw_number)
+                except (TypeError, ValueError):
+                    continue
+                if value > 10000:
+                    # 参考卡号槽用尽后丢弃额外引用，不能挤占数值槽或放大数值投影
+                    if reference_slot < SEMANTIC_RELATION_SLOTS:
+                        arrays["reference"][token_id, slot, reference_slot] = card_vocabulary.encode(int(value))
+                        reference_slot += 1
+                    continue
+                if number_slot < SEMANTIC_RELATION_SLOTS:
+                    arrays["number"][token_id, slot, number_slot] = value / 4000.0
+                    number_slot += 1
 
         code_key = f"{card_id}_{slot}"
         code_row = code_embedding_index.get(code_key)
@@ -849,9 +960,9 @@ def build_static_semantic_lookup(
             item.get('card_vocab_hash') == vocabulary.vocabulary_hash
             for item in registry['bases'].values()
         ):
-            descriptor = registry['bases'].get(_legacy_source_hash(lookup, knowledge_base))
+            descriptor = registry['bases'].get(_legacy_source_hash(lookup, knowledge_base, registry['bases']))
         if descriptor and descriptor.get('card_vocab_hash') == vocabulary.vocabulary_hash:
-            lookup.code_encoder = descriptor.get('encoder')
+            lookup.code_encoder = compatible_encoder_identity(descriptor.get('encoder'))
             lookup.code_policy = descriptor.get('policy')
     return lookup
 
@@ -906,6 +1017,12 @@ def write_static_semantic_assets(
     )
     if compiled.card_vocabulary.vocabulary_hash != vocabulary.vocabulary_hash:
         raise ValueError("compiled semantic lookup vocabulary mismatch")
+    storage_version = _table_storage_version(compiled.requirement_to_index)
+    _validate_requirement_values(compiled.requirement, compiled.requirement_to_index)
+    arrays = _lookup_array_mapping(compiled)
+    arrays["requirement"] = compiled.requirement.astype(
+        _REQUIREMENT_DISK_DTYPES[storage_version], copy=False
+    )
 
     # 独立打包目录同样保留历史基座，先检查编号冲突再写入数值表
     registry = read_semantic_compatibility_registry(output_root)
@@ -915,6 +1032,7 @@ def write_static_semantic_assets(
         )
     registry = merge_semantic_compatibility_registries(registry, _lookup_compatibility_registry(compiled))
 
+    _remember_templates(registry, source_root)
     table_path, catalog_path = _compiled_asset_paths(output_root)
     temporary_table = None
     try:
@@ -926,7 +1044,7 @@ def write_static_semantic_assets(
             delete=False,
         ) as stream:
             temporary_table = Path(stream.name)
-            np.savez(stream, **_lookup_array_mapping(compiled))
+            np.savez(stream, **arrays)
         os.replace(temporary_table, table_path)
         temporary_table = None
     finally:
@@ -949,10 +1067,10 @@ def write_static_semantic_assets(
             "size": stat.st_size,
             "sha256": _sha256_file(source_path),
         }
-    arrays = _lookup_array_mapping(compiled)
     catalog = {
-        "format_version": STATIC_SEMANTIC_LOOKUP_FORMAT_VERSION,
+        "format_version": storage_version,
         "card_feature_encoding": CARD_FEATURE_ENCODING,
+        "separate_reference_overflow": compiled.separate_reference_overflow,
         "table_file": STATIC_SEMANTIC_TABLE_FILENAME,
         "table_size": table_path.stat().st_size,
         "table_sha256": _sha256_file(table_path),
@@ -1065,7 +1183,8 @@ def load_static_semantic_assets(
     expected_arrays = catalog.get("arrays")
     if not isinstance(expected_arrays, dict):
         raise ValueError("static semantic array manifest is missing")
-    _validate_static_npz_container(table_path, vocabulary)
+    requirement_dtype = _REQUIREMENT_DISK_DTYPES[catalog["format_version"]]
+    _validate_static_npz_container(table_path, vocabulary, requirement_dtype)
     with np.load(table_path, allow_pickle=False) as archive:
         if set(archive.files) != set(_COMPILED_ARRAY_NAMES):
             raise ValueError("static semantic table contains unexpected arrays")
@@ -1101,7 +1220,7 @@ def load_static_semantic_assets(
     }
     expected_dtypes = {
         "category": np.dtype(np.int16),
-        "requirement": np.dtype(np.int8),
+        "requirement": requirement_dtype,
         "setcode": np.dtype(np.int32),
         "number": np.dtype(np.float16),
         "reference": np.dtype(np.int32),
@@ -1130,41 +1249,11 @@ def load_static_semantic_assets(
 
     category_to_index = catalog.get("category_to_index")
     requirement_to_index = catalog.get("requirement_to_index")
-    if not isinstance(category_to_index, dict) or not isinstance(
-        requirement_to_index, dict
-    ):
-        raise ValueError("static semantic label vocabularies are invalid")
-    for mapping, lower_bound, upper_bound, label in (
-        (
-            category_to_index,
-            0,
-            SEMANTIC_CATEGORY_CAPACITY,
-            "category",
-        ),
-        (
-            requirement_to_index,
-            0,
-            SEMANTIC_REQUIREMENT_CAPACITY,
-            "requirement",
-        ),
-    ):
-        values = list(mapping.values())
-        if (
-            any(not isinstance(key, str) or not key for key in mapping)
-            or any(
-                isinstance(value, bool)
-                or not isinstance(value, int)
-                or not lower_bound <= value < upper_bound
-                for value in values
-            )
-            or len(values) != len(set(values))
-        ):
-            raise ValueError(f"static semantic {label} vocabulary is invalid")
-    if category_to_index.get("<PAD>") != 0 or category_to_index.get("<UNK>") != 1:
-        raise ValueError("static semantic category reserved indices are invalid")
+    _validate_semantic_labels(category_to_index, category=True, allow_gaps=True)
+    _validate_requirement_values(arrays["requirement"], requirement_to_index)
+    arrays["requirement"] = arrays["requirement"].astype(np.int16, copy=False)
     bounded_arrays = (
         (arrays["category"], 0, SEMANTIC_CATEGORY_CAPACITY, "category"),
-        (arrays["requirement"], -1, SEMANTIC_REQUIREMENT_CAPACITY, "requirement"),
         (arrays["setcode"], 0, SETCODE_MASK + 1, "setcode"),
         (arrays["reference"], 0, capacity, "reference"),
         (arrays["race"], 0, RACE_ALL_ID + 1, "race"),
@@ -1232,6 +1321,7 @@ def load_static_semantic_assets(
         # 表文件摘要已验证，正常启动直接复用编译时逻辑身份，避免重复扫描向量
         lookup._prefix_hashes[vocabulary.card_count] = logical_hash
     _register_lookup_catalogs(semantic_card_slots, runtime_effect_bindings, public_hint_bindings)
+    lookup.separate_reference_overflow = catalog.get('separate_reference_overflow') is True
     return lookup
 
 
@@ -1253,7 +1343,7 @@ def ensure_static_semantic_assets(
         path.is_file() and not path.is_symlink() for path in source_paths
     )
     try:
-        return load_static_semantic_assets(
+        cached = load_static_semantic_assets(
             root,
             card_vocabulary=vocabulary,
             verify_source_files=has_complete_sources,
@@ -1267,6 +1357,11 @@ def ensure_static_semantic_assets(
     ):
         if not has_complete_sources:
             raise
+    else:
+        if not has_complete_sources or cached.separate_reference_overflow:
+            return cached
+        # 老部署包仍可按原表读取。完整源组在首次使用时保存旧身份并重编
+        remember_semantic_compatibility(root, cached)
     lookup = build_static_semantic_lookup(
         root,
         card_vocabulary=vocabulary,

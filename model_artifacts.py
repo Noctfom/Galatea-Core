@@ -42,6 +42,7 @@ from semantic_assets import (
     validate_semantic_bundle,
 )
 from semantic_lookup import (
+    LEGACY_SEMANTIC_REQUIREMENT_CAPACITY,
     LegacyCardFeatureEncoding,
     ensure_static_semantic_assets,
     load_static_semantic_assets,
@@ -682,6 +683,12 @@ def _onnx_update_examples(network):
     empty['act_mask'][:, 0] = True
     lookup = get_static_semantic_lookup()
     semantic_tokens = torch.nonzero(network.semantic_effect_mask_table.any(dim=-1)).flatten()[:12]
+    # 追加的条件可能只在词表中段出现。让导出对照实际经过扩展列，保留原有尾部样本。
+    if len(lookup.requirement_to_index) > LEGACY_SEMANTIC_REQUIREMENT_CAPACITY:
+        highest = network.semantic_requirement_table.amax(dim=(-2, -1))
+        token = highest.argmax()
+        if highest[token] >= LEGACY_SEMANTIC_REQUIREMENT_CAPACITY:
+            semantic_tokens = torch.cat((token.reshape(1), semantic_tokens[semantic_tokens != token]))[:12]
     tail_tokens = torch.tensor(sorted(lookup.card_vocabulary.cards.values())[-12:], dtype=torch.long)
     examples = [empty]
     for tokens in (semantic_tokens, tail_tokens):

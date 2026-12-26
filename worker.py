@@ -1819,6 +1819,8 @@ def worker_process(
                             ],
                             brain.transition_recorder.completed_snapshot(),
                             player_id=train_p_id,
+                            turn_end_deltas=brain.transition_recorder.turn_end_deltas,
+                            chain_end_deltas=brain.transition_recorder.chain_end_deltas,
                             winner=winner,
                             win_reason=win_reason,
                         )

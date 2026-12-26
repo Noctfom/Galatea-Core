@@ -5,6 +5,7 @@ from typing import List, Optional
 
 # 动作协议固定使用 5 个显式目标槽；超出部分由完整语义签名继续区分
 ACTION_TARGET_SLOTS = 5
+MAX_ACTIONS = 120
 ACTION_OPERATION_COUNT = 32
 SUMMON_METHOD_COUNT = 11
 CARD_RELATION_SLOTS = 16

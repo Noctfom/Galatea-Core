@@ -30,6 +30,7 @@ EXCLUDED_TOP_LEVEL_DIRECTORIES = {
     "replay_data",
     "replays",
     "runs",
+    "semantic_builds",
     "system_logs",
     "tests",
     "web_data",
@@ -107,6 +108,9 @@ def iter_package_files(project_root=None, *, include_windbot=False):
         ]
 
         for file_name in file_names:
+            # Windows 一键包仅跳过根目录的 Linux 内核，保留依赖自己的同名库。
+            if file_name == "ocgcore.so" and relative_current == Path("."):
+                continue
             path = current_path / file_name
             if path.is_symlink():
                 raise ValueError(f"一键包不允许包含符号链接: {path}")

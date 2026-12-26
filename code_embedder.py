@@ -18,7 +18,7 @@ from semantic_assets import (
 )
 from code_semantic_provenance import (
     CODE_EMBEDDINGS_META_FILENAME, CODE_EMBEDDINGS_META_VERSION, CODE_ENCODING_POLICY,
-    file_sha256, source_identity,
+    compatible_encoder_identity, file_sha256, source_identity,
 )
 
 class CodeSemanticEmbedder:
@@ -204,6 +204,8 @@ class CodeSemanticEmbedder:
         kb_file='knowledge_base.json',
         output_file='code_embeddings.npy',
         incremental=True,
+        *,
+        preserve_encoder=False,
     ):
         """按内容和编码器身份复用或重生成，不接受未认证旧键和空源码"""
         if not os.path.exists(kb_file):
@@ -224,6 +226,8 @@ class CodeSemanticEmbedder:
             try:
                 existing = validate_code_semantic_assets(output_path.parent)
             except (OSError, ValueError) as error:
+                if preserve_encoder:
+                    raise
                 print(f"[代码语义] 现有资产校验失败，将安全全量重建: {error}")
 
         previous = existing.get('metadata') if existing else None
@@ -232,6 +236,8 @@ class CodeSemanticEmbedder:
                         and (getattr(self, 'revision', None) is None or self.revision == previous['encoder'].get('revision')))
         if reusable:
             self._pinned_revision = previous['encoder'].get('revision')
+        else:
+            self._pinned_revision = getattr(self, 'revision', None)
         needed = [(key, entry) for key, entry in entries if not reusable
                   or key not in previous['rows']
                   or previous['rows'][key]['encoding_sha256'] != entry['encoding_sha256']]
@@ -239,12 +245,15 @@ class CodeSemanticEmbedder:
         identity = previous['encoder'] if reusable else None
         if needed or self.model is not None or Path(self.model_name).exists():
             identity = self._encoder_identity()
-            if reusable and identity['fingerprint'] != previous['encoder']['fingerprint']:
+            if reusable and compatible_encoder_identity(identity) != compatible_encoder_identity(previous['encoder']):
                 reusable = False
                 needed = entries
+        if previous and not reusable and (preserve_encoder or previous['encoder'].get('revision')):
+            raise ValueError('代码向量编码器或分块规则已改变，不能覆盖原语义库。请使用原编码环境或在空目录中独立构建。')
         if any(entry['code'] is None for _, entry in needed):
             raise ValueError('unverified/changed vectors lack raw source; extract local Lua before regeneration')
-        if not needed and existing and set(existing['index']) == {key for key, _ in entries}:
+        if (reusable and not needed and set(existing['index']) == {key for key, _ in entries}
+                and all(previous['rows'][key]['complete'] == entry['complete'] for key, entry in entries)):
             validate_semantic_bundle(output_path.parent, knowledge_base_filename=Path(kb_file).name)
             print('[代码语义] 来源、编码器和分块规则均未变，已复用全部向量。')
             return {'reused': len(entries), 'generated': 0, 'chunks': 0}

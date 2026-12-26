@@ -60,6 +60,7 @@ from protocol_v3_audit import (
     load_protocol_v3_audit_reports,
 )
 from replay_utils import (
+    replay_action_description,
     format_action_semantics,
     get_replay_frame_state,
     get_replay_decklists,
@@ -326,7 +327,7 @@ def render_arena_deck_source(prefix, catalog, allow_follow=False):
 # ==========================================
 # 🚀 全局版本控制与智能探测器
 # ==========================================
-LOCAL_VERSION = "3.21.24"  # 当前本地版本号
+LOCAL_VERSION = "3.22.1"  # 当前本地版本号
 REMOTE_VERSION_URL = "https://raw.githubusercontent.com/Noctfom/Galatea-Core/main/version.txt"
 
 @st.cache_data(ttl=10800, show_spinner=False) # 缓存 3 小时，绝不拖慢用户启动速度
@@ -3155,22 +3156,15 @@ elif menu == _("🔄 资源同步中枢", "🔄 Update Manager"):
 # ==========================================
 elif menu == _("🧠 语义知识库引擎", "🧠 Semantic KB Engine"):
     st.title(_("🧠 语义知识库引擎", "🧠 Semantic KB Engine"))
-    st.markdown(_("将 Lua 脚本降维提纯，生成供神经网络食用的高维特征字典。", 
-                  "Compress Lua scripts into high-dimensional semantic features for neural networks."))
+    st.markdown(_("从 Lua 脚本提取效果，按卡片或特殊类别核对语义资产。",
+                  "Extract Lua effects and review semantic assets by card or category."))
     
     semantic_view_directory = st.text_input(_("语义资产目录（查看/构建目标）", "Semantic Asset Directory (View/Build Target)"), value=".")
     st.info(_("使用下方同步或本地更新即可维护语义库。兼容的更新可供已有模型继续使用和训练；兼容性记录自动维护，无需手工编辑JSON。请先结束正在运行的训练，再更新语义资产",
               "Use sync or local update below to maintain the semantic library. Existing models can use compatible updates and continue training. Compatibility records are maintained automatically; no manual JSON editing is needed. Finish active training before updating assets"))
-    tab_exec, tab_hash, tab_card, tab_quality, tab_audit = st.tabs([
-        _("⚙️ 执行中枢", "⚙️ Execution Hub"),
-        _("🧬 特殊效果图鉴", "🧬 Custom Hash Explorer"),
-        _("🔍 单卡语义解剖", "🔍 Card Semantic Viewer"),
-        _("📊 代码语义质量", "📊 Code Semantic Quality"),
-        _("🧪 V3 观测审计", "🧪 V3 Observation Audit"),
-    ])
-    
-    # --- 1. 执行中枢 ---
-    with tab_exec:
+    from semantic_viewer import render_semantic_browser, semantic_navigation
+    semantic_page = semantic_navigation(_)
+    if semantic_page == 'build':
         st.markdown("### " + _("扫描与构建", "Scan & Build"))
         semantic_mirror = render_github_mirror("semantic_github_mirror")
         with st.form("parse_form"):
@@ -3222,73 +3216,10 @@ elif menu == _("🧠 语义知识库引擎", "🧠 Semantic KB Engine"):
                         except Exception as e:
                             st.error(f"执行失败: {e}")
 
-    # --- 2. 特殊效果图鉴 ---
-    with tab_hash:
-        st.markdown("### " + _("共用底层逻辑探测仪", "Shared Logic Detector"))
-        hash_file = os.path.join(semantic_view_directory, "hash_mapping_report.json")
-        if os.path.exists(hash_file):
-            with open(hash_file, 'r', encoding='utf-8') as f:
-                hash_data = json.load(f)
-            
-            if hash_data:
-                # 按共用这张卡的数量从大到小排序
-                hash_keys = sorted(list(hash_data.keys()), key=lambda k: len(hash_data[k]["cards"]), reverse=True)
-                
-                # 提取格式供展示
-                display_options = [f"{k} ({_('共用卡数:', 'Shared Cards:')} {len(hash_data[k]['cards'])})" for k in hash_keys]
-                selected_idx = st.selectbox(_("选择降维 Hash 标签查看", "Select Custom Hash Tag"), range(len(display_options)), format_func=lambda x: display_options[x])
-                
-                if selected_idx is not None:
-                    selected_hash = hash_keys[selected_idx]
-                    h_info = hash_data[selected_hash]
-                    
-                    c1, c2 = st.columns([1, 1])
-                    with c1:
-                        st.markdown(f"**🛠️ {_('极致压缩提取的底层逻辑 (机器码):', 'Compressed Lua Logic:')}**")
-                        st.code(h_info.get("sample_code", "N/A"), language="lua")
-                    
-                    with c2:
-                        st.markdown(f"**🔗 {_('共用此逻辑的卡片族群', 'Cards sharing this logic')} (Total: {len(h_info['cards'])}):**")
-                        # 格式化输出带名称的卡片列表
-                        card_displays = []
-                        for cl in h_info["cards"]:
-                            c_id = cl.split('_')[0]
-                            # 使用强绑定的 UI 专属 DB 读取
-                            c_name = card_db_ui.get_card_name(int(c_id)) 
-                            # 如果实在查不到(比如是先行卡/未同步)，给个干净的占位符
-                            if c_name.startswith("Code "): c_name = "未收录卡片"
-                            
-                            ygocdb_link = f"https://ygocdb.com/card/{c_id}"
-                            card_displays.append(f"- **{c_name}** (`{c_id}`) → [🌐 百鸽 YGOCDB]({ygocdb_link}) *(Slot: {cl.split('_')[1]})*")
-                        
-                        with st.container(height=400):
-                            st.markdown("\n".join(card_displays))
-            else:
-                st.info(_("映射表为空。", "Hash mapping report is empty."))
-        else:
-            st.info(_("请先在 [执行中枢] 提取语义数据。", "Please run the parser in Execution Hub first."))
+    elif semantic_page in ('hash', 'card'):
+        render_semantic_browser(semantic_page, semantic_view_directory, card_db_ui, _, REPLAY_DATAFRAME_WIDTH)
 
-    # --- 3. 单卡语义解剖 ---
-    with tab_card:
-        st.markdown("### " + _("AI 视觉下的单卡解剖", "AI Vision Semantic Viewer"))
-        kb_file = os.path.join(semantic_view_directory, "knowledge_base.json")
-        if os.path.exists(kb_file):
-            with open(kb_file, 'r', encoding='utf-8') as f:
-                kb_data = json.load(f)
-                
-            search_id = st.text_input(_("输入 8 位卡片密码 (Code) 进行搜索", "Enter 8-digit Card Code"), placeholder="例如: 14558127")
-            if search_id:
-                if search_id in kb_data:
-                    c_name = card_db_ui.get_card_name(int(search_id))
-                    st.success(f"**{c_name}** (`{search_id}`)")
-                    st.markdown(f"🔗 **[点击此处在 百鸽 (YGOCDB) 中查看卡图与详细裁定](https://ygocdb.com/card/{search_id})** *(鸣谢: YGOCDB)*")
-                    st.json(kb_data[search_id])
-                else:
-                    st.warning(_("知识库中未找到该卡片的独立效果，这可能是一张白板怪兽，或脚本极其特殊。", "Card not found in Knowledge Base. It might be a Normal Monster or has no extractable effects."))
-        else:
-            st.info(_("请先在 [执行中枢] 提取语义数据。", "Please run the parser in Execution Hub first."))
-
-    with tab_quality:
+    elif semantic_page == 'quality':
         st.info(_("只读检查文件/来源摘要、编码器身份、分块覆盖和重复向量；只在点击按钮时执行，不参与训练。重复向量不自动等同于错误。", "Read-only file/source hashes, encoder identity, chunk coverage and repeated vectors. Runs only on request, outside training. Repeated vectors alone do not prove an error."))
         if st.button(_("检查代码语义质量", "Inspect Code Semantic Quality"), key="code_semantic_quality", **REPLAY_BUTTON_WIDTH):
             try:
@@ -3307,7 +3238,7 @@ elif menu == _("🧠 语义知识库引擎", "🧠 Semantic KB Engine"):
                 st.error(_(f"代码语义校验失败：{error}", f"Code semantic validation failed: {error}"))
 
     # --- 4. Model Protocol V3 运行观测与效果槽映射审计 ---
-    with tab_audit:
+    elif semantic_page == 'audit':
         st.markdown("### " + _("Model Protocol V3 观测审计", "Model Protocol V3 Observation Audit"))
         st.info(_(
             "训练和竞技场仅在勾选 `--protocol-audit` 时采集；RuleBot 自检仍默认开启。每个进程/训练轮次生成独立 JSON，保存在 `system_logs/protocol_v3_audit/`。审计只读取公开报文，不改变模型输入、动作或奖励。",
@@ -4945,7 +4876,7 @@ elif menu == _("👁️ 全息读心回放", "👁️ Holographic Replay"):
             frame_visuals = get_frame_visuals(step_data, preview_option_index)
             chosen_opt = frame_visuals["chosen"]
             preview_opt = frame_visuals["preview"]
-            action_desc = chosen_opt.get("desc", "")
+            action_desc = replay_action_description(chosen_opt, step_data.get("msg_type"), card_db_ui)
             actor_data = frame_visuals["actor"]
             target_data = frame_visuals["targets"][0] if frame_visuals["targets"] else None
             target_keys = {
@@ -5372,8 +5303,16 @@ elif menu == _("👁️ 全息读心回放", "👁️ Holographic Replay"):
                     if semantic_details:
                         st.caption(" ｜ ".join(semantic_details))
 
+                if step_data.get("msg_type") == 14:
+                    from semantic_viewer import menu_diagnostic
+                    menu_note = menu_diagnostic(step_data.get("options", ()), Path(__file__).parent, _)
+                    if menu_note:
+                        st.caption(menu_note)
+
                 if preview_option_index is not None and preview_opt:
-                    preview_desc = preview_opt.get("desc", "") or _(
+                    preview_desc = replay_action_description(
+                        preview_opt, step_data.get("msg_type"), card_db_ui
+                    ) or _(
                         "未命名候选",
                         "Unnamed option",
                     )
@@ -5438,7 +5377,9 @@ elif menu == _("👁️ 全息读心回放", "👁️ Holographic Replay"):
                         _("信心", "Confidence"): (_("不适用（外部/规则动作）", "N/A (external/rule action)")
                             if step_data.get('has_model_confidence') is False or opt.get('confidence') is None
                             else f"{opt.get('confidence', 0)*100:.1f}%"),
-                        _("动作推演", "Operation Detail"): opt.get("desc", ""),
+                        _("动作推演", "Operation Detail"): replay_action_description(
+                            opt, step_data.get("msg_type"), card_db_ui
+                        ),
                         _("协议语义", "Protocol Semantics"): " ｜ ".join(
                             format_action_semantics(opt.get("semantic"))
                         ),

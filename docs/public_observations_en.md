@@ -1,6 +1,6 @@
 # Public observations, prompts and chain context
 
-> The current contract uses Model Protocol V4, checkpoint format 3 and observation revision 27 with 119 inputs. Historical sections describe each feature at its introduction.
+> The current contract uses Model Protocol V4, checkpoint format 3 and observation revision 28 with 119 inputs. Historical sections describe each feature at its introduction.
 
 ## Card codes in a duel and in the model
 
@@ -104,9 +104,17 @@ When a player removes a card, the event records `UNSELECT` and retains the card�
 
 This event describes the submitted response. A script can repeat the prompt, reorder candidates or start a new selection. Read the second group of the next Type 26 prompt to determine which cards the player can actually remove. The other seat sees only public results.
 
+<a id="action-exits"></a>
+### Legal exits in long menus
+
+The model reads up to 120 actions. Reserve slots for legal transitions to Battle and End in Type11, and Main Phase 2 and End in Type10. Keep the pass option for optional Type16 chains. Forced chains have no pass option.
+
+With 119 ordinary actions plus both Battle and End, the model sees the first 118 ordinary actions followed by Battle and End. Move the excess action after both exits. Shuffle remains last. Keep every original response in the complete menu. Demonstration matching, scoring and replay use the same order. Always send the original response associated with the selected slot.
+
 ### Continuation and replay
 
-- Compatible revision 26 PTH files retain all weights and Adam moments. Scores and choices can change while a removal that emptied the selection remains in the player’s history. Link encoders must match observation revision 27 and candidate generation revision 4
+- Compatible revision 27 PTH files retain all weights and Adam moments. Choices can change in long menus. Link encoders must match observation revision 28 and candidate generation revision 4
+- Compatible revision 26 PTH files also receive the removal history correction. Scores and choices can change while a removal that emptied the selection remains in the player’s history
 - Compatible revision 24 and 25 PTH files also retain all weights and Adam moments and use the per-seat history window. Revision 24 checkpoints also pick up the reason-card visibility rule
 - Compatible PTH files from revisions 19–23 can resume with fresh observations. Existing parameters keep their Adam moments and the missing chain branch starts with zero output. Revisions before 23 also need two zeroed turn projections. Instance tracking can change which effects appear as already used
 - An observation with no entities now contributes zero to entity pooling. This can occur even with cards in the Extra Deck or deck profile. Old weights may produce different outputs in this case

@@ -6,7 +6,7 @@ from pathlib import Path
 from card_vocab import get_default_card_vocabulary
 from effect_slot_binding import register_runtime_effect_binding_catalog
 from protocol_v3_audit import register_compiled_semantic_audit_catalog
-from semantic_lookup import get_static_semantic_lookup
+from semantic_lookup import SEMANTIC_REQUIREMENT_CAPACITY, get_static_semantic_lookup
 
 
 class SemanticKnowledgeBase:
@@ -25,7 +25,7 @@ class SemanticKnowledgeBase:
         self.cat2idx = self.lookup.category_to_index
         self.req2idx = self.lookup.requirement_to_index
         self.num_cats = len(self.cat2idx)
-        self.req_dim = 128
+        self.req_dim = SEMANTIC_REQUIREMENT_CAPACITY
         self.code_dim = int(self.lookup.code_dictionary.shape[1])
         self.code_embeddings = self.lookup.code_dictionary[1:]
         register_runtime_effect_binding_catalog(

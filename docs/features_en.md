@@ -2,7 +2,7 @@
 
 > Complete guide to all Galatea-Core modules, including WebUI and CLI tools.
 
-> Model Protocol V4, checkpoint format 3, observation revision 27. See [public observations](public_observations_en.md) for checkpoint and replay compatibility.
+> Model Protocol V4, checkpoint format 3, observation revision 28. See [public observations](public_observations_en.md) for checkpoint and replay compatibility.
 
 ---
 
@@ -321,15 +321,11 @@ Scan all Lua scripts in `script/` directory to extract semantic information.
 
 #### 🧬 Custom Hash Explorer
 
-View special effects compressed through Hash clustering.
-
-**Features**:
-- View underlying Lua logic for each hash tag
-- View all cards sharing the same logic
+Select a category to inspect its normalized Lua template and the cards and slots that use it. A card can appear at several slots. Select the card and slot to open that slot in the viewer. The unclassified group contains effects with insufficient evidence for a category.
 
 #### 🔍 Card Semantic Viewer
 
-Enter card code to view AI-perspective semantic features.
+Enter a card code or part of a local card name. The viewer shows printed text from the local CDB, Lua slots, menu references and [conditions by source slot](code_semantics_en.md#reading-the-card-viewer). Choose a custom category button to open its catalog page with the matching member highlighted.
 
 #### 🧪 V3 Observation Audit
 
@@ -337,7 +333,7 @@ Enter card code to view AI-perspective semantic features.
 - Reports are stored under `system_logs/protocol_v3_audit/`
 - Full-bundle validation cross-checks KB effect slots, code-vector rows, and index keys
 - Reports can be filtered by source to inspect chain-structure anomalies and effect-slot mappings
-- Lua `Stringid` is parsed offline only when the audit tab is opened, adding no script I/O to training
+- The audit parses Lua `Stringid` offline on demand, with no extra script reads during training
 
 ![Semantic KB](图片/语义知识库.png)
 

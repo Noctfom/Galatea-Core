@@ -2,9 +2,9 @@
 
 > In-depth introduction to Galatea-Core's technical architecture and core algorithms. Suitable for users who want to understand internals or contribute to development.
 
-The model uses protocol V4, checkpoint format 3 and observation revision 27 with 119 inputs. Independent imitation learning uses expert actions as labels. Main training against WindBot optimizes the model seat’s actions with PPO. The single-player online receiver provides diagnostic projections.
+The model uses protocol V4, checkpoint format 3 and observation revision 28 with 119 inputs. Independent imitation learning uses expert actions as labels. Main training against WindBot optimizes the model seat’s actions with PPO. The single-player online receiver provides diagnostic projections.
 
-Eight of these inputs describe the current prompt and chain. They reuse notification parameters to inform chain and global representations, then policy, value and planning. Compatible PTH checkpoints from revisions 14–26 can resume training. Older ONNX graphs require re-export. See [public observations and compatibility](public_observations_en.md).
+Eight of these inputs describe the current prompt and chain. They reuse notification parameters to inform chain and global representations, then policy, value and planning. Compatible PTH checkpoints from revisions 14–27 can resume training. Older ONNX graphs require re-export. See [public observations and compatibility](public_observations_en.md).
 
 Two more inputs describe [visible turn facts](public_observations_en.md#turn-facts). A 24-component projection joins each entity before relation aggregation, so the policy, value and planner can use it. The action tower projects 22 components for the source and 22 for the targets. Ordinary selections sum the target rows. Type 25 applies the ordering weights. Both projections start at zero and receive gradients directly. With width 512 they add 34,816 weights and the two packed inputs add 3,480 bytes per observation.
 
@@ -378,6 +378,8 @@ central inference, Worker/PPO trajectories, and ONNX without changing rewards, l
 
 #### Posterior labels and auxiliary heads
 
+A single transition may include the end of a chain, a turn change, a draw and damage. The Worker records public LP and zone counts at the first `MSG_CHAIN_END` and immediately before processing the first `MSG_NEW_TURN` in that transition. Chain-end and turn-end supervision use their respective snapshots. A monster returning to hand in the End Phase counts toward turn end. The next turn’s draw is excluded. Next-decision and terminal labels use complete events. These snapshots add no decisions and leave reward timing and GAE unchanged.
+
 Training labels follow `AUXILIARY_TARGET_FORMAT_VERSION=3`. The network reads the latest 16 visible events. A training Worker retains references to the completed events in the duel and aligns them to decisions using the increasing sequence ID returned on action submission. At trajectory commit it builds four horizons covering the next decision, chain end, turn end and genuine Core terminal.
 Targets contain validity masks, accumulated LP and both players' eight-zone deltas, event counts, plus
 immediate result bits, public message groups, boundary, summon method, chain depths, player-relative
@@ -543,7 +545,7 @@ Each card has up to 8 effect slots, each containing:
 | Field | Dim | Description |
 |-------|-----|-------------|
 | category | 8 | Effect type ID |
-| requirements | 128 | Activation condition multi-hot vector |
+| requirements | 16 IDs per slot | A multi-hot vector over the registered conditions, with up to 256 IDs across the library |
 | setcode | 4 | Associated archetype |
 | numbers | 4 | Magic number parameters |
 | ref_codes | 4 | Associated card IDs |

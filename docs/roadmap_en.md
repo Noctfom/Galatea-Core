@@ -1,6 +1,6 @@
 # 🗺️ Development Roadmap
 
-> Applies to v3.21.24. Checked items have landed; unchecked items are TODOs. Full V4 deployment does not mean deck-building/BO3 or long-run acceptance is complete.
+> Applies to v3.22.1. Checked items have landed; unchecked items are TODOs. Full V4 deployment does not mean deck-building/BO3 or long-run acceptance is complete.
 
 ## Collection scheduling and runtime visibility
 
@@ -61,6 +61,8 @@ See the [V4 Protocol Implementation Specification](protocol_v4_implementation_en
 - [x] 3.21.22 Reuse identical visible event rows per seat and decode identical card replies once per cache entry
 - [x] 3.21.23 Reduce idle quota checks, worker shutdown overhead and unused computations in the semantic encoder
 - [x] 3.21.24 Skip PPO minibatches with nonfinite gradient norms and release unused computation graphs after a nonfinite loss
+- [x] 3.22.0 Preserve legal phase and chain exits, align resource labels to public boundaries and display replay option text
+- [x] 3.22.1 Append confirmed card effects and check slot descriptions against the local database
 - [ ] Compare resources and outcomes across continuations from the same decision to evaluate how the policy uses ongoing effects
 - [ ] Expand the roster with documented training-family holdouts and more independent deals to measure small strength changes and cross-family generalization
 - [ ] Measure generalization to unfamiliar builds during resumed training and compare policy strength with opponent FiLM on and off using equal collection budgets and paired deals with swapped seats

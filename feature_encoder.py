@@ -17,6 +17,7 @@ from deck_protocol import (
 )
 from data_types import (
     ACTION_CONTEXT_DIM,
+    MAX_ACTIONS,
     ACTION_OPERATION_COUNT,
     ACTION_RESPONSE_BUCKETS,
     ACTION_SIGNATURE_BYTES,
@@ -68,7 +69,6 @@ from selection_protocol import PRIVATE_CARD_SELECTION_MSGS, is_extra_location, s
 # --- 配置参数 ---
 MAX_CARDS = 120
 MAX_DECK_CARDS = 75
-MAX_ACTIONS = 120
 HIDDEN_OPPONENT_ZONES = {
     Zone.HAND,
     Zone.DECK,

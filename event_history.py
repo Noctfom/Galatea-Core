@@ -115,6 +115,14 @@ class TransitionStateDigest:
     zone_counts: tuple
     chain_depth: int
 
+    def resource_delta_from(self, start):
+        """以同一动作的起点计算本席与对席的公开资源变化"""
+        zones = tuple(
+            int(after) - int(before)
+            for before, after in zip(start.zone_counts, self.zone_counts)
+        )
+        return int(self.lp_p0) - int(start.lp_p0), int(self.lp_p1) - int(start.lp_p1), zones
+
 
 @dataclass
 class _PendingTransition:
@@ -181,6 +189,8 @@ class TransitionEventRecorder:
         self._visible_ids = (deque(), deque())
         # 完整列表仅在单局结束时构建后验辅助标签
         self._completed_events = [] if retain_completed_events else None
+        self.turn_end_deltas = {}
+        self.chain_end_deltas = {}
         self._pending = None
         self._next_sequence_id = 0
 
@@ -203,6 +213,8 @@ class TransitionEventRecorder:
         self._clear_history()
         if self._completed_events is not None:
             self._completed_events.clear()
+        self.turn_end_deltas.clear()
+        self.chain_end_deltas.clear()
         self._pending = None
         self._next_sequence_id = 0
 
@@ -410,20 +422,26 @@ class TransitionEventRecorder:
         elif boundary == int(TransitionBoundary.TERMINAL):
             self._pending.result_flags |= int(TransitionResultFlag.TERMINAL)
 
+    def mark_resource_boundary(self, msg_type, read_digest):
+        """仅训练记录同一转移内首个连锁末与回合末的资源，完整事件照常延续"""
+        pending = self._pending
+        if self._completed_events is None or pending is None or pending.boundary is not None:
+            return
+        if msg_type == 40:
+            deltas = self.turn_end_deltas
+        elif msg_type == 74:
+            deltas = self.chain_end_deltas
+        else:
+            raise ValueError(f"unsupported resource boundary {msg_type}")
+        if pending.sequence_id not in deltas:
+            deltas[pending.sequence_id] = read_digest().resource_delta_from(pending.start_digest)
+
     def finalize(self, end_digest):
         """用同步后的状态摘要完成已抵达边界的事件"""
         pending = self._pending
         if pending is None or pending.boundary is None:
             return None
-        zone_deltas = tuple(
-            int(after) - int(before)
-            for before, after in zip(
-                pending.start_digest.zone_counts,
-                end_digest.zone_counts,
-            )
-        )
-        lp_delta_p0 = int(end_digest.lp_p0) - int(pending.start_digest.lp_p0)
-        lp_delta_p1 = int(end_digest.lp_p1) - int(pending.start_digest.lp_p1)
+        lp_delta_p0, lp_delta_p1, zone_deltas = end_digest.resource_delta_from(pending.start_digest)
         flags = int(pending.result_flags)
         if pending.boundary != int(TransitionBoundary.RETRY):
             flags |= int(TransitionResultFlag.RESOLVED)
